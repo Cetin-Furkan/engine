@@ -1,30 +1,36 @@
 #include "vulkan/pipe.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-// Cache file: magic, vendor, device, pipelineCacheUUID, then the blob.
-// A mismatch starts an empty cache. A missing file is the same.
+// Versioned, per-executable, build-fingerprinted, size-bounded pipeline cache:
+// magic ('AGP2'), vendor, device, pipelineCacheUUID, exe_fingerprint, then blob.
+// Any mismatch or oversized legacy file starts an empty cache and replaces disk state.
 
 enum : uint32_t {
-    k_pipe_magic = 0x43504741u, // 'AGPC' little-endian
-    k_bank_cap   = 128u,
-    k_spec_bytes = VULKAN_GFX_SPEC_BYTES,
-    k_spec_maps  = VULKAN_GFX_SPEC_MAPS,
+    k_pipe_magic           = 0x32504741u, // 'AGP2' little-endian
+    k_pipe_cache_max_bytes = 8u * 1024u * 1024u,
+    k_bank_cap             = 128u,
+    k_spec_bytes           = VULKAN_GFX_SPEC_BYTES,
+    k_spec_maps            = VULKAN_GFX_SPEC_MAPS,
 };
 
 typedef struct PipeHeader {
     uint32_t magic;
     uint32_t vendor;
     uint32_t device;
+    uint32_t reserved;
     uint8_t  uuid[VK_UUID_SIZE];
+    uint64_t exe_fingerprint;
 } PipeHeader;
 
-static_assert(sizeof(PipeHeader) == 28u, "pipeline cache header");
+static_assert(sizeof(PipeHeader) == 40u, "pipeline cache header");
 
 // One bank slot is one compiled VkPipeline. Cull mode and depth test/write/compare
 // are Vulkan 1.4 Extended Dynamic State, so PSOs only key on SPIR-V, layout,
@@ -52,38 +58,77 @@ typedef struct PipeSlot {
 } PipeSlot;
 
 static PipeSlot s_bank[k_bank_cap];
+static size_t   s_loaded_blob_bytes = 0u;
+static bool     s_cache_stale       = false;
+
+static uint64_t fnv_mem(uint64_t h, const void *p, size_t n) {
+    const uint8_t *b = p;
+    for (size_t i = 0u; i < n; ++i) {
+        h ^= b[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static void exe_identity(char *out_name, size_t name_cap, uint64_t *out_fp) {
+    const char *fallback = "engine";
+    char exe[512];
+    ssize_t len = readlink("/proc/self/exe", exe, sizeof exe - 1u);
+    if (out_name != nullptr && name_cap > 1u) {
+        const char *base = fallback;
+        if (len > 0 && (size_t)len < sizeof exe) {
+            exe[len] = '\0';
+            const char *slash = strrchr(exe, '/');
+            if (slash != nullptr && slash[1] != '\0') {
+                base = slash + 1;
+            }
+        }
+        size_t o = 0u;
+        for (size_t i = 0u; base[i] != '\0' && o + 1u < name_cap && o < 64u; ++i) {
+            unsigned char c = (unsigned char)base[i];
+            bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+            if (ok) {
+                out_name[o++] = (char)c;
+            }
+        }
+        if (o == 0u) {
+            snprintf(out_name, name_cap, "%s", fallback);
+        } else {
+            out_name[o] = '\0';
+        }
+    }
+    if (out_fp != nullptr) {
+        uint64_t h = 14695981039346656037ull;
+        struct stat st;
+        if (stat("/proc/self/exe", &st) == 0) {
+            uint64_t sz   = (uint64_t)st.st_size;
+            uint64_t sec  = (uint64_t)st.st_mtim.tv_sec;
+            uint64_t nsec = (uint64_t)st.st_mtim.tv_nsec;
+            uint64_t ino  = (uint64_t)st.st_ino;
+            h = fnv_mem(h, &sz, sizeof sz);
+            h = fnv_mem(h, &sec, sizeof sec);
+            h = fnv_mem(h, &nsec, sizeof nsec);
+            h = fnv_mem(h, &ino, sizeof ino);
+        }
+        *out_fp = h;
+    }
+}
 
 static void cache_path(char *dst, size_t cap) {
+    char name[80];
+    exe_identity(name, sizeof name, nullptr);
     const char *base = getenv("XDG_CACHE_HOME");
     if (base != nullptr && base[0] != '\0') {
-        snprintf(dst, cap, "%s/engine/engine.pipeline", base);
+        snprintf(dst, cap, "%s/engine/%s.pipeline", base, name);
         return;
     }
     const char *home = getenv("HOME");
     if (home != nullptr && home[0] != '\0') {
-        snprintf(dst, cap, "%s/.cache/engine/engine.pipeline", home);
+        snprintf(dst, cap, "%s/.cache/engine/%s.pipeline", home, name);
         return;
     }
-    snprintf(dst, cap, "/tmp/engine.pipeline");
-}
-
-static bool read_full(int fd, void *buf, size_t n) {
-    uint8_t *p = buf;
-    size_t got = 0u;
-    while (got < n) {
-        ssize_t r = read(fd, p + got, n - got);
-        if (r < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        if (r == 0) {
-            return false;
-        }
-        got += (size_t)r;
-    }
-    return true;
+    snprintf(dst, cap, "/tmp/%s.pipeline", name);
 }
 
 static bool write_full(int fd, const void *buf, size_t n) {
@@ -130,10 +175,12 @@ static void mkdir_p(const char *dir) {
     mkdir(tmp, 0700);
 }
 
-static bool header_matches(const PipeHeader *hdr, const VulkanDeviceInfo *info) {
+static bool header_matches(const PipeHeader *hdr, const VulkanDeviceInfo *info, uint64_t exe_fp) {
     return hdr->magic == k_pipe_magic &&
            hdr->vendor == info->vendor_id &&
            hdr->device == info->device_id &&
+           hdr->reserved == 0u &&
+           hdr->exe_fingerprint == exe_fp &&
            memcmp(hdr->uuid, info->pipeline_cache_uuid, VK_UUID_SIZE) == 0;
 }
 
@@ -142,26 +189,46 @@ void vulkan_pipe_cache_open(VulkanContext *vk) {
         return;
     }
 
-    void *blob = nullptr;
-    size_t blob_bytes = 0u;
+    s_loaded_blob_bytes = 0u;
+    s_cache_stale       = false;
+
+    uint64_t exe_fp = 0ull;
+    exe_identity(nullptr, 0u, &exe_fp);
+
+    void   *mapped     = MAP_FAILED;
+    size_t  map_bytes  = 0u;
+    const void *blob   = nullptr;
+    size_t  blob_bytes = 0u;
+
     char path[512];
     cache_path(path, sizeof path);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
         struct stat st;
-        if (fstat(fd, &st) == 0 && (size_t)st.st_size > sizeof(PipeHeader)) {
-            PipeHeader hdr = {0};
-            if (read_full(fd, &hdr, sizeof hdr) && header_matches(&hdr, &vk->device_info)) {
-                blob_bytes = (size_t)st.st_size - sizeof hdr;
-                blob = malloc(blob_bytes);
-                if (blob != nullptr) {
-                    if (!read_full(fd, blob, blob_bytes)) {
-                        free(blob);
-                        blob = nullptr;
-                        blob_bytes = 0u;
+        if (fstat(fd, &st) == 0 && st.st_size > (off_t)sizeof(PipeHeader)) {
+            size_t file_bytes = (size_t)st.st_size;
+            size_t payload    = file_bytes - sizeof(PipeHeader);
+            if (payload <= k_pipe_cache_max_bytes) {
+                mapped = mmap(nullptr, file_bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+                if (mapped != MAP_FAILED) {
+                    map_bytes = file_bytes;
+                    (void)madvise(mapped, file_bytes, MADV_SEQUENTIAL);
+                    PipeHeader hdr = {0};
+                    memcpy(&hdr, mapped, sizeof hdr);
+                    if (header_matches(&hdr, &vk->device_info, exe_fp)) {
+                        blob                = (const uint8_t *)mapped + sizeof hdr;
+                        blob_bytes          = payload;
+                        s_loaded_blob_bytes = payload;
+                    } else {
+                        s_cache_stale = true;
                     }
                 }
+            } else {
+                // Reject bloated legacy/stale cache files before Mesa deserializes them onto [heap]
+                s_cache_stale = true;
             }
+        } else {
+            s_cache_stale = true;
         }
         close(fd);
     }
@@ -175,12 +242,15 @@ void vulkan_pipe_cache_open(VulkanContext *vk) {
         .pInitialData    = blob,
     };
     VkResult res = vkCreatePipelineCache(vk->device, &info, nullptr, &vk->pipe_cache);
-    free(blob);
+    if (mapped != MAP_FAILED) {
+        munmap(mapped, map_bytes);
+    }
     if (res != VK_SUCCESS) {
         vk->pipe_cache = VK_NULL_HANDLE;
         fprintf(stderr, "[Vulkan Warn] Pipeline cache was not created: %s (%d)\n",
                 vulkan_vkresult_to_str(res), (int)res);
     }
+    (void)malloc_trim(0u);
 }
 
 static bool bytes_match(const void *a, size_t a_n, const void *b, size_t b_n) {
@@ -194,15 +264,6 @@ static bool bytes_match(const void *a, size_t a_n, const void *b, size_t b_n) {
         return false;
     }
     return memcmp(a, b, a_n) == 0;
-}
-
-static uint64_t fnv_mem(uint64_t h, const void *p, size_t n) {
-    const uint8_t *b = p;
-    for (size_t i = 0u; i < n; ++i) {
-        h ^= b[i];
-        h *= 1099511628211ull;
-    }
-    return h;
 }
 
 static bool spec_valid(const VkSpecializationInfo *spec) {
@@ -602,38 +663,48 @@ void vulkan_pipe_cache_close(VulkanContext *vk) {
     if (vk->pipe_cache != VK_NULL_HANDLE) {
         size_t bytes = 0u;
         VkResult res = vkGetPipelineCacheData(vk->device, vk->pipe_cache, &bytes, nullptr);
-        if (res == VK_SUCCESS && bytes > 0u) {
-            void *blob = malloc(bytes);
-            if (blob != nullptr) {
-                res = vkGetPipelineCacheData(vk->device, vk->pipe_cache, &bytes, blob);
-                if (res == VK_SUCCESS) {
-                    char dir[512];
-                    char path[512];
-                    cache_dir(dir, sizeof dir);
-                    cache_path(path, sizeof path);
-                    mkdir_p(dir);
-                    char tmp[560];
-                    snprintf(tmp, sizeof tmp, "%s.%d.tmp", path, (int)getpid());
-                    int out_fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-                    if (out_fd >= 0) {
-                        PipeHeader hdr = {
-                            .magic  = k_pipe_magic,
-                            .vendor = vk->device_info.vendor_id,
-                            .device = vk->device_info.device_id,
-                        };
-                        memcpy(hdr.uuid, vk->device_info.pipeline_cache_uuid, VK_UUID_SIZE);
-                        bool ok = write_full(out_fd, &hdr, sizeof hdr) &&
-                                  write_full(out_fd, blob, bytes);
-                        close(out_fd);
-                        if (!ok || rename(tmp, path) != 0) {
-                            unlink(tmp);
+        char path[512];
+        cache_path(path, sizeof path);
+        if (res == VK_SUCCESS && bytes > 0u && bytes <= k_pipe_cache_max_bytes) {
+            if (s_cache_stale || s_loaded_blob_bytes == 0u || bytes != s_loaded_blob_bytes) {
+                void *blob = malloc(bytes);
+                if (blob != nullptr) {
+                    res = vkGetPipelineCacheData(vk->device, vk->pipe_cache, &bytes, blob);
+                    if (res == VK_SUCCESS && bytes > 0u && bytes <= k_pipe_cache_max_bytes) {
+                        uint64_t exe_fp = 0ull;
+                        exe_identity(nullptr, 0u, &exe_fp);
+                        char dir[512];
+                        cache_dir(dir, sizeof dir);
+                        mkdir_p(dir);
+                        char tmp[560];
+                        snprintf(tmp, sizeof tmp, "%s.%d.tmp", path, (int)getpid());
+                        int out_fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+                        if (out_fd >= 0) {
+                            PipeHeader hdr = {
+                                .magic           = k_pipe_magic,
+                                .vendor          = vk->device_info.vendor_id,
+                                .device          = vk->device_info.device_id,
+                                .reserved        = 0u,
+                                .exe_fingerprint = exe_fp,
+                            };
+                            memcpy(hdr.uuid, vk->device_info.pipeline_cache_uuid, VK_UUID_SIZE);
+                            bool ok = write_full(out_fd, &hdr, sizeof hdr) &&
+                                      write_full(out_fd, blob, bytes);
+                            close(out_fd);
+                            if (!ok || rename(tmp, path) != 0) {
+                                unlink(tmp);
+                            }
                         }
                     }
+                    free(blob);
                 }
-                free(blob);
             }
+        } else if (s_cache_stale || bytes > k_pipe_cache_max_bytes) {
+            unlink(path);
         }
     }
+    s_loaded_blob_bytes = 0u;
+    s_cache_stale       = false;
     bank_drop_all(vk);
     if (vk->pipe_cache != VK_NULL_HANDLE) {
         vkDestroyPipelineCache(vk->device, vk->pipe_cache, nullptr);

@@ -82,6 +82,8 @@ typedef struct SceneCullSlot {
     uint32_t             work_pairs[K_SCENE_MAX_DRAWS];
     uint32_t             blend_pairs[K_SCENE_MAX_BLEND_DRAWS];
     SceneInstance        instances[K_SCENE_MAX_INSTANCES];
+    SceneDeformSlot      deform_slots[K_SCENE_MAX_DEFORM_SLOTS];
+    SceneSkinPalette     skin_palette;
 } SceneCullSlot;
 
 static_assert(offsetof(SceneCullSlot, phase1_single_cmd) == 64u, "slot single1 offset");
@@ -92,6 +94,8 @@ static_assert(offsetof(SceneCullSlot, rejected_pairs) == 524416u, "slot rejected
 static_assert(offsetof(SceneCullSlot, work_pairs) == 589952u, "slot work offset");
 static_assert(offsetof(SceneCullSlot, blend_pairs) == 655488u, "slot blend offset");
 static_assert(offsetof(SceneCullSlot, instances) == 671872u, "slot instances offset");
+static_assert(offsetof(SceneCullSlot, deform_slots) == 721024u, "slot deform offset");
+static_assert(offsetof(SceneCullSlot, skin_palette) == 734336u, "slot skin offset");
 
 typedef struct SceneCullPush {
     uint64_t meshlets_bda;
@@ -149,17 +153,24 @@ static_assert(sizeof(SceneDrawPush) == 104u, "SceneDrawPush size");
 
 typedef struct SceneMeshRecord {
     bool     used;
+    bool     is_stream_slot;
     uint32_t first_meshlet;
     uint32_t meshlet_count;
     uint32_t vert_offset;
     uint32_t vert_count;
     uint32_t tri_offset;
     uint32_t tri_count;
+    uint32_t cap_meshlets;
+    uint32_t cap_verts;
+    uint32_t cap_tris;
     uint64_t last_used_point;
     float    local_center[3];
     float    half_extents[3];
     float    avg_albedo[3];
     float    avg_roughness;
+    uint32_t proxy_kind;
+    float    proxy_params[3];
+    bool     has_custom_proxy;
 } SceneMeshRecord;
 
 typedef struct ScenePendingUpload {
@@ -244,6 +255,7 @@ typedef struct SceneGpuState {
     uint32_t              cur_instances;
     uint32_t              cur_work_items;
     uint32_t              cur_blend_items;
+    uint32_t              cur_deform_slots;
     SceneBlendEntry       blend_entries[K_SCENE_MAX_INSTANCES];
     uint32_t              blend_entry_cnt;
     bool                  any_two_sided;

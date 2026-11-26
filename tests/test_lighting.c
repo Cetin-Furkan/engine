@@ -197,17 +197,168 @@ static void test_rotated_proxy_ray_oracles(void) {
           "squashed ellipsoid hit");
     CHECK(fabsf(t_ell - (320.0f - (120.0f + 45.0f))) < 1.0e-3f && n_ell[2] > 0.999f,
           "squashed ellipsoid exact Z-apex intersection at z = center.z + rz");
+
+    // 3. Full 3D quaternion OBB (45-deg roll around Z + 90-deg pitch) — zero AABB inflation
+    LightingProxy qobb = {0};
+    const float q_roll45[4] = { 0.0f, 0.0f, sinf(0.39269908f), cosf(0.39269908f) };
+    const float c_zero[3]   = { 0.0f, 0.0f, 0.0f };
+    const float obb_ext[3]  = { 100.0f, 20.0f, 40.0f };
+    lighting_proxy_fill_quat(&qobb, LIGHTING_PROXY_OBB, c_zero, obb_ext, q_roll45, 0.35f, alb, emi);
+    // Point (0, 65, 0) is inside the world AABB of the rolled 100x20 bar (~85x85) but OUTSIDE the tight OBB!
+    const float ro_miss[3] = { 0.0f, 65.0f, 200.0f };
+    CHECK(!lighting_ray_proxy_interval(ro_miss, rd, 1.0f, 500.0f, &qobb, nullptr, nullptr),
+          "3D quaternion OBB rejects corner outside tight rotated box (no AABB ballooning)");
+    const float ro_hit_bar[3] = { 50.0f, 50.0f, 200.0f }; // rotated local X=(50*sqrt2,0) inside [-100,100]x[-20,20]
+    float t_qobb = 0.0f;
+    float n_qobb[3] = {0};
+    CHECK(lighting_ray_proxy_interval(ro_hit_bar, rd, 1.0f, 500.0f, &qobb, &t_qobb, n_qobb) &&
+          fabsf(t_qobb - 160.0f) < 1.0e-2f && n_qobb[2] > 0.999f,
+          "3D quaternion OBB hits exact rotated bar face");
+
+    // 4. Hollow Torus proxy (R=70, r=26, rotated 90 deg around X so ring lies in world XY plane)
+    LightingProxy tor = {0};
+    const float q_rx90[4] = { sinf(0.78539816f), 0.0f, 0.0f, cosf(0.78539816f) };
+    const float t_ext[3]  = { 70.0f, 26.0f, 0.0f };
+    lighting_proxy_fill_quat(&tor, LIGHTING_PROXY_TORUS, c_zero, t_ext, q_rx90, 0.30f, alb, emi);
+    const float ro_hole[3] = { 0.0f, 0.0f, 200.0f };
+    CHECK(!lighting_ray_proxy_interval(ro_hole, rd, 1.0f, 500.0f, &tor, nullptr, nullptr),
+          "torus proxy is genuinely hollow (ray through center hole misses cleanly)");
+    const float ro_ring[3] = { 70.0f, 0.0f, 200.0f };
+    float t_tor = 0.0f;
+    float n_tor[3] = {0};
+    CHECK(lighting_ray_proxy_interval(ro_ring, rd, 1.0f, 500.0f, &tor, &t_tor, n_tor) &&
+          fabsf(t_tor - (200.0f - 26.0f)) < 0.1f && n_tor[2] > 0.99f,
+          "torus proxy hits exact ring tube crest with outward normal");
+
+    // 5. Cylinder proxy (rx=40, hy=60, rz=40, rotated 90 deg around X -> axis along world +Z)
+    LightingProxy cyl = {0};
+    const float cyl_ext[3] = { 40.0f, 60.0f, 40.0f };
+    lighting_proxy_fill_quat(&cyl, LIGHTING_PROXY_CYLINDER, c_zero, cyl_ext, q_rx90, 0.30f, alb, emi);
+    float t_cyl = 0.0f;
+    float n_cyl[3] = {0};
+    CHECK(lighting_ray_proxy_interval(ro_hole, rd, 1.0f, 500.0f, &cyl, &t_cyl, n_cyl) &&
+          fabsf(t_cyl - (200.0f - 60.0f)) < 1.0e-2f && n_cyl[2] > 0.999f,
+          "cylinder proxy hits rotated top cap at exact z = +hy");
+    const float ro_cyl_side[3] = { 200.0f, 0.0f, 10.0f };
+    const float rd_mx[3]       = { -1.0f, 0.0f, 0.0f };
+    CHECK(lighting_ray_proxy_interval(ro_cyl_side, rd_mx, 1.0f, 500.0f, &cyl, &t_cyl, n_cyl) &&
+          fabsf(t_cyl - (200.0f - 40.0f)) < 1.0e-2f && n_cyl[0] > 0.999f,
+          "cylinder proxy hits curved side wall at exact x = +rx");
+
+    // 6. Cone proxy (base r=50, half_h=50, apex at local +Y -> rotated 90 deg around X -> apex at world +Z)
+    LightingProxy cone = {0};
+    const float cone_ext[3] = { 50.0f, 50.0f, 50.0f };
+    lighting_proxy_fill_quat(&cone, LIGHTING_PROXY_CONE, c_zero, cone_ext, q_rx90, 0.30f, alb, emi);
+    // At z = 0 (midpoint between apex +50 and base -50), cone radius is exactly 25.0!
+    const float ro_cone_mid[3] = { 200.0f, 0.0f, 0.0f };
+    float t_cone = 0.0f;
+    float n_cone[3] = {0};
+    CHECK(lighting_ray_proxy_interval(ro_cone_mid, rd_mx, 1.0f, 500.0f, &cone, &t_cone, n_cone) &&
+          fabsf(t_cone - (200.0f - 25.0f)) < 0.05f && n_cone[0] > 0.85f && n_cone[2] > 0.35f,
+          "cone proxy tapers accurately to r/2 at midpoint with upward-sloped normal");
+    // Near apex (z = +40, cone radius = 5), ray at (0, 20, 40) along -X must miss!
+    const float ro_cone_miss[3] = { 200.0f, 20.0f, 40.0f };
+    CHECK(!lighting_ray_proxy_interval(ro_cone_miss, rd_mx, 1.0f, 500.0f, &cone, nullptr, nullptr),
+          "cone proxy misses empty air beside narrow apex");
 }
 
 static void test_scene_geom_abi_layout(void) {
     CHECK(sizeof(LightingSceneGeom) == 64u, "LightingSceneGeom must stay 64 bytes");
     CHECK(sizeof(LightingFrameHeader) == 256u, "LightingFrameHeader must stay 256 bytes");
+    CHECK(sizeof(LightingLightGpu) == 64u, "LightingLightGpu must be 64 bytes");
+    CHECK(sizeof(LightingExtBlock) == 512u, "LightingExtBlock must be 512 bytes");
     CHECK(offsetof(LightingFrameHeader, scene_geom_bda) == 240u, "scene_geom_bda offset == 240");
     CHECK(offsetof(LightingFrameHeader, scene_inst_count) == 248u, "scene_inst_count offset == 248");
     CHECK(offsetof(LightingFrameHeader, scene_flags) == 252u, "scene_flags offset == 252");
     CHECK(K_LIGHTING_SCENE_OFFSET == 10496u, "K_LIGHTING_SCENE_OFFSET == 10496");
     CHECK(K_LIGHTING_BOUNDS_OFFSET == 10560u, "K_LIGHTING_BOUNDS_OFFSET == 10560");
     CHECK(K_LIGHTING_ENV_SLICE_SIZE == 12608u, "K_LIGHTING_ENV_SLICE_SIZE == 12608");
+    CHECK(K_LIGHTING_EXT_OFFSET == 12800u, "K_LIGHTING_EXT_OFFSET == 12800");
+    CHECK(K_LIGHTING_LIGHTS_OFFSET == 13312u, "K_LIGHTING_LIGHTS_OFFSET == 13312");
+    CHECK(K_LIGHTING_ENV_ALLOC_STRIDE == 21504u, "K_LIGHTING_ENV_ALLOC_STRIDE == 21504");
+    CHECK(LIGHTING_DEBUG_CASCADES == 9u && LIGHTING_DEBUG_COUNT == 10u,
+          "CSM cascade debug view enum registered");
+}
+
+static void test_sky_ibl_csm_and_lights(void) {
+    // 1. Octahedral environment map codec exact round-trip across all 8 octants + poles
+    for (int ix = -2; ix <= 2; ++ix) {
+        for (int iy = -2; iy <= 2; ++iy) {
+            for (int iz = -2; iz <= 2; ++iz) {
+                if (ix == 0 && iy == 0 && iz == 0) continue;
+                float d[3] = { (float)ix, (float)iy, (float)iz };
+                float l = sqrtf(d[0]*d[0] + d[1]*d[1] + d[2]*d[2]);
+                d[0] /= l; d[1] /= l; d[2] /= l;
+                float uv[2] = {0};
+                float dec[3] = {0};
+                lighting_oct_env_encode(d, uv);
+                CHECK(uv[0] >= 0.0f && uv[0] <= 1.0f && uv[1] >= 0.0f && uv[1] <= 1.0f,
+                      "oct env UV inside [0, 1]");
+                lighting_oct_env_decode(uv[0], uv[1], dec);
+                float dot = d[0]*dec[0] + d[1]*dec[1] + d[2]*dec[2];
+                CHECK(dot > 0.99995f, "oct env encode/decode exact across all octants");
+            }
+        }
+    }
+
+    // 2. Physical Sun direction & elevation color shift (sunset warmer than noon)
+    float s_low[3], s_high[3], c_low[3], c_high[3];
+    lighting_sun_dir_from_angles(0.10f, 0.5f, s_low);
+    lighting_sun_dir_from_angles(1.10f, 0.5f, s_high);
+    CHECK(fabsf(s_low[0]*s_low[0] + s_low[1]*s_low[1] + s_low[2]*s_low[2] - 1.0f) < 1.0e-5f,
+          "low sun dir unit length");
+    CHECK(s_high[2] > s_low[2] + 0.6f, "higher elevation gives larger sun.z");
+    lighting_sun_color_from_elev(0.10f, c_low);
+    lighting_sun_color_from_elev(1.10f, c_high);
+    CHECK((c_low[0] / fmaxf(c_low[2], 1.0e-4f)) > (c_high[0] / fmaxf(c_high[2], 1.0e-4f)),
+          "low sun elevation shifts spectrum warmer (higher R/B ratio)");
+
+    // 3. Analytic light builders (Point, Spot, Directional)
+    LightingLightGpu lp = {0}, ls = {0}, ld = {0};
+    const float p[3] = { 10.0f, 20.0f, 30.0f };
+    const float dir[3] = { 0.0f, 0.0f, -2.0f };
+    const float col[3] = { 1.0f, 0.5f, 0.25f };
+    lighting_light_fill_point(&lp, p, col, 10.0f, 500.0f, 12.0f, 7u);
+    CHECK(lp.kind == LIGHTING_LIGHT_POINT && fabsf(lp.color[0] - 10.0f) < 1.0e-4f && lp.range == 500.0f && lp.entity_id == 7u,
+          "point light builder fields");
+
+    lighting_light_fill_spot(&ls, p, dir, col, 20.0f, 800.0f, 0.25f, 0.60f, 16.0f, 9u);
+    CHECK(ls.kind == LIGHTING_LIGHT_SPOT && fabsf(ls.dir[2] + 1.0f) < 1.0e-5f && ls.inner_cos > ls.outer_cos,
+          "spot light builder normalizes dir and sets inner_cos > outer_cos");
+
+    lighting_light_fill_directional(&ld, dir, col, 3.0f, 11u);
+    CHECK(ld.kind == LIGHTING_LIGHT_DIRECTIONAL && fabsf(ld.dir[2] + 1.0f) < 1.0e-5f && ld.entity_id == 11u,
+          "directional light builder fields");
+
+    // 4. Stabilized 4-Cascade Shadow Atlas (CSM) plan: monotonic splits, quadrant UV containment, texel snapping
+    LightingCsmPlan csm = {0};
+    const LightingCameraParams cam = {
+        .qx = 0.0f, .qy = 0.0f, .qz = 0.0f, .qw = 1.0f,
+        .cam_x = 123.4f, .cam_y = -56.7f, .cam_z = 42.0f,
+        .zoom = 0.75f, .persp = 0.0008f,
+    };
+    const float focus[3] = { 123.4f, -56.7f, 42.0f };
+    lighting_csm_build_plan(s_high, &cam, focus, 360.0f, 2048u, &csm);
+    CHECK(csm.cascade_count == K_LIGHTING_CSM_CASCADES && csm.quad_dim == 1024u,
+          "CSM builds all 4 cascades with 1024px quadrants");
+    for (uint32_t c = 0u; c < K_LIGHTING_CSM_CASCADES; ++c) {
+        if (c > 0u) {
+            CHECK(csm.splits[c] > csm.splits[c - 1u] * 1.15f, "CSM cascade radii strictly monotonic");
+        }
+        float qx0 = (c & 1u) ? 0.5f : 0.0f;
+        float qy0 = (c >= 2u) ? 0.5f : 0.0f;
+        CHECK(csm.uv_bounds[c][0] >= qx0 && csm.uv_bounds[c][2] <= qx0 + 0.5f &&
+              csm.uv_bounds[c][1] >= qy0 && csm.uv_bounds[c][3] <= qy0 + 0.5f,
+              "CSM UV clamp inset stays strictly inside its 2x2 atlas quadrant");
+        // Verify focus point projects near the center of each cascade's atlas quadrant
+        float u = csm.atlas_vp[c][0]*focus[0] + csm.atlas_vp[c][1]*focus[1] + csm.atlas_vp[c][2]*focus[2] + csm.atlas_vp[c][3];
+        float v = csm.atlas_vp[c][4]*focus[0] + csm.atlas_vp[c][5]*focus[1] + csm.atlas_vp[c][6]*focus[2] + csm.atlas_vp[c][7];
+        float z = csm.atlas_vp[c][8]*focus[0] + csm.atlas_vp[c][9]*focus[1] + csm.atlas_vp[c][10]*focus[2] + csm.atlas_vp[c][11];
+        CHECK(u >= csm.uv_bounds[c][0] && u <= csm.uv_bounds[c][2] &&
+              v >= csm.uv_bounds[c][1] && v <= csm.uv_bounds[c][3] &&
+              z > 0.1f && z < 0.9f,
+              "CSM focus point projects cleanly inside quadrant UV and depth [0.1..0.9]");
+    }
 }
 
 int main(void) {
@@ -218,11 +369,12 @@ int main(void) {
     test_hrc_cascade_merge_and_multibounce();
     test_rotated_proxy_ray_oracles();
     test_scene_geom_abi_layout();
+    test_sky_ibl_csm_and_lights();
 
     if (s_failures != 0) {
         fprintf(stderr, "[test_lighting] %d assertion(s) failed!\n", s_failures);
         return 1;
     }
-    printf("[test_lighting] All 2026 SSILVB 32-bit bitmask, Split HRC merge, HDR codec & ray-oracle tests passed!\n");
+    printf("[test_lighting] All 2026 SSILVB, Split HRC, Compute IBL/Sky, 4-Cascade CSM & Multi-Light tests passed!\n");
     return 0;
 }

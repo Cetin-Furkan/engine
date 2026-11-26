@@ -62,7 +62,7 @@ MeshletVSOut main(uint vert_id : SV_VulkanVertexID, uint vulkan_inst_id : SV_Vul
     ScenePackedVertex pv   = ((ScenePackedVertex *)pc.vertices_bda)[ml.vert_offset + local_v];
     SceneInstance     inst = ((SceneInstance *)(pc.cull_slot_bda + k_slot_off_instances))[inst_id];
 
-    SceneVertXform xf = scene_transform_vertex_pbr(pv, ml, inst, pc.view, pc.width, pc.height);
+    SceneVertXform xf = scene_transform_vertex_pbr(pv, ml, inst, pc.cull_slot_bda, pc.view, pc.width, pc.height);
     out.sv_pos       = xf.clip;
     out.v_nrm        = xf.view_nrm;
     out.v_tan        = float4(xf.view_tan, xf.has_tan ? xf.bitan_sign : 0.0);

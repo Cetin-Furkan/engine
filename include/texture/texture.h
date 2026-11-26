@@ -39,17 +39,20 @@ typedef enum TextureFilter : uint8_t {
 } TextureFilter;
 
 typedef enum PbrMaterialFlags : uint32_t {
-    PBR_MAT_FLAG_NONE         = 0u,
-    PBR_MAT_FLAG_DOUBLE_SIDED = 1u << 0,
-    PBR_MAT_FLAG_ALPHA_MASK   = 1u << 1,
-    PBR_MAT_FLAG_ALPHA_BLEND  = 1u << 2,
-    PBR_MAT_FLAG_UNLIT        = 1u << 3,
-    PBR_MAT_FLAG_HAS_TANGENTS = 1u << 4,
-    PBR_MAT_FLAG_HAS_NORMAL   = 1u << 5,
-    PBR_MAT_FLAG_HAS_OCC      = 1u << 6,
-    PBR_MAT_FLAG_HAS_BASE_TEX = 1u << 7,
-    PBR_MAT_FLAG_HAS_MR_TEX   = 1u << 8,
-    PBR_MAT_FLAG_HAS_EMI_TEX  = 1u << 9,
+    PBR_MAT_FLAG_NONE           = 0u,
+    PBR_MAT_FLAG_DOUBLE_SIDED   = 1u << 0,
+    PBR_MAT_FLAG_ALPHA_MASK     = 1u << 1,
+    PBR_MAT_FLAG_ALPHA_BLEND    = 1u << 2,
+    PBR_MAT_FLAG_UNLIT          = 1u << 3,
+    PBR_MAT_FLAG_HAS_TANGENTS   = 1u << 4,
+    PBR_MAT_FLAG_HAS_NORMAL     = 1u << 5,
+    PBR_MAT_FLAG_HAS_OCC        = 1u << 6,
+    PBR_MAT_FLAG_HAS_BASE_TEX   = 1u << 7,
+    PBR_MAT_FLAG_HAS_MR_TEX     = 1u << 8,
+    PBR_MAT_FLAG_HAS_EMI_TEX    = 1u << 9,
+    PBR_MAT_FLAG_HAS_CLEARCOAT  = 1u << 10,
+    PBR_MAT_FLAG_HAS_ANISOTROPY = 1u << 11,
+    PBR_MAT_FLAG_HAS_SSS        = 1u << 12,
 } PbrMaterialFlags;
 
 // 128-byte BDA PBR material record (matches shaders/pbr_bindless.slang byte-for-byte).
@@ -77,11 +80,43 @@ typedef struct PbrMaterialGpu {
     uint32_t samp_occ;
     uint32_t tex_emissive;                  // Bindless Texture2D slot (sRGB)
     uint32_t samp_emissive;
-    uint32_t pad0;
-    uint32_t pad1;
+    uint32_t coat_aniso_packed;             // [7:0] clearcoat u8, [15:8] coat_rgh u8, [23:16] aniso s8, [31:24] rot u8
+    uint32_t sss_packed;                    // [7:0] sss_r u8, [15:8] sss_g u8, [23:16] sss_b u8, [31:24] sss_str u8
 } PbrMaterialGpu;
 
 static_assert(sizeof(PbrMaterialGpu) == 128u, "PbrMaterialGpu must be 128 bytes");
+
+static inline uint32_t texture_pbr_pack_u8_clamped(float v) {
+    if (v <= 0.0f) return 0u;
+    if (v >= 1.0f) return 255u;
+    return (uint32_t)(v * 255.0f + 0.5f);
+}
+
+static inline uint32_t texture_pbr_pack_coat_aniso(float clearcoat, float coat_roughness,
+                                                   float anisotropy, float aniso_rot_rad) {
+    const uint32_t c_u8  = texture_pbr_pack_u8_clamped(clearcoat);
+    const uint32_t cr_u8 = texture_pbr_pack_u8_clamped(coat_roughness);
+    float a = anisotropy;
+    if (a < -1.0f) a = -1.0f;
+    if (a >  1.0f) a =  1.0f;
+    int32_t a_i8 = (int32_t)(a >= 0.0f ? (a * 127.0f + 0.5f) : (a * 127.0f - 0.5f));
+    if (a_i8 < -127) a_i8 = -127;
+    if (a_i8 >  127) a_i8 =  127;
+    const uint32_t a_u8 = (uint32_t)(uint8_t)(int8_t)a_i8;
+    constexpr float k_inv_tau = 0.15915494309189534f;
+    float rot_n = aniso_rot_rad * k_inv_tau;
+    rot_n -= (float)(int32_t)rot_n;
+    if (rot_n < 0.0f) rot_n += 1.0f;
+    const uint32_t r_u8 = texture_pbr_pack_u8_clamped(rot_n);
+    return c_u8 | (cr_u8 << 8u) | (a_u8 << 16u) | (r_u8 << 24u);
+}
+
+static inline uint32_t texture_pbr_pack_sss(float r, float g, float b, float strength) {
+    return texture_pbr_pack_u8_clamped(r)
+         | (texture_pbr_pack_u8_clamped(g) << 8u)
+         | (texture_pbr_pack_u8_clamped(b) << 16u)
+         | (texture_pbr_pack_u8_clamped(strength) << 24u);
+}
 
 typedef struct TextureBenchStats {
     uint32_t texture_count;
@@ -158,6 +193,8 @@ void texture_claim_frame(VkSemaphore acquire, uint64_t signal_point);
 [[nodiscard]] uint32_t texture_create_from_memory(const uint8_t *encoded, size_t len, bool srgb);
 [[nodiscard]] uint32_t texture_create_from_file(const char *path, bool srgb);
 [[nodiscard]] uint32_t texture_register_material(const PbrMaterialGpu *mat);
+bool texture_get_material_proxy_radiance(uint32_t mat_id, float out_albedo[3],
+                                         float out_emissive[3], float *out_roughness);
 
 void texture_reset_scene_assets(void);
 void texture_flush_uploads(VkCommandBuffer cmd);

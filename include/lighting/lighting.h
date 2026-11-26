@@ -15,22 +15,33 @@
 
 enum : uint32_t {
     K_LIGHTING_MAGIC            = 0x4C474934u, // "LGI4"
+    K_LIGHTING_EXT_MAGIC        = 0x4C455831u, // "LEX1"
     K_LIGHTING_MAT_SLOTS        = 64u,
     K_LIGHTING_MAX_PROXIES      = 128u,
     K_LIGHTING_MAX_SCENE_INST   = 128u,
+    K_LIGHTING_MAX_LIGHTS       = 128u,
     K_LIGHTING_MAX_CASCADES     = 4u,
+    K_LIGHTING_CSM_CASCADES     = 4u,
+    K_LIGHTING_TILE_SIZE        = 16u,
+    K_LIGHTING_IBL_ENV_DIM      = 256u,
+    K_LIGHTING_IBL_ENV_MIPS     = 6u,
+    K_LIGHTING_IBL_LUT_DIM      = 128u,
     K_LIGHTING_HEADER_OFFSET    = 2048u,
     K_LIGHTING_PROXIES_OFFSET   = 2304u,
     K_LIGHTING_SCENE_OFFSET     = 10496u,      // 2304 + 128*64
     K_LIGHTING_BOUNDS_OFFSET    = 10560u,      // 10496 + 64
     K_LIGHTING_ENV_SLICE_SIZE   = 12608u,      // 10560 + 128*16 (preserved ABI)
-    K_LIGHTING_SHADOW_OFFSET    = 12608u,      // LightingShadowBlock tail
-    K_LIGHTING_ENV_ALLOC_STRIDE = 12800u,      // 256-byte aligned ring stride
+    K_LIGHTING_SHADOW_OFFSET    = 12608u,      // LightingShadowBlock (144 B)
+    K_LIGHTING_EXT_OFFSET       = 12800u,      // LightingExtBlock (512 B, 256B aligned)
+    K_LIGHTING_LIGHTS_OFFSET    = 13312u,      // LightingLightGpu[128] (8192 B, 256B aligned)
+    K_LIGHTING_ENV_ALLOC_STRIDE = 21504u,      // 256-byte aligned ring stride
 };
 
 enum : uint32_t {
     K_LIGHTING_FLAG_HAS_SHADOW   = 1u << 0,
     K_LIGHTING_FLAG_FILT_IN_GBUF = 1u << 1,
+    K_LIGHTING_FLAG_HAS_IBL      = 1u << 2,
+    K_LIGHTING_FLAG_HAS_CSM      = 1u << 3,
     K_LIGHTING_DEBUG_SHIFT       = 4u,
     K_LIGHTING_DEBUG_MASK        = 0xFu << 4u,
 };
@@ -45,8 +56,69 @@ typedef enum LightingDebugView : uint32_t {
     LIGHTING_DEBUG_AO        = 6u,
     LIGHTING_DEBUG_SHADOW    = 7u,
     LIGHTING_DEBUG_MESHLETS  = 8u,
-    LIGHTING_DEBUG_COUNT     = 9u,
+    LIGHTING_DEBUG_CASCADES  = 9u,
+    LIGHTING_DEBUG_COUNT     = 10u,
 } LightingDebugView;
+
+typedef enum LightingLightKind : uint32_t {
+    LIGHTING_LIGHT_POINT       = 0u,
+    LIGHTING_LIGHT_SPOT        = 1u,
+    LIGHTING_LIGHT_DIRECTIONAL = 2u,
+} LightingLightKind;
+
+enum : uint32_t {
+    K_LIGHTING_LIGHT_ENABLED  = 1u << 0,
+    K_LIGHTING_LIGHT_SPECULAR = 1u << 1,
+};
+
+// 64-byte cache-line-aligned analytic Point / Spot / Directional light for Tiled Multi-Light PBR.
+typedef struct LightingLightGpu {
+    alignas(64) float pos[3];     // World position (Point / Spot)
+    float             range;      // Physical cutoff radius (> 0 for local lights)
+    float             dir[3];     // Normalized world emission direction (Spot / Directional)
+    uint32_t          kind;       // LightingLightKind
+    float             color[3];   // Linear HDR color * intensity
+    float             inner_cos;  // cos(inner_cone_angle) for Spot
+    float             outer_cos;  // cos(outer_cone_angle) for Spot
+    float             radius;     // Soft sphere/emitter radius for representative specular
+    uint32_t          flags;      // K_LIGHTING_LIGHT_*
+    uint32_t          entity_id;  // Optional ECS entity id
+} LightingLightGpu;
+
+static_assert(sizeof(LightingLightGpu) == 64u, "LightingLightGpu must be 64 bytes");
+
+// 512-byte Extended Lighting Block at env_bda + 12800 (4-Cascade CSM + Compute IBL + Tiled Lights).
+typedef struct LightingExtBlock {
+    alignas(64) float csm_vp[4][16];      // World -> (atlas_u, atlas_v, depth, 1) per cascade
+    float             csm_uv_bounds[4][4];// [u_min, v_min, u_max, v_max] safe clamp bounds per cascade
+    float             csm_splits[4];      // Cascade coverage radii / split distances
+    float             csm_bias[4];        // Per-cascade world-space normal bias
+    uint32_t          csm_count;          // Active cascade count (0..4)
+    float             csm_blend_frac;     // Smooth inter-cascade transition fraction
+    uint32_t          ibl_ready;          // 1 when Octahedral IBL + BRDF LUT + SH9 are baked
+    uint32_t          ibl_mip_count;      // Number of octahedral roughness mip levels (6)
+    uint64_t          ibl_sh_bda;         // BDA of float4[9] cosine-convolved L2 SH9 irradiance
+    uint64_t          lights_bda;         // BDA of LightingLightGpu[light_count]
+    uint64_t          tile_mask_bda;      // BDA of uint4[tile_count_x * tile_count_y] 128b masks
+    uint32_t          light_count;        // Active analytic lights (0..128)
+    uint32_t          tile_count_x;       // ceil(full_width / 16)
+    uint32_t          tile_count_y;       // ceil(full_height / 16)
+    uint32_t          tile_cull_active;   // 1 when 16x16 tile bitmask compute pass ran
+    float             ibl_intensity;      // Global IBL radiance multiplier
+    float             sky_turbidity;      // Physical Rayleigh+Mie sky turbidity
+    float             sky_sun_elev_rad;   // Live sun elevation (radians)
+    float             sky_sun_azim_rad;   // Live sun azimuth (radians)
+    uint32_t          ext_magic;          // K_LIGHTING_EXT_MAGIC ("LEX1")
+    uint32_t          pad[21];
+} LightingExtBlock;
+
+static_assert(sizeof(LightingExtBlock) == 512u, "LightingExtBlock must be 512 bytes");
+static_assert(offsetof(LightingExtBlock, ibl_sh_bda) == 368u, "ibl_sh_bda offset == 368");
+static_assert(offsetof(LightingExtBlock, light_count) == 392u, "light_count offset == 392");
+static_assert(K_LIGHTING_EXT_OFFSET + sizeof(LightingExtBlock) == K_LIGHTING_LIGHTS_OFFSET,
+              "LightingExtBlock meets K_LIGHTING_LIGHTS_OFFSET");
+static_assert(K_LIGHTING_LIGHTS_OFFSET + K_LIGHTING_MAX_LIGHTS * sizeof(LightingLightGpu) == K_LIGHTING_ENV_ALLOC_STRIDE,
+              "Lights array fits cleanly in K_LIGHTING_ENV_ALLOC_STRIDE");
 
 // 144-byte directional shadow map + studio sky & perspective block at env_bda + 12608.
 typedef struct LightingShadowBlock {
@@ -84,6 +156,13 @@ static_assert(sizeof(LightingSceneGeom) == 64u, "LightingSceneGeom must be 64 by
 enum : uint32_t {
     LIGHTING_PROXY_OBB       = 0u,
     LIGHTING_PROXY_ELLIPSOID = 1u,
+    LIGHTING_PROXY_TORUS     = 2u, // extents = { major_R, minor_r, 0 }, local Y symmetry axis
+    LIGHTING_PROXY_CYLINDER  = 3u, // extents = { rx, half_h_y, rz }, local Y symmetry axis
+    LIGHTING_PROXY_CONE      = 4u, // extents = { rx, half_h_y, rz }, apex +half_h_y, base -half_h_y
+};
+
+enum : uint16_t {
+    K_LIGHTING_PROXY_FLAG_QUAT = 1u << 0, // trig_pitch/trig_yaw hold snorm16x4 unit quaternion (qx,qy,qz,qw)
 };
 
 enum : uint32_t {
@@ -105,17 +184,17 @@ static_assert(sizeof(LightingMatSlot) == 32u, "LightingMatSlot must be 32 bytes"
 // 64-byte cache-line-aligned 3D analytical occluder & emitter proxy for HRC + G-buffer.
 typedef struct LightingProxy {
     alignas(64) float center[3];
-    uint32_t kind;          // LIGHTING_PROXY_OBB or LIGHTING_PROXY_ELLIPSOID
-    float    extents[3];    // Half-extents (OBB) or semi-axes (Ellipsoid)
+    uint32_t kind;          // LIGHTING_PROXY_{OBB,ELLIPSOID,TORUS,CYLINDER,CONE}
+    float    extents[3];    // Half-extents (OBB/Cylinder/Cone), semi-axes (Ellipsoid), or (R,r,0) (Torus)
     float    roughness;
     float    pitch_rad;
     float    yaw_rad;
     uint16_t alb_f16[3];    // Linear diffuse reflectance RGB in IEEE fp16
-    uint16_t flags;
+    uint16_t flags;         // K_LIGHTING_PROXY_FLAG_*
     uint16_t emi_f16[3];       // Outgoing emissive + thermal radiance RGB in IEEE fp16
     uint16_t bound_radius_f16; // Tight world-space circumsphere radius in IEEE fp16
-    uint32_t trig_pitch;       // [15:0] sin(pitch) fp16, [31:16] cos(pitch) fp16
-    uint32_t trig_yaw;         // [15:0] sin(yaw)   fp16, [31:16] cos(yaw)   fp16
+    uint32_t trig_pitch;       // snorm16x2 (qx, qy) when K_LIGHTING_PROXY_FLAG_QUAT set; else sin/cos pitch fp16
+    uint32_t trig_yaw;         // snorm16x2 (qz, qw) when K_LIGHTING_PROXY_FLAG_QUAT set; else sin/cos yaw   fp16
 } LightingProxy;
 
 static_assert(sizeof(LightingProxy) == 64u, "LightingProxy must be 64 bytes");
@@ -213,6 +292,7 @@ typedef struct LightingSsilvbSliceResult {
 
 typedef struct LightingBenchStats {
     bool     gi_enabled;
+    bool     ibl_ready;
     uint32_t oracle_mode;
     uint32_t gi_width;
     uint32_t gi_height;
@@ -221,6 +301,8 @@ typedef struct LightingBenchStats {
     uint32_t ssilvb_slices;
     uint32_t ssilvb_steps;
     uint32_t active_proxies;
+    uint32_t active_lights;
+    uint32_t csm_cascades;
     uint64_t bda_bytes;
 } LightingBenchStats;
 
@@ -266,11 +348,15 @@ bool lighting_ray_proxy_interval(const float ro[3], const float rd[3],
                                  const LightingProxy *proxy,
                                  float *out_t, float out_nrm[3]);
 
-// Helper to populate a 64-byte LightingProxy with IEEE fp16 albedo/emissive fields.
+// Helpers to populate a 64-byte LightingProxy with IEEE fp16 albedo/emissive & exact 3D orientation.
 void lighting_proxy_fill(LightingProxy *out, uint32_t kind,
                          const float center[3], const float extents[3],
                          float pitch_rad, float yaw_rad, float roughness,
                          const float albedo[3], const float emissive[3]);
+void lighting_proxy_fill_quat(LightingProxy *out, uint32_t kind,
+                              const float center[3], const float extents[3],
+                              const float rot_q[4], float roughness,
+                              const float albedo[3], const float emissive[3]);
 
 // Exact GI resolution, C0 HRC probe grid, cascade offsets, and total HRC ray count
 // used by ensure_gi_slab() for a given viewport (width, height) and oracle_mode.
@@ -280,10 +366,40 @@ uint32_t lighting_compute_hrc_rays(uint32_t width, uint32_t height,
                                    uint32_t *out_hrc_w0, uint32_t *out_hrc_h0,
                                    uint32_t out_offsets[K_LIGHTING_MAX_CASCADES]);
 
+// Pure C23 light builders, wrap-safe octahedral env codec, physical sun direction & stabilized 4-cascade CSM solver.
+void lighting_light_fill_point(LightingLightGpu *out, const float pos[3], const float color[3],
+                               float intensity, float range, float radius, uint32_t entity_id);
+void lighting_light_fill_spot(LightingLightGpu *out, const float pos[3], const float dir[3],
+                              const float color[3], float intensity, float range,
+                              float inner_rad, float outer_rad, float radius, uint32_t entity_id);
+void lighting_light_fill_directional(LightingLightGpu *out, const float dir[3],
+                                     const float color[3], float intensity, uint32_t entity_id);
+void lighting_sun_dir_from_angles(float elev_rad, float azim_rad, float out_dir[3]);
+void lighting_sun_color_from_elev(float elev_rad, float out_color[3]);
+void lighting_oct_env_encode(const float dir[3], float out_uv[2]);
+void lighting_oct_env_decode(float u, float v, float out_dir[3]);
+
+typedef struct LightingCsmPlan {
+    float    clip_vp[K_LIGHTING_CSM_CASCADES][16];
+    float    atlas_vp[K_LIGHTING_CSM_CASCADES][16];
+    float    uv_bounds[K_LIGHTING_CSM_CASCADES][4];
+    float    splits[K_LIGHTING_CSM_CASCADES];
+    float    bias[K_LIGHTING_CSM_CASCADES];
+    uint32_t cascade_count;
+    uint32_t quad_dim;
+} LightingCsmPlan;
+
+void lighting_csm_build_plan(const float sun_dir[3],
+                             const LightingCameraParams *cam,
+                             const float scene_center[3],
+                             float scene_radius,
+                             uint32_t atlas_dim,
+                             LightingCsmPlan *out_plan);
+
 [[nodiscard]] bool lighting_self_check(void);
 
 // ----------------------------------------------------------------------------
-// Vulkan 1.4 BDA GPU Lighting Runtime (SSILVB + HRC + Unified Material Block)
+// Vulkan 1.4 BDA GPU Lighting Runtime (SSILVB + HRC + CSM + Compute IBL + Tiled Lights)
 // ----------------------------------------------------------------------------
 
 [[nodiscard]] int lighting_init(VulkanContext *vk);
@@ -307,12 +423,22 @@ void lighting_set_scene_geom(uint64_t meshlets_bda,
                              uint32_t inst_count,
                              const float (*inst_bounds)[4]);
 void lighting_submit_proxy(const LightingProxy *proxy);
+void lighting_submit_light(const LightingLightGpu *light);
 
-// Vulkan 1.4 hardware directional shadow map (D32_SFLOAT + push descriptor set 0, binding 1)
+// Live Physical Atmospheric Sky + IBL Sun Controls
+void lighting_set_sun_angles(float elev_rad, float azim_rad);
+void lighting_get_sun_angles(float *out_elev_rad, float *out_azim_rad);
+void lighting_adjust_sun_angles(float d_elev_deg, float d_azim_deg);
+void lighting_cycle_sky_preset(void);
+
+// Vulkan 1.4 4-Cascade Shadow Atlas + Octahedral IBL + BRDF LUT (Push Descriptor Set 0, bindings 1..3)
 [[nodiscard]] VkDescriptorSetLayout lighting_shadow_set_layout(void);
 void lighting_bind_shadow(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkPipelineLayout layout);
 void lighting_shadow_get_descriptor(VkImageView *out_view, VkSampler *out_sampler, VkImageLayout *out_layout);
-[[nodiscard]] bool lighting_shadow_begin(VkCommandBuffer cmd, float out_light_clip_vp[16]);
+void lighting_get_ibl_descriptors(VkImageView *out_env_view, VkSampler *out_env_sampler, VkImageLayout *out_env_layout,
+                                  VkImageView *out_lut_view, VkSampler *out_lut_sampler, VkImageLayout *out_lut_layout);
+[[nodiscard]] bool lighting_shadow_begin_atlas(VkCommandBuffer cmd, uint32_t *out_cascade_count);
+bool lighting_shadow_bind_cascade(VkCommandBuffer cmd, uint32_t cascade_idx, float out_light_clip_vp[16]);
 void lighting_shadow_end(VkCommandBuffer cmd);
 
 struct RgGraph;

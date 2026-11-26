@@ -2,15 +2,100 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 // Increment when export options change so stale cached GLBs regenerate automatically.
-static constexpr uint32_t k_blend_cache_schema_ver = 1u;
+static constexpr uint32_t k_blend_cache_schema_ver   = 2u;
+static constexpr uint32_t k_blend_timeout_default_ms = 60000u;
+static constexpr uint32_t k_blend_timeout_min_ms     = 500u;
+static constexpr uint32_t k_blend_timeout_max_ms     = 300000u;
+
+static GltfWaitPidfdFn s_wait_hook = nullptr;
+static void           *s_wait_user = nullptr;
+
+void gltf_blend_set_wait_hook(GltfWaitPidfdFn fn, void *user) {
+    s_wait_hook = fn;
+    s_wait_user = user;
+}
+
+static uint64_t blend_mono_ns(void) {
+    struct timespec ts = {0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static uint32_t blend_timeout_ms(void) {
+    const char *env = getenv("ENGINE_BLENDER_TIMEOUT_MS");
+    if (env == nullptr || env[0] == '\0') {
+        return k_blend_timeout_default_ms;
+    }
+    char *end = nullptr;
+    errno = 0;
+    unsigned long v = strtoul(env, &end, 10);
+    if (errno != 0 || end == env || *end != '\0') {
+        return k_blend_timeout_default_ms;
+    }
+    if (v < k_blend_timeout_min_ms) {
+        return k_blend_timeout_min_ms;
+    }
+    if (v > k_blend_timeout_max_ms) {
+        return k_blend_timeout_max_ms;
+    }
+    return (uint32_t)v;
+}
+
+static int poll_pidfd_fallback(int pidfd, uint32_t timeout_ms) {
+    const uint64_t deadline = blend_mono_ns() + (uint64_t)timeout_ms * 1000000ull;
+    for (;;) {
+        uint64_t now = blend_mono_ns();
+        if (now >= deadline) {
+            return -ETIMEDOUT;
+        }
+        uint64_t rem_ns = deadline - now;
+        int wait_ms = rem_ns >= 1000000000ull ? 1000 : (int)((rem_ns + 999999ull) / 1000000ull);
+        if (wait_ms < 1) {
+            wait_ms = 1;
+        }
+        struct pollfd pfd = { .fd = pidfd, .events = POLLIN };
+        int rc = poll(&pfd, 1u, wait_ms);
+        if (rc > 0) {
+            return 0;
+        }
+        if (rc < 0 && errno != EINTR) {
+            return -errno;
+        }
+    }
+}
+
+static void terminate_and_reap(int pidfd, pid_t pid) {
+    if (pidfd >= 0) {
+        (void)syscall(__NR_pidfd_send_signal, pidfd, SIGTERM, nullptr, 0u);
+        if (poll_pidfd_fallback(pidfd, 500u) != 0) {
+            (void)syscall(__NR_pidfd_send_signal, pidfd, SIGKILL, nullptr, 0u);
+        }
+        siginfo_t si = {0};
+        while (waitid(P_PIDFD, (id_t)pidfd, &si, WEXITED) < 0) {
+            if (errno != EINTR) {
+                break;
+            }
+        }
+        return;
+    }
+    (void)kill(pid, SIGTERM);
+    (void)kill(pid, SIGKILL);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+}
 
 // Version-adaptive Blender Python exporter (supports Blender 3.6, 4.x, and 5.x LTS).
 // Introspects bpy.ops.export_scene.gltf RNA properties so every supported PBR /
@@ -35,7 +120,7 @@ static const char k_blend_export_py[] =
     "    'export_all_vertex_colors': False,\n"
     "    'export_vertex_color': 'MATERIAL',\n"
     "    'export_cameras': False,\n"
-    "    'export_lights': False,\n"
+    "    'export_lights': True,\n"
     "    'export_animations': False,\n"
     "    'export_skins': False,\n"
     "    'export_morph': False,\n"
@@ -143,12 +228,29 @@ int gltf_blend_export_to_glb(const char *blend_path, char *out_glb_path, size_t 
     printf("[Blender] Exporting '%s' via headless %s -> cached GLB...\n", blend_path, blender_bin);
     fflush(stdout);
 
+    const uint32_t timeout_ms = blend_timeout_ms();
+    const pid_t    parent_pid = getpid();
+
     pid_t pid = fork();
     if (pid < 0) {
         fprintf(stderr, "[Blender] fork() failed: %s\n", strerror(errno));
         return -1;
     }
     if (pid == 0) {
+        // Restore unmasked default signals (parent thread masks SIGINT/SIGTERM for signalfd)
+        // and bind child lifetime to parent via PR_SET_PDEATHSIG with parent-death race check.
+        sigset_t empty;
+        sigemptyset(&empty);
+        (void)sigprocmask(SIG_SETMASK, &empty, nullptr);
+        (void)signal(SIGINT,  SIG_DFL);
+        (void)signal(SIGTERM, SIG_DFL);
+        (void)signal(SIGHUP,  SIG_DFL);
+        (void)signal(SIGPIPE, SIG_DFL);
+        (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (getppid() != parent_pid) {
+            _exit(127);
+        }
+
         // Silence noisy Blender startup banner on stdout while preserving real errors on stderr.
         int devnull = open("/dev/null", O_WRONLY);
         if (devnull >= 0) {
@@ -172,18 +274,63 @@ int gltf_blend_export_to_glb(const char *blend_path, char *out_glb_path, size_t 
         _exit(127);
     }
 
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno == EINTR) {
-            continue;
+    // Kernel pidfd (O_CLOEXEC by default) stays valid even if child already exited as zombie
+    // because this parent has not reaped it yet, eliminating PID reuse races.
+    int pidfd = (int)syscall(__NR_pidfd_open, pid, 0u);
+    int wait_rc = 0;
+    if (pidfd >= 0) {
+        if (s_wait_hook != nullptr) {
+            wait_rc = s_wait_hook(pidfd, timeout_ms, s_wait_user);
+            if (wait_rc == -ENOTSUP || wait_rc == -EOPNOTSUPP || wait_rc == -ENOSPC) {
+                wait_rc = poll_pidfd_fallback(pidfd, timeout_ms);
+            }
+        } else {
+            wait_rc = poll_pidfd_fallback(pidfd, timeout_ms);
+        }
+    }
+
+    if (wait_rc != 0) {
+        fprintf(stderr, "[Blender] Export %s for '%s' (timeout=%u ms, rc=%d); terminating child.\n",
+                wait_rc == -ECANCELED ? "canceled" : "timed out",
+                blend_path, timeout_ms, wait_rc);
+        terminate_and_reap(pidfd, pid);
+        if (pidfd >= 0) {
+            close(pidfd);
         }
         unlink(tmp_glb);
         return -1;
     }
 
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        fprintf(stderr, "[Blender] Export failed for '%s' (exit=%d)\n",
-                blend_path, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    bool ok_exit = false;
+    int exit_code = -1;
+    if (pidfd >= 0) {
+        siginfo_t si = {0};
+        while (waitid(P_PIDFD, (id_t)pidfd, &si, WEXITED) < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(pidfd);
+            unlink(tmp_glb);
+            return -1;
+        }
+        close(pidfd);
+        ok_exit   = (si.si_code == CLD_EXITED && si.si_status == 0);
+        exit_code = (si.si_code == CLD_EXITED) ? si.si_status : -si.si_status;
+    } else {
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            unlink(tmp_glb);
+            return -1;
+        }
+        ok_exit   = (WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    }
+
+    if (!ok_exit) {
+        fprintf(stderr, "[Blender] Export failed for '%s' (exit=%d)\n", blend_path, exit_code);
         unlink(tmp_glb);
         return -1;
     }

@@ -2,10 +2,12 @@
 #include "ecs/ecs.h"
 #include "scene/scene.h"
 #include "texture/texture.h"
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -86,9 +88,14 @@ static void test_synthetic_glb_extensions(void) {
         "\"asset\":{\"version\":\"2.0\"},"
         "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
         "\"nodes\":["
-          "{\"name\":\"ParentRig\",\"translation\":[0,1,0],\"children\":[1]},"
-          "{\"name\":\"MirroredTri\",\"mesh\":0,\"matrix\":[-1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]}"
+          "{\"name\":\"ParentRig\",\"translation\":[0,1,0],\"children\":[1,2]},"
+          "{\"name\":\"MirroredTri\",\"mesh\":0,\"matrix\":[-1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]},"
+          "{\"name\":\"KeySpot\",\"translation\":[0,3,2],\"extensions\":{\"KHR_lights_punctual\":{\"light\":0}}}"
         "],"
+        "\"extensions\":{\"KHR_lights_punctual\":{\"lights\":[{"
+          "\"name\":\"StudioSpot\",\"type\":\"spot\",\"color\":[1.0,0.8,0.4],\"intensity\":42.0,\"range\":15.0,"
+          "\"spot\":{\"innerConeAngle\":0.2,\"outerConeAngle\":0.55}"
+        "}]}},"
         "\"meshes\":[{\"name\":\"TriMesh\",\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1},\"indices\":2,\"material\":0}]}],"
         "\"materials\":[{"
           "\"name\":\"GoldGlow\","
@@ -98,7 +105,10 @@ static void test_synthetic_glb_extensions(void) {
           "\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.9,0.7,0.2,1.0],\"metallicFactor\":0.95,\"roughnessFactor\":0.18},"
           "\"extensions\":{"
             "\"KHR_materials_emissive_strength\":{\"emissiveStrength\":4.5},"
-            "\"KHR_materials_ior\":{\"ior\":2.0}"
+            "\"KHR_materials_ior\":{\"ior\":2.0},"
+            "\"KHR_materials_clearcoat\":{\"clearcoatFactor\":0.85,\"clearcoatRoughnessFactor\":0.07},"
+            "\"KHR_materials_anisotropy\":{\"anisotropyStrength\":0.75,\"anisotropyRotation\":1.25},"
+            "\"KHR_materials_volume\":{\"thicknessFactor\":0.90,\"attenuationColor\":[0.20,0.92,0.44]}"
           "}"
         "}],"
         "\"buffers\":[{\"byteLength\":68}],"
@@ -135,11 +145,22 @@ static void test_synthetic_glb_extensions(void) {
 
     GltfAsset asset = {0};
     CHECK(gltf_load_glb_memory(glb, total, nullptr, &asset) == 0, "load synthetic GLB");
-    CHECK(asset.node_count == 2u, "2 nodes parsed");
+    CHECK(asset.node_count == 3u, "3 nodes parsed");
     CHECK(asset.prim_count == 1u && asset.prims[0].corner_count == 3u, "1 triangle primitive");
     CHECK(asset.prims[0].has_uvs && asset.prims[0].has_tangents, "UVs and auto-generated tangents");
-    CHECK(asset.nodes[0].parent_index == -1 && asset.nodes[1].parent_index == 0, "parent-child link preserved");
+    CHECK(asset.nodes[0].parent_index == -1 && asset.nodes[1].parent_index == 0 && asset.nodes[2].parent_index == 0,
+          "parent-child link preserved");
     CHECK(asset.nodes[1].negative_det, "negative-scale matrix detected");
+    CHECK(asset.light_count == 1u && asset.nodes[2].light_index == 0,
+          "KHR_lights_punctual light & node binding parsed");
+    if (asset.light_count == 1u) {
+        CHECK(asset.lights[0].kind == GLTF_LIGHT_SPOT &&
+              fabsf(asset.lights[0].intensity - 42.0f) < 1.0e-4f &&
+              fabsf(asset.lights[0].range - 15.0f) < 1.0e-4f &&
+              fabsf(asset.lights[0].inner_cone_rad - 0.2f) < 1.0e-4f &&
+              fabsf(asset.lights[0].outer_cone_rad - 0.55f) < 1.0e-4f,
+              "KHR_lights_punctual spot parameters preserved");
+    }
     // Parent translated +1 in glTF Y, triangle height +2 in glTF Y -> Engine Z max == +3.0!
     CHECK(fabsf(asset.bounds_min[2] - 1.0f) < 1.0e-4f && fabsf(asset.bounds_max[2] - 3.0f) < 1.0e-4f,
           "hierarchical Z-up bounds exact");
@@ -152,6 +173,41 @@ static void test_synthetic_glb_extensions(void) {
         CHECK(fabsf(m->alpha_cutoff - 0.42f) < 1.0e-4f, "alphaCutoff preserved");
         CHECK(fabsf(m->ior - 2.0f) < 1.0e-4f, "KHR_materials_ior preserved");
         CHECK(fabsf(m->emissive[0] - 2.25f) < 1.0e-3f, "KHR_materials_emissive_strength multiplied");
+        CHECK((m->flags & PBR_MAT_FLAG_HAS_CLEARCOAT) != 0u, "KHR_materials_clearcoat flag set");
+        CHECK(fabsf(m->clearcoat - 0.85f) < 1.0e-4f && fabsf(m->clearcoat_roughness - 0.07f) < 1.0e-4f,
+              "KHR_materials_clearcoat factors preserved");
+        CHECK((m->flags & PBR_MAT_FLAG_HAS_ANISOTROPY) != 0u, "KHR_materials_anisotropy flag set");
+        CHECK(fabsf(m->anisotropy - 0.75f) < 1.0e-4f && fabsf(m->anisotropy_rotation - 1.25f) < 1.0e-4f,
+              "KHR_materials_anisotropy strength & rotation preserved");
+        CHECK((m->flags & PBR_MAT_FLAG_HAS_SSS) != 0u, "KHR_materials_volume sets SSS flag");
+        CHECK(fabsf(m->sss_strength - 0.90f) < 1.0e-4f &&
+              fabsf(m->sss_color[0] - 0.20f) < 1.0e-4f &&
+              fabsf(m->sss_color[1] - 0.92f) < 1.0e-4f &&
+              fabsf(m->sss_color[2] - 0.44f) < 1.0e-4f,
+              "KHR_materials_volume maps thickness & attenuationColor to SSS");
+
+        // Verify exact bit-packing round-trip for 128-byte PbrMaterialGpu extended fields
+        uint32_t ca_pos = texture_pbr_pack_coat_aniso(m->clearcoat, m->clearcoat_roughness,
+                                                      m->anisotropy, m->anisotropy_rotation);
+        uint32_t ca_neg = texture_pbr_pack_coat_aniso(1.0f, 0.04f, -0.82f, -0.78539816f);
+        uint32_t sss_p  = texture_pbr_pack_sss(m->sss_color[0], m->sss_color[1],
+                                               m->sss_color[2], m->sss_strength);
+        float c_out  = (float)(ca_pos & 0xFFu) / 255.0f;
+        float cr_out = (float)((ca_pos >> 8u) & 0xFFu) / 255.0f;
+        int32_t a_i8 = (int32_t)(int8_t)((ca_pos >> 16u) & 0xFFu);
+        int32_t an_i8 = (int32_t)(int8_t)((ca_neg >> 16u) & 0xFFu);
+        float a_out  = (float)a_i8 / 127.0f;
+        float an_out = (float)an_i8 / 127.0f;
+        float rot_out = ((float)((ca_pos >> 24u) & 0xFFu) / 255.0f) * 6.28318530718f;
+        float sg_out = (float)((sss_p >> 8u) & 0xFFu) / 255.0f;
+        float ss_out = (float)((sss_p >> 24u) & 0xFFu) / 255.0f;
+        CHECK(fabsf(c_out - 0.85f) < 0.006f && fabsf(cr_out - 0.07f) < 0.006f,
+              "clearcoat u8 packing round-trips accurately");
+        CHECK(fabsf(a_out - 0.75f) < 0.01f && fabsf(an_out + 0.82f) < 0.01f,
+              "signed s8 anisotropy packing round-trips positive & negative values");
+        CHECK(fabsf(rot_out - 1.25f) < 0.03f, "anisotropy rotation packing round-trips accurately");
+        CHECK(fabsf(sg_out - 0.92f) < 0.006f && fabsf(ss_out - 0.90f) < 0.006f,
+              "SSS RGB + strength u8 packing round-trips accurately");
     }
 
     SceneMeshletBuild build = {0};
@@ -256,6 +312,13 @@ static void test_real_blender_blend_roundtrip(void) {
         "fin = bpy.context.active_object; fin.name = 'MirroredFin'; fin.parent = rig\n"
         "fin.scale = (-1.0, 1.0, 1.0)\n"
         "\n"
+        "# 3. Real Blender Point Light exported via KHR_lights_punctual\n"
+        "ldata = bpy.data.lights.new(name='KeyLamp', type='POINT')\n"
+        "ldata.energy = 250.0; ldata.color = (1.0, 0.72, 0.35)\n"
+        "lobj = bpy.data.objects.new(name='KeyLampObj', object_data=ldata)\n"
+        "lobj.location = (-1.5, -1.2, 2.2); lobj.parent = rig\n"
+        "bpy.context.collection.objects.link(lobj)\n"
+        "\n"
         "bpy.ops.wm.save_as_mainfile(filepath='/tmp/engine_v2_blender_test.blend')\n";
 
     pid_t pid = fork();
@@ -281,6 +344,7 @@ static void test_real_blender_blend_roundtrip(void) {
     CHECK(asset.prim_count >= 4u, "all 4 mesh primitives present");
     CHECK(asset.image_count >= 2u, "packed PNG albedo + normal textures exported");
     CHECK(asset.material_count >= 3u, "Principled BSDF materials exported");
+    CHECK(asset.light_count >= 1u, "Blender Point light exported via KHR_lights_punctual");
 
     // Verify hierarchy & specific Blender features!
     bool saw_rig = false, saw_ped = false, saw_orb = false, saw_mirrored = false;
@@ -352,10 +416,94 @@ static void test_real_blender_blend_roundtrip(void) {
     unlink(blend_path);
 }
 
+typedef struct FakeWaitCtx {
+    int      calls;
+    int      last_pidfd;
+    uint32_t last_timeout_ms;
+    int      return_rc;
+} FakeWaitCtx;
+
+static int fake_blend_wait_hook(int pidfd, uint32_t timeout_ms, void *user) {
+    FakeWaitCtx *ctx = (FakeWaitCtx *)user;
+    ctx->calls++;
+    ctx->last_pidfd      = pidfd;
+    ctx->last_timeout_ms = timeout_ms;
+    return ctx->return_rc;
+}
+
+static void test_blend_pidfd_hook_and_timeout_isolation(void) {
+    // Create a tiny dummy .blend file and a synthetic hanging ENGINE_BLENDER script
+    // to verify pidfd wait hook invocation, fast cancel, and timeout kill + reap.
+    char fake_blend[128];
+    char fake_bin[128];
+    snprintf(fake_blend, sizeof fake_blend, "/tmp/engine_v2_fake_%ld.blend", (long)getpid());
+    snprintf(fake_bin,   sizeof fake_bin,   "/tmp/engine_v2_fake_blender_%ld.sh", (long)getpid());
+
+    FILE *fb = fopen(fake_blend, "wb");
+    CHECK(fb != nullptr, "create dummy .blend file");
+    if (fb != nullptr) {
+        fputs("BLENDER-v300DUMMY", fb);
+        fclose(fb);
+    }
+
+    FILE *fs = fopen(fake_bin, "wb");
+    CHECK(fs != nullptr, "create synthetic hanging blender script");
+    if (fs != nullptr) {
+        fputs("#!/bin/sh\nexec sleep 30\n", fs);
+        fclose(fs);
+        (void)chmod(fake_bin, 0755);
+    }
+
+    const char *old_bin = getenv("ENGINE_BLENDER");
+    const char *old_tmo = getenv("ENGINE_BLENDER_TIMEOUT_MS");
+    char saved_bin[256] = {0};
+    char saved_tmo[64]  = {0};
+    if (old_bin != nullptr) snprintf(saved_bin, sizeof saved_bin, "%s", old_bin);
+    if (old_tmo != nullptr) snprintf(saved_tmo, sizeof saved_tmo, "%s", old_tmo);
+
+    setenv("ENGINE_BLENDER", fake_bin, 1);
+    setenv("ENGINE_BLENDER_TIMEOUT_MS", "500", 1);
+
+    // 1. Custom wait hook cancels immediately -> child terminated and reaped cleanly
+    FakeWaitCtx ctx = { .return_rc = -ECANCELED };
+    gltf_blend_set_wait_hook(fake_blend_wait_hook, &ctx);
+
+    char out_glb[512] = {0};
+    struct timespec t0 = {0}, t1 = {0};
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int rc_cancel = gltf_blend_export_to_glb(fake_blend, out_glb, sizeof out_glb);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double cancel_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
+                       (double)(t1.tv_nsec - t0.tv_nsec) * 1.0e-6;
+    CHECK(rc_cancel != 0, "canceled blender export returns error");
+    CHECK(ctx.calls == 1 && ctx.last_pidfd >= 0 && ctx.last_timeout_ms == 500u,
+          "pidfd wait hook invoked with valid pidfd and configured timeout");
+    CHECK(cancel_ms < 2000.0, "canceled hanging child terminated promptly via pidfd_send_signal");
+
+    // 2. No wait hook -> monotonic poll(2) timeout kills & reaps hanging child around 500ms
+    gltf_blend_set_wait_hook(nullptr, nullptr);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int rc_tmo = gltf_blend_export_to_glb(fake_blend, out_glb, sizeof out_glb);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double tmo_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
+                    (double)(t1.tv_nsec - t0.tv_nsec) * 1.0e-6;
+    CHECK(rc_tmo != 0, "timed-out blender export returns error");
+    CHECK(tmo_ms >= 400.0 && tmo_ms < 3000.0, "monotonic pidfd timeout bounded and reaped cleanly");
+
+    // Restore environment and remove temp files
+    if (old_bin != nullptr) setenv("ENGINE_BLENDER", saved_bin, 1);
+    else unsetenv("ENGINE_BLENDER");
+    if (old_tmo != nullptr) setenv("ENGINE_BLENDER_TIMEOUT_MS", saved_tmo, 1);
+    else unsetenv("ENGINE_BLENDER_TIMEOUT_MS");
+    unlink(fake_blend);
+    unlink(fake_bin);
+}
+
 int main(void) {
     printf("[Test] Running Strict ISO C23 glTF 2.0 + Native Blender (.blend) Suite...\n");
     test_yup_to_zup_and_tangents();
     test_synthetic_glb_extensions();
+    test_blend_pidfd_hook_and_timeout_isolation();
     test_real_blender_blend_roundtrip();
     if (s_failures != 0) {
         fprintf(stderr, "[FAIL] test_gltf: %d check(s) failed\n", s_failures);

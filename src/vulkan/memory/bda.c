@@ -233,6 +233,40 @@ static bool free_push(BdaBlock *b, BdaRange range) {
     return true;
 }
 
+static bool bda_align_up_checked(VkDeviceSize v, VkDeviceSize align, VkDeviceSize *out) {
+    if (align == 0u || (align & (align - 1u)) != 0u) {
+        return false;
+    }
+    VkDeviceSize mask = align - 1u;
+    if (v > UINT64_MAX - mask) {
+        return false;
+    }
+    *out = (v + mask) & ~mask;
+    return true;
+}
+
+static VkDeviceSize bda_choose_slab_cap(const BdaPool *pool, VkDeviceSize alloc_size) {
+    // Progressive geometric slab growth: start compact (4 MiB UMA / 8 MiB discrete) so empty or
+    // light worlds never commit a full 40-64 MiB upfront, doubling per block up to pool->slab_size
+    // while advancing cleanly to the smallest geometric step that fits alloc_size.
+    VkDeviceSize base_step = s_bda_sys.unified_uma ? (4ull * 1024ull * 1024ull)
+                                                   : (8ull * 1024ull * 1024ull);
+    uint32_t shift = pool->block_count < 4u ? pool->block_count : 4u;
+    VkDeviceSize target_step = base_step << shift;
+    if (target_step == 0u || target_step > pool->slab_size) {
+        target_step = pool->slab_size;
+    }
+    while (target_step < alloc_size && target_step < pool->slab_size) {
+        if (target_step > pool->slab_size / 2u) {
+            target_step = pool->slab_size;
+            break;
+        }
+        target_step <<= 1u;
+    }
+    VkDeviceSize doubled = (alloc_size <= (VkDeviceSize)UINT32_MAX / 2u) ? (alloc_size * 2u) : alloc_size;
+    return target_step >= alloc_size ? target_step : doubled;
+}
+
 static BdaSlice alloc_from_pool(VulkanContext *vk, BdaPool *pool, VkDeviceSize size, VkDeviceSize align) {
     if (pool == nullptr || size == 0) {
         return (BdaSlice){0};
@@ -240,14 +274,24 @@ static BdaSlice alloc_from_pool(VulkanContext *vk, BdaPool *pool, VkDeviceSize s
     if (align == 0) {
         align = BDA_CACHE_LINE_ALIGN;
     }
-    VkDeviceSize alloc_size = (size + align - 1u) & ~(align - 1u);
+    VkDeviceSize alloc_size = 0;
+    if (!bda_align_up_checked(size, align, &alloc_size) ||
+        alloc_size == 0u || alloc_size > (VkDeviceSize)UINT32_MAX) {
+        fprintf(stderr, "[BDA Error] Invalid allocation size/align (%llu, %llu)\n",
+                (unsigned long long)size, (unsigned long long)align);
+        return (BdaSlice){0};
+    }
 
     for (BdaBlock *b = pool->blocks; b != nullptr; b = b->next) {
         for (uint32_t i = 0; i < b->free_count; ++i) {
             BdaRange *ranges = block_ranges(b);
-            VkDeviceSize cur = (ranges[i].offset + align - 1u) & ~(align - 1u);
+            VkDeviceSize cur = 0;
+            if (!bda_align_up_checked(ranges[i].offset, align, &cur) ||
+                cur > (VkDeviceSize)UINT32_MAX) {
+                continue;
+            }
             VkDeviceSize pad = cur - ranges[i].offset;
-            if (pad + alloc_size <= ranges[i].size) {
+            if (pad <= ranges[i].size && alloc_size <= ranges[i].size - pad) {
                 BdaSlice slice = {
                     .cpu    = b->base_cpu != nullptr ? b->base_cpu + cur : nullptr,
                     .gpu    = b->base_gpu != 0 ? b->base_gpu + cur : 0,
@@ -255,7 +299,7 @@ static BdaSlice alloc_from_pool(VulkanContext *vk, BdaPool *pool, VkDeviceSize s
                     .offset = (uint32_t)cur,
                     .buffer = b->buffer,
                 };
-                VkDeviceSize rem = ranges[i].size - (pad + alloc_size);
+                VkDeviceSize rem = ranges[i].size - pad - alloc_size;
                 if (pad > 0 && rem > 0) {
                     ranges[i].size = pad;
                     if (!free_push(b, (BdaRange){ cur + alloc_size, rem })) {
@@ -274,8 +318,10 @@ static BdaSlice alloc_from_pool(VulkanContext *vk, BdaPool *pool, VkDeviceSize s
                 return slice;
             }
         }
-        VkDeviceSize cur = (b->allocated + align - 1u) & ~(align - 1u);
-        if (cur >= b->allocated && cur + alloc_size <= b->capacity) {
+        VkDeviceSize cur = 0;
+        if (bda_align_up_checked(b->allocated, align, &cur) &&
+            cur <= (VkDeviceSize)UINT32_MAX &&
+            cur <= b->capacity && alloc_size <= b->capacity - cur) {
             if (cur > b->allocated) {
                 if (!free_push(b, (BdaRange){ b->allocated, cur - b->allocated })) {
                     continue;
@@ -293,8 +339,7 @@ static BdaSlice alloc_from_pool(VulkanContext *vk, BdaPool *pool, VkDeviceSize s
         }
     }
 
-    // Need a new slab block
-    VkDeviceSize slab_cap = pool->slab_size > alloc_size ? pool->slab_size : alloc_size * 2u;
+    VkDeviceSize slab_cap = bda_choose_slab_cap(pool, alloc_size);
     BdaBlock *new_block = calloc(1, sizeof(BdaBlock));
     if (new_block == nullptr) {
         return (BdaSlice){0};
@@ -312,7 +357,12 @@ static BdaSlice alloc_from_pool(VulkanContext *vk, BdaPool *pool, VkDeviceSize s
     pool->block_count++;
     pool->total_bytes += slab_cap;
 
-    VkDeviceSize cur = (new_block->allocated + align - 1u) & ~(align - 1u);
+    VkDeviceSize cur = 0;
+    if (!bda_align_up_checked(new_block->allocated, align, &cur) ||
+        cur > (VkDeviceSize)UINT32_MAX || cur > new_block->capacity ||
+        alloc_size > new_block->capacity - cur) {
+        return (BdaSlice){0};
+    }
     BdaSlice slice = {
         .cpu    = new_block->base_cpu != nullptr ? new_block->base_cpu + cur : nullptr,
         .gpu    = new_block->base_gpu != 0 ? new_block->base_gpu + cur : 0,
@@ -373,9 +423,9 @@ int bda_system_init(VulkanContext *vk) {
         .is_host_mapped = true,
     };
 
-    // Per-frame 4-slice transient bump ring (8 MiB on UMA iGPUs = 2 MiB/slice,
-    // 16 MiB on discrete GPUs = 4 MiB/slice).
-    VkDeviceSize transient_bytes = uma ? (8ull * 1024ull * 1024ull) : (16ull * 1024ull * 1024ull);
+    // Per-frame 4-slice transient bump ring (2 MiB on UMA iGPUs = 512 KiB/slice,
+    // 4 MiB on discrete GPUs = 1 MiB/slice; peak frame transient usage is < 64 KiB).
+    VkDeviceSize transient_bytes = uma ? (2ull * 1024ull * 1024ull) : (4ull * 1024ull * 1024ull);
     VkBufferUsageFlags transient_usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
@@ -385,15 +435,29 @@ int bda_system_init(VulkanContext *vk) {
                                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
                                           (uma ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0u);
-    (void)create_raw_block(vk, transient_bytes, transient_usage,
-                           transient_mem, 0.75f, true, &s_bda_sys.transient_ring);
+    int tr_rc = create_raw_block(vk, transient_bytes, transient_usage,
+                                 transient_mem, 0.75f, true, &s_bda_sys.transient_ring);
+    if (tr_rc != 0) {
+        VkMemoryPropertyFlags fallback_mem = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                             VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        tr_rc = create_raw_block(vk, transient_bytes, transient_usage,
+                                 fallback_mem, 0.50f, true, &s_bda_sys.transient_ring);
+    }
+    if (tr_rc != 0 || s_bda_sys.transient_ring.buffer == VK_NULL_HANDLE ||
+        s_bda_sys.transient_ring.base_cpu == nullptr ||
+        s_bda_sys.transient_ring.capacity < BDA_TRANSIENT_SLICES) {
+        fprintf(stderr, "[BDA Error] Failed to initialize %llu-byte transient ring\n",
+                (unsigned long long)transient_bytes);
+        destroy_raw_block(vk, &s_bda_sys.transient_ring);
+        s_bda_sys = (BdaSystem){0};
+        return -1;
+    }
     vulkan_name_object(vk, VK_OBJECT_TYPE_BUFFER, (uint64_t)s_bda_sys.transient_ring.buffer,
                        "BDA:TransientRing");
-    if (s_bda_sys.transient_ring.capacity >= BDA_TRANSIENT_SLICES) {
-        VkDeviceSize slice_cap = s_bda_sys.transient_ring.capacity / BDA_TRANSIENT_SLICES;
-        for (uint32_t i = 0; i < BDA_TRANSIENT_SLICES; ++i) {
-            s_bda_sys.transient_at[i] = slice_cap * (VkDeviceSize)i;
-        }
+    VkDeviceSize slice_cap = s_bda_sys.transient_ring.capacity / BDA_TRANSIENT_SLICES;
+    for (uint32_t i = 0; i < BDA_TRANSIENT_SLICES; ++i) {
+        s_bda_sys.transient_at[i] = slice_cap * (VkDeviceSize)i;
     }
 
     s_bda_sys.is_initialized = true;
@@ -466,8 +530,10 @@ BdaSlice bda_alloc_transient(VulkanContext *vk, VkDeviceSize size, VkDeviceSize 
     if (at < base) {
         at = base;
     }
-    VkDeviceSize cur = (at + align - 1u) & ~(align - 1u);
-    if (cur < at || size > slice_cap || cur + size > end) {
+    VkDeviceSize cur = 0;
+    if (!bda_align_up_checked(at, align, &cur) ||
+        size > (VkDeviceSize)UINT32_MAX || cur > (VkDeviceSize)UINT32_MAX ||
+        cur > end || size > end - cur) {
         fprintf(stderr,
                 "[BDA Error] Transient slice %u overflow (%llu requested, %llu/%llu used)\n",
                 slot,

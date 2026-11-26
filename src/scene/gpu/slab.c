@@ -271,6 +271,137 @@ uint32_t scene_register_mesh_pbr(const ScenePbrCorner *corners, uint32_t corner_
     return id;
 }
 
+uint32_t scene_register_mesh_prebaked(const SceneMeshlet *meshlets, uint32_t ml_cnt,
+                                      const ScenePackedVertex *verts, uint32_t vx_cnt,
+                                      const uint32_t *tris, uint32_t tr_cnt) {
+    if (!g_scene.ready || g_scene.mesh_count >= K_SCENE_MAX_MESHES || !scene_ensure_gpu_ready() ||
+        meshlets == nullptr || verts == nullptr || tris == nullptr ||
+        ml_cnt == 0u || vx_cnt == 0u || tr_cnt == 0u) {
+        return K_SCENE_INVALID_MESH;
+    }
+    const SceneMeshletBuild build = {
+        .meshlets       = (SceneMeshlet *)meshlets,
+        .meshlet_count  = ml_cnt,
+        .vertices       = (ScenePackedVertex *)verts,
+        .vertex_count   = vx_cnt,
+        .triangles      = (uint32_t *)tris,
+        .triangle_count = tr_cnt,
+    };
+    const uint32_t id = g_scene.mesh_count;
+    if (upload_mesh_build(id, &build) != 0) {
+        return K_SCENE_INVALID_MESH;
+    }
+    g_scene.mesh_count++;
+    return id;
+}
+
+uint32_t scene_alloc_stream_slot(uint32_t max_meshlets, uint32_t max_verts, uint32_t max_tris) {
+    if (!g_scene.ready || g_scene.mesh_count >= K_SCENE_MAX_MESHES || !scene_ensure_gpu_ready() ||
+        max_meshlets == 0u || max_verts == 0u || max_tris == 0u) {
+        return K_SCENE_INVALID_MESH;
+    }
+    if (g_scene.slab_ml_cursor + max_meshlets > K_SCENE_MAX_MESHLETS ||
+        g_scene.slab_vx_cursor + max_verts > K_SCENE_VERT_SLAB_CAP ||
+        g_scene.slab_tr_cursor + max_tris > K_SCENE_TRI_SLAB_CAP) {
+        fprintf(stderr, "[Scene] Stream slot allocation exceeds BDA slab (ml=%u/%u, vx=%u/%u, tr=%u/%u)\n",
+                g_scene.slab_ml_cursor + max_meshlets, K_SCENE_MAX_MESHLETS,
+                g_scene.slab_vx_cursor + max_verts, K_SCENE_VERT_SLAB_CAP,
+                g_scene.slab_tr_cursor + max_tris, K_SCENE_TRI_SLAB_CAP);
+        return K_SCENE_INVALID_MESH;
+    }
+
+    const uint32_t id      = g_scene.mesh_count++;
+    const uint32_t ml_base = g_scene.slab_ml_cursor;
+    const uint32_t vx_base = g_scene.slab_vx_cursor;
+    const uint32_t tr_base = g_scene.slab_tr_cursor;
+    g_scene.slab_ml_cursor += max_meshlets;
+    g_scene.slab_vx_cursor += max_verts;
+    g_scene.slab_tr_cursor += max_tris;
+
+    g_scene.meshes[id] = (SceneMeshRecord){
+        .used           = true,
+        .is_stream_slot = true,
+        .first_meshlet  = ml_base,
+        .meshlet_count  = 0u,
+        .vert_offset    = vx_base,
+        .vert_count     = 0u,
+        .tri_offset     = tr_base,
+        .tri_count      = 0u,
+        .cap_meshlets   = max_meshlets,
+        .cap_verts      = max_verts,
+        .cap_tris       = max_tris,
+    };
+    return id;
+}
+
+bool scene_stream_slot_retired(uint32_t mesh_id) {
+    if (!g_scene.ready || mesh_id >= g_scene.mesh_count) {
+        return false;
+    }
+    const SceneMeshRecord *rec = &g_scene.meshes[mesh_id];
+    if (!rec->used || !rec->is_stream_slot) {
+        return false;
+    }
+    return scene_point_retired(rec->last_used_point);
+}
+
+int scene_upload_stream_slot(uint32_t mesh_id,
+                             const SceneMeshlet *meshlets, uint32_t ml_cnt,
+                             const ScenePackedVertex *verts, uint32_t vx_cnt,
+                             const uint32_t *tris, uint32_t tr_cnt) {
+    if (!g_scene.ready || mesh_id >= g_scene.mesh_count) {
+        return -1;
+    }
+    SceneMeshRecord *rec = &g_scene.meshes[mesh_id];
+    if (!rec->used || !rec->is_stream_slot) {
+        return -1;
+    }
+    if (!scene_point_retired(rec->last_used_point)) {
+        return -2; // Timeline semaphore not yet retired; retry once GPU finishes prior frame
+    }
+    if (ml_cnt == 0u || vx_cnt == 0u || tr_cnt == 0u) {
+        rec->meshlet_count = 0u;
+        rec->vert_count    = 0u;
+        rec->tri_count     = 0u;
+        return 0;
+    }
+    if (meshlets == nullptr || verts == nullptr || tris == nullptr ||
+        ml_cnt > rec->cap_meshlets || vx_cnt > rec->cap_verts || tr_cnt > rec->cap_tris) {
+        return -1;
+    }
+
+    const SceneMeshletBuild b = {
+        .meshlets       = (SceneMeshlet *)meshlets,
+        .meshlet_count  = ml_cnt,
+        .vertices       = (ScenePackedVertex *)verts,
+        .vertex_count   = vx_cnt,
+        .triangles      = (uint32_t *)tris,
+        .triangle_count = tr_cnt,
+    };
+    if (upload_mesh_build_at(mesh_id, rec->first_meshlet, rec->vert_offset,
+                             rec->tri_offset, &b) != 0) {
+        return -1;
+    }
+    rec->meshlet_count = ml_cnt;
+    rec->vert_count    = vx_cnt;
+    rec->tri_count     = tr_cnt;
+    compute_mesh_proxy_meta(rec, &b);
+    return 0;
+}
+
+void scene_set_mesh_proxy_shape(uint32_t mesh_id, uint32_t proxy_kind, const float params[3]) {
+    if (!g_scene.ready || mesh_id >= g_scene.mesh_count || !g_scene.meshes[mesh_id].used ||
+        params == nullptr) {
+        return;
+    }
+    SceneMeshRecord *rec = &g_scene.meshes[mesh_id];
+    rec->proxy_kind       = proxy_kind;
+    rec->proxy_params[0]  = params[0];
+    rec->proxy_params[1]  = params[1];
+    rec->proxy_params[2]  = params[2];
+    rec->has_custom_proxy = true;
+}
+
 SceneSlabMark scene_slab_mark(void) {
     return (SceneSlabMark){
         .mesh_count = g_scene.mesh_count,

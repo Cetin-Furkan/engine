@@ -118,6 +118,7 @@ EcsEntity ecs_spawn(EcsWorld *w, const char *name, EcsKind kind,
     w->depth[dense]        = 0u;
     w->dirty[dense]        = (uint8_t)(ECS_DIRTY_LOCAL | ECS_DIRTY_WORLD);
 
+    w->local_center[dense][0] = 0.0f; w->local_center[dense][1] = 0.0f; w->local_center[dense][2] = 0.0f;
     w->local_ext[dense][0] = 60.0f; w->local_ext[dense][1] = 60.0f; w->local_ext[dense][2] = 60.0f;
     w->local_rad[dense]    = 84.0f;
     w->world_aabb_min[dense][0] = -60.0f; w->world_aabb_min[dense][1] = -60.0f; w->world_aabb_min[dense][2] = -60.0f;
@@ -158,6 +159,7 @@ static void move_dense_slot(EcsWorld *w, uint32_t dst, uint32_t src) {
     w->depth[dst]        = w->depth[src];
     w->dirty[dst]        = w->dirty[src];
 
+    memcpy(w->local_center[dst],   w->local_center[src],   sizeof(w->local_center[dst]));
     memcpy(w->local_ext[dst],      w->local_ext[src],      sizeof(w->local_ext[dst]));
     w->local_rad[dst] = w->local_rad[src];
     memcpy(w->world_aabb_min[dst], w->world_aabb_min[src], sizeof(w->world_aabb_min[dst]));
@@ -259,10 +261,39 @@ void ecs_set_local_bounds(EcsWorld *w, EcsEntity e, const float half_ext[3], flo
     if (d == ECS_INVALID_DENSE || half_ext == nullptr) {
         return;
     }
-    w->local_ext[d][0] = fmaxf(fabsf(half_ext[0]), 1.0f);
-    w->local_ext[d][1] = fmaxf(fabsf(half_ext[1]), 1.0f);
-    w->local_ext[d][2] = fmaxf(fabsf(half_ext[2]), 1.0f);
-    w->local_rad[d]    = fmaxf(radius, 1.0f);
+    constexpr float k_min_ext = 1.0e-4f;
+    w->local_center[d][0] = 0.0f;
+    w->local_center[d][1] = 0.0f;
+    w->local_center[d][2] = 0.0f;
+    w->local_ext[d][0] = isfinite(half_ext[0]) ? fmaxf(fabsf(half_ext[0]), k_min_ext) : k_min_ext;
+    w->local_ext[d][1] = isfinite(half_ext[1]) ? fmaxf(fabsf(half_ext[1]), k_min_ext) : k_min_ext;
+    w->local_ext[d][2] = isfinite(half_ext[2]) ? fmaxf(fabsf(half_ext[2]), k_min_ext) : k_min_ext;
+    w->local_rad[d]    = isfinite(radius)      ? fmaxf(fabsf(radius),      k_min_ext) : k_min_ext;
     w->comp_mask[d]   |= ECS_COMP_BOUNDS;
     w->dirty[d]       |= (uint8_t)ECS_DIRTY_WORLD;
+}
+
+void ecs_set_local_bounds_box(EcsWorld *w, EcsEntity e,
+                              const float local_min[3], const float local_max[3]) {
+    uint32_t d = ecs_dense_index(w, e);
+    if (d == ECS_INVALID_DENSE || local_min == nullptr || local_max == nullptr) {
+        return;
+    }
+    constexpr float k_min_ext = 1.0e-4f;
+    float ex[3];
+    for (uint32_t a = 0u; a < 3u; ++a) {
+        float lo = isfinite(local_min[a]) ? local_min[a] : 0.0f;
+        float hi = isfinite(local_max[a]) ? local_max[a] : 0.0f;
+        if (lo > hi) {
+            float tmp = lo;
+            lo = hi;
+            hi = tmp;
+        }
+        w->local_center[d][a] = 0.5f * (lo + hi);
+        ex[a]                 = fmaxf(0.5f * (hi - lo), k_min_ext);
+        w->local_ext[d][a]    = ex[a];
+    }
+    w->local_rad[d]  = fmaxf(sqrtf(ex[0] * ex[0] + ex[1] * ex[1] + ex[2] * ex[2]), k_min_ext);
+    w->comp_mask[d] |= ECS_COMP_BOUNDS;
+    w->dirty[d]     |= (uint8_t)ECS_DIRTY_WORLD;
 }

@@ -370,6 +370,7 @@ int world_builder_commit(const WorldBuilder *wb) {
         solid_kind_reset();
         mesh_kind_reset();
         terrain_kind_reset();
+        light_kind_reset();
         spin_clear();
         return -1;
     }
@@ -418,12 +419,23 @@ int world_build_procedural_cathedral(void) {
             }
         }
     }
+    // 5. Studio 3-point analytic PBR lights (select & drag/rotate with 3D gizmos!)
+    {
+        const float warm_col[3]   = { 1.00f, 0.64f, 0.28f };
+        const float cyan_col[3]   = { 0.26f, 0.78f, 1.00f };
+        const float violet_col[3] = { 0.84f, 0.42f, 1.00f };
+        const float spot_dir[3]   = { 0.0f,  0.12f, -1.0f };
+        (void)light_kind_spawn_point("Key_Amber",  (Coord){ -360.0f, -260.0f, 290.0f }, warm_col,   20.0f, 1150.0f, 16.0f);
+        (void)light_kind_spawn_point("Rim_Cyan",   (Coord){  380.0f,  260.0f, 310.0f }, cyan_col,   18.0f, 1150.0f, 16.0f);
+        (void)light_kind_spawn_spot ("Vault_Spot", (Coord){    0.0f,  -40.0f, 560.0f }, spot_dir,   violet_col, 28.0f, 1350.0f, 0.28f, 0.62f, 18.0f);
+        table_publish();
+    }
     ecs_propagate_transforms(ecs);
     if (table_count() > 0) {
         table_select_quiet(0);
     }
 
-    printf("[WorldBuilder] Procedurally constructed World 7: %u cubes, %u non-cube solids, %u hierarchy links (smooth=%s)\n",
+    printf("[WorldBuilder] Procedurally constructed World 7: %u cubes, %u non-cube solids, %u hierarchy links, 3 analytic PBR lights (smooth=%s)\n",
            wb.cubes_placed, wb.solids_placed, hier_links, wb.smooth_solids ? "yes" : "no");
     fflush(stdout);
     return 0;

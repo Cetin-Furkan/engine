@@ -1,5 +1,6 @@
 #include "frame/solid.h"
 #include "frame/material.h"
+#include "lighting/lighting.h"
 #include "scene/scene.h"
 #include "vulkan/bda.h"
 #include "vulkan/pipe.h"
@@ -190,6 +191,22 @@ static bool solid_ensure_ready(void) {
     }
 
     const SceneCorner *baked = (const SceneCorner *)bake_buf.map;
+    static const uint32_t k_proxy_kind[6][2] = {
+        { LIGHTING_PROXY_ELLIPSOID, LIGHTING_PROXY_ELLIPSOID }, // Tetrahedron
+        { LIGHTING_PROXY_ELLIPSOID, LIGHTING_PROXY_ELLIPSOID }, // Octahedron
+        { LIGHTING_PROXY_ELLIPSOID, LIGHTING_PROXY_ELLIPSOID }, // Icosahedron
+        { LIGHTING_PROXY_CYLINDER,  LIGHTING_PROXY_CYLINDER  }, // Cylinder
+        { LIGHTING_PROXY_CONE,      LIGHTING_PROXY_CONE      }, // Cone
+        { LIGHTING_PROXY_TORUS,     LIGHTING_PROXY_TORUS     }, // Torus
+    };
+    static const float k_proxy_params[6][2][3] = {
+        { { 0.52f, 0.52f, 0.52f }, { 1.00f, 1.00f, 1.00f } }, // Tetrahedron (faceted inscribed / rounded unit sphere)
+        { { 0.72f, 0.72f, 0.72f }, { 1.00f, 1.00f, 1.00f } }, // Octahedron  (faceted tight / rounded unit sphere)
+        { { 0.86f, 0.86f, 0.86f }, { 1.00f, 1.00f, 1.00f } }, // Icosahedron (faceted tight / rounded unit sphere)
+        { { 0.72f, 0.85f, 0.72f }, { 0.72f, 0.85f, 0.72f } }, // Cylinder (k_cyl_r, k_cyl_y)
+        { { 0.78f, 0.88f, 0.78f }, { 0.78f, 0.88f, 0.78f } }, // Cone     (k_cone_r, k_cone_y)
+        { { 0.70f, 0.26f, 0.00f }, { 0.70f, 0.26f, 0.00f } }, // Torus    (k_torus_r, k_torus_s)
+    };
     for (uint32_t k = 0u; k < 6u; ++k) {
         for (uint32_t c = 0u; c < 2u; ++c) {
             uint32_t mid = scene_register_mesh(baked + k_first[k][c], k_count[k][c], 0.30f);
@@ -197,6 +214,7 @@ static bool solid_ensure_ready(void) {
                 da_buffer_destroy(vk, &bake_buf);
                 return false;
             }
+            scene_set_mesh_proxy_shape(mid, k_proxy_kind[k][c], k_proxy_params[k][c]);
             s_mesh_ids[k][c] = mid;
         }
     }

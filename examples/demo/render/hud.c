@@ -3,6 +3,7 @@
 #include "frame/frame.h"
 #include "frame/pass.h"
 #include "frame/world.h"
+#include "world/kind/human_stream.h"
 #include "ecs/ecs.h"
 #include "gizmo/gizmo.h"
 #include "graph/graph.h"
@@ -356,6 +357,19 @@ void hud_prepare(uint32_t frame_ms, bool have_stamp, uint64_t modifier) {
     wrote[4] = snprintf(s_line[4], sizeof s_line[4], "gpu %u+%u us  bda %.1fM", comp_us, rend_us, bda_mib);
 
     uint32_t lines = k_hud_base_lines;
+    HumanStreamStats hs = {0};
+    human_stream_get_stats(&hs);
+    if (hs.active && lines < k_hud_max_lines) {
+        wrote[lines] = snprintf(s_line[lines], sizeof s_line[lines],
+                                "HSTRM %u/%u %uk/%ukT %.1fM io=%llu ev=%llu",
+                                hs.resident_patches, hs.total_patches,
+                                (hs.resident_lod2_tris + 500u) / 1000u,
+                                (hs.disk_lod2_tris_total + 500u) / 1000u,
+                                (double)(hs.cache_vram_bytes + hs.lod0_vram_bytes) / (1024.0 * 1024.0),
+                                (unsigned long long)hs.uring_reads_total,
+                                (unsigned long long)hs.evictions_total);
+        lines++;
+    }
     LightingDebugView dbg_v = lighting_debug_view();
     if (dbg_v != LIGHTING_DEBUG_LIT && lines < k_hud_max_lines) {
         wrote[lines] = snprintf(s_line[lines], sizeof s_line[lines],
@@ -416,6 +430,20 @@ void hud_prepare(uint32_t frame_ms, bool have_stamp, uint64_t modifier) {
                                 fmt_s, (double)pbs.last_exposure_scale,
                                 pbs.bloom_enabled ? "ON" : "OFF");
         lines++;
+        if (lines < k_hud_max_lines) {
+            LightingBenchStats lbs = {0};
+            lighting_get_stats(&lbs);
+            float sun_el = 0.0f, sun_az = 0.0f;
+            lighting_get_sun_angles(&sun_el, &sun_az);
+            wrote[lines] = snprintf(s_line[lines], sizeof s_line[lines],
+                                    "SKY %.0f/%.0f IBL=%s CSM=%u L=%u",
+                                    (double)(sun_el * 57.2957795f),
+                                    (double)(sun_az * 57.2957795f),
+                                    lbs.ibl_ready ? "ON" : "OFF",
+                                    lbs.csm_cascades,
+                                    lbs.active_lights);
+            lines++;
+        }
         RgProfileSnapshot snap = {0};
         rg_get_profile(&snap);
         for (uint32_t p = 0u; p < snap.pass_count && lines < k_hud_max_lines; ++p) {

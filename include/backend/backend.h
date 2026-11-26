@@ -15,6 +15,7 @@
 
 [[nodiscard]] int  backend_init(VulkanContext *vk);
 void               backend_shutdown(VulkanContext *vk);
+void               backend_claim_frame(VkSemaphore acquire, uint64_t signal_point);
 
 // Updates the active zoom-driven quadtree cut around (focus_x, focus_y, zoom),
 // dynamically streams high-LOD tiles from the SSD (.gmpack) via 64B Stateful

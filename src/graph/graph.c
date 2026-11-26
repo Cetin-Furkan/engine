@@ -3,9 +3,11 @@
 #include <stdio.h>
 #include <string.h>
 
-// Double-buffered hardware timestamp query slots: 2 slots x 24 passes x 2 stamps = 96 queries.
+// Quad-buffered hardware timestamp query slots: 4 slots x 24 passes x 2 stamps = 192 queries.
+// Synchronized against the engine's acquire timeline semaphore (matching the 4-slice BDA ring)
+// so host vkResetQueryPool never races an in-flight GPU submission.
 enum : uint32_t {
-    k_rg_frame_slots   = 2u,
+    k_rg_frame_slots   = 4u,
     k_rg_stamps_slot   = RG_MAX_PASSES * 2u,
     k_rg_total_queries = k_rg_frame_slots * k_rg_stamps_slot,
 };
@@ -14,17 +16,21 @@ typedef struct RgSlotRecord {
     char       names[RG_MAX_PASSES][24];
     RgPassType types[RG_MAX_PASSES];
     uint32_t   pass_count;
+    uint64_t   signal_point;
     bool       armed;
 } RgSlotRecord;
 
-static VulkanContext               *s_vk             = nullptr;
-static VkQueryPool                  s_query_pool     = VK_NULL_HANDLE;
-static float                        s_ts_period_ns   = 0.0f;
-static uint32_t                     s_ts_valid_bits  = 0u;
-static bool                         s_ts_host_reset  = false;
-static uint32_t                     s_slot_reset_msk = 0u;
+static VulkanContext               *s_vk              = nullptr;
+static VkQueryPool                  s_query_pool      = VK_NULL_HANDLE;
+static VkSemaphore                  s_acquire_sem     = VK_NULL_HANDLE;
+static uint64_t                     s_cur_signal_pt   = 0u;
+static uint64_t                     s_last_prof_pt    = 0u;
+static float                        s_ts_period_ns    = 0.0f;
+static uint32_t                     s_ts_valid_bits   = 0u;
+static bool                         s_ts_host_reset   = false;
+static uint32_t                     s_slot_reset_msk  = 0u;
 static RgSlotRecord                 s_slot_rec[k_rg_frame_slots];
-static RgProfileSnapshot            s_profile        = {0};
+static RgProfileSnapshot            s_profile         = {0};
 static PFN_vkCmdBeginDebugUtilsLabelEXT s_cmd_begin_label = nullptr;
 static PFN_vkCmdEndDebugUtilsLabelEXT   s_cmd_end_label   = nullptr;
 
@@ -164,9 +170,21 @@ static void rg_harvest_slot(uint32_t slot) {
         s_query_pool == VK_NULL_HANDLE || s_ts_period_ns <= 0.0f) {
         return;
     }
+    const uint64_t wait_pt = s_slot_rec[slot].signal_point;
+    if (wait_pt != 0u) {
+        if (s_acquire_sem == VK_NULL_HANDLE) {
+            return;
+        }
+        uint64_t done = 0u;
+        if (vkGetSemaphoreCounterValue(s_vk->device, s_acquire_sem, &done) != VK_SUCCESS ||
+            done < wait_pt) {
+            return;
+        }
+    }
     const uint32_t count = s_slot_rec[slot].pass_count;
     if (count == 0u || count > RG_MAX_PASSES) {
-        s_slot_rec[slot].armed = false;
+        s_slot_rec[slot].armed        = false;
+        s_slot_rec[slot].signal_point = 0u;
         return;
     }
     const uint32_t first_q = slot * k_rg_stamps_slot;
@@ -184,13 +202,20 @@ static void rg_harvest_slot(uint32_t slot) {
             return;
         }
     }
-    s_slot_rec[slot].armed = false;
+    s_slot_rec[slot].armed        = false;
+    s_slot_rec[slot].signal_point = 0u;
     if (s_ts_host_reset) {
         vkResetQueryPool(s_vk->device, s_query_pool, first_q, k_rg_stamps_slot);
         s_slot_reset_msk |= (1u << slot);
     }
     if (res != VK_SUCCESS) {
         return;
+    }
+    if (wait_pt != 0u && wait_pt < s_last_prof_pt) {
+        return;
+    }
+    if (wait_pt != 0u) {
+        s_last_prof_pt = wait_pt;
     }
 
     RgProfileSnapshot snap = {0};
@@ -252,6 +277,9 @@ void rg_shutdown(VulkanContext *vk) {
         vkDestroyQueryPool(vk->device, s_query_pool, nullptr);
     }
     s_query_pool      = VK_NULL_HANDLE;
+    s_acquire_sem     = VK_NULL_HANDLE;
+    s_cur_signal_pt   = 0u;
+    s_last_prof_pt    = 0u;
     s_vk              = nullptr;
     s_ts_period_ns    = 0.0f;
     s_ts_valid_bits   = 0u;
@@ -263,17 +291,57 @@ void rg_shutdown(VulkanContext *vk) {
     s_profile = (RgProfileSnapshot){0};
 }
 
+void rg_claim_frame(VkSemaphore acquire, uint64_t signal_point) {
+    if (acquire != VK_NULL_HANDLE) {
+        s_acquire_sem = acquire;
+    }
+    s_cur_signal_pt = signal_point;
+    for (uint32_t i = 0u; i < k_rg_frame_slots; ++i) {
+        if (s_slot_rec[i].armed) {
+            rg_harvest_slot(i);
+        }
+    }
+}
+
+void rg_abort_frame(uint64_t signal_point) {
+    if (signal_point != 0u) {
+        for (uint32_t i = 0u; i < k_rg_frame_slots; ++i) {
+            if (s_slot_rec[i].signal_point == signal_point) {
+                s_slot_rec[i].armed        = false;
+                s_slot_rec[i].signal_point = 0u;
+                s_slot_rec[i].pass_count   = 0u;
+            }
+        }
+        if (s_cur_signal_pt == signal_point) {
+            s_cur_signal_pt = 0u;
+        }
+    }
+}
+
 void rg_begin_frame(RgGraph *g, uint32_t frame_slot) {
     if (g == nullptr) {
         return;
     }
-    g->res_count       = 0u;
-    g->pass_count      = 0u;
-    g->executed_count  = 0u;
-    g->recorded_ts     = 0u;
-    g->frame_slot      = frame_slot % k_rg_frame_slots;
-    g->slot_reset_done = false;
-    rg_harvest_slot(g->frame_slot);
+    uint32_t chosen = frame_slot % k_rg_frame_slots;
+    rg_harvest_slot(chosen);
+    if (s_slot_rec[chosen].armed) {
+        for (uint32_t n = 1u; n < k_rg_frame_slots; ++n) {
+            uint32_t cand = (chosen + n) % k_rg_frame_slots;
+            rg_harvest_slot(cand);
+            if (!s_slot_rec[cand].armed) {
+                chosen = cand;
+                break;
+            }
+        }
+    }
+    g->res_count        = 0u;
+    g->pass_count       = 0u;
+    g->executed_count   = 0u;
+    g->recorded_ts      = 0u;
+    g->frame_slot       = chosen;
+    g->slot_reset_done  = false;
+    g->ts_skip          = false;
+    g->external_ts_open = false;
 }
 
 RgResHandle rg_import_image(RgGraph *g,
@@ -317,6 +385,7 @@ RgResHandle rg_import_buffer(RgGraph *g,
         .write_stage    = initial_write_stage,
         .write_access   = initial_write_access,
         .visible_stages = VK_PIPELINE_STAGE_2_NONE,
+        .visible_access = VK_ACCESS_2_NONE,
         .dirty_write    = (initial_write_stage != VK_PIPELINE_STAGE_2_NONE),
     };
     return h;
@@ -337,6 +406,7 @@ void rg_set_prior_access(RgGraph *g,
     r->read_stages    = read_stages;
     r->has_readers    = (read_stages != VK_PIPELINE_STAGE_2_NONE);
     r->visible_stages = VK_PIPELINE_STAGE_2_NONE;
+    r->visible_access = VK_ACCESS_2_NONE;
 }
 
 void rg_add_pass(RgGraph *g,
@@ -391,7 +461,8 @@ void rg_plan_pass_barriers(RgGraph *g, uint32_t pass_index, RgBarrierBatch *out_
         if (r->kind == RG_RES_IMAGE) {
             const bool layout_change = (r->layout != req.layout);
             const bool need_vis      = (!req.is_write) && (r->write_stage != VK_PIPELINE_STAGE_2_NONE) &&
-                                       ((r->visible_stages & req.stage) != req.stage);
+                                       (((r->visible_stages & req.stage) != req.stage) ||
+                                        ((r->visible_access & req.access) != req.access));
             const bool need_raw      = (r->dirty_write || need_vis) && !req.is_write;
             const bool need_waw      = r->dirty_write && req.is_write;
             const bool need_war      = r->has_readers && req.is_write;
@@ -477,16 +548,21 @@ void rg_plan_pass_barriers(RgGraph *g, uint32_t pass_index, RgBarrierBatch *out_
                 r->has_readers    = false;
                 r->read_stages    = VK_PIPELINE_STAGE_2_NONE;
                 r->visible_stages = VK_PIPELINE_STAGE_2_NONE;
+                r->visible_access = VK_ACCESS_2_NONE;
             } else {
                 r->dirty_write     = false;
-                r->visible_stages |= dst_stage;
+                if (layout_change || need_raw) {
+                    r->visible_stages |= dst_stage;
+                    r->visible_access |= dst_access;
+                }
                 r->has_readers     = true;
                 r->read_stages    |= req.stage;
             }
         } else {
             // BDA / buffer hazard tracking (coalesced into a single global VkMemoryBarrier2 per pass)
             const bool need_vis = (!req.is_write) && (r->write_stage != VK_PIPELINE_STAGE_2_NONE) &&
-                                  ((r->visible_stages & req.stage) != req.stage);
+                                  (((r->visible_stages & req.stage) != req.stage) ||
+                                   ((r->visible_access & req.access) != req.access));
             const bool need_raw = (r->dirty_write || need_vis) && !req.is_write;
             const bool need_waw = r->dirty_write && req.is_write;
             const bool need_war = r->has_readers && req.is_write;
@@ -547,9 +623,13 @@ void rg_plan_pass_barriers(RgGraph *g, uint32_t pass_index, RgBarrierBatch *out_
                 r->has_readers    = false;
                 r->read_stages    = VK_PIPELINE_STAGE_2_NONE;
                 r->visible_stages = VK_PIPELINE_STAGE_2_NONE;
+                r->visible_access = VK_ACCESS_2_NONE;
             } else {
                 r->dirty_write     = false;
-                r->visible_stages |= dst_stage;
+                if (need_raw) {
+                    r->visible_stages |= dst_stage;
+                    r->visible_access |= dst_access;
+                }
                 r->has_readers     = true;
                 r->read_stages    |= req.stage;
             }
@@ -569,18 +649,34 @@ static void pass_label_color(RgPassType t, float out_rgba[4]) {
     }
 }
 
-static bool rg_prepare_slot_ts(RgGraph *g, VkCommandBuffer cmd) {
+static bool rg_prepare_slot_ts(RgGraph *g, VkCommandBuffer cmd, bool allow_cmd_reset) {
+    if (g->ts_skip) {
+        return false;
+    }
     const bool use_ts = (s_query_pool != VK_NULL_HANDLE && s_vk != nullptr && s_ts_period_ns > 0.0f);
     if (!use_ts || g->slot_reset_done) {
         return use_ts;
     }
     const uint32_t slot  = g->frame_slot % k_rg_frame_slots;
     const uint32_t qbase = slot * k_rg_stamps_slot;
+    if (s_slot_rec[slot].armed) {
+        rg_harvest_slot(slot);
+        if (s_slot_rec[slot].armed) {
+            // All query slots are still executing on the GPU: skip timestamps for this frame
+            // rather than ever host-resetting or overwriting an in-flight query slot.
+            g->ts_skip = true;
+            return false;
+        }
+    }
     if ((s_slot_reset_msk & (1u << slot)) == 0u) {
         if (s_ts_host_reset && s_vk->device != VK_NULL_HANDLE) {
             vkResetQueryPool(s_vk->device, s_query_pool, qbase, k_rg_stamps_slot);
-        } else if (cmd != VK_NULL_HANDLE) {
+        } else if (allow_cmd_reset && cmd != VK_NULL_HANDLE) {
             vkCmdResetQueryPool(cmd, s_query_pool, qbase, k_rg_stamps_slot);
+        } else {
+            // Cannot invoke vkCmdResetQueryPool inside dynamic rendering without hostQueryReset.
+            g->ts_skip = true;
+            return false;
         }
     }
     s_slot_reset_msk  &= ~(1u << slot);
@@ -594,7 +690,7 @@ void rg_flush(RgGraph *g, VkCommandBuffer cmd) {
     }
     const uint32_t slot  = g->frame_slot % k_rg_frame_slots;
     const uint32_t qbase = slot * k_rg_stamps_slot;
-    const bool use_ts = rg_prepare_slot_ts(g, cmd);
+    const bool use_ts = rg_prepare_slot_ts(g, cmd, true);
 
     while (g->executed_count < g->pass_count) {
         uint32_t i = g->executed_count++;
@@ -626,7 +722,7 @@ void rg_flush(RgGraph *g, VkCommandBuffer cmd) {
         }
 
         if (use_ts && g->recorded_ts < RG_MAX_PASSES) {
-            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                  s_query_pool, qbase + g->recorded_ts * 2u);
         }
 
@@ -654,7 +750,8 @@ void rg_begin_external_pass(RgGraph *g, VkCommandBuffer cmd, const char *name, R
     }
     const uint32_t slot  = g->frame_slot % k_rg_frame_slots;
     const uint32_t qbase = slot * k_rg_stamps_slot;
-    const bool use_ts = rg_prepare_slot_ts(g, cmd);
+    const bool use_ts = rg_prepare_slot_ts(g, cmd, false);
+    g->external_ts_open = false;
     if (s_cmd_begin_label != nullptr) {
         VkDebugUtilsLabelEXT lbl = {
             .sType      = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT,
@@ -664,12 +761,13 @@ void rg_begin_external_pass(RgGraph *g, VkCommandBuffer cmd, const char *name, R
         s_cmd_begin_label(cmd, &lbl);
     }
     if (use_ts && g->recorded_ts < RG_MAX_PASSES) {
-        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                              s_query_pool, qbase + g->recorded_ts * 2u);
         s_slot_rec[slot].types[g->recorded_ts] = type;
         snprintf(s_slot_rec[slot].names[g->recorded_ts],
                  sizeof(s_slot_rec[slot].names[g->recorded_ts]),
                  "%s", name != nullptr ? name : "External");
+        g->external_ts_open = true;
     }
 }
 
@@ -679,11 +777,13 @@ void rg_end_external_pass(RgGraph *g, VkCommandBuffer cmd) {
     }
     const uint32_t slot  = g->frame_slot % k_rg_frame_slots;
     const uint32_t qbase = slot * k_rg_stamps_slot;
-    if (s_query_pool != VK_NULL_HANDLE && g->slot_reset_done && g->recorded_ts < RG_MAX_PASSES) {
+    if (g->external_ts_open && !g->ts_skip && s_query_pool != VK_NULL_HANDLE &&
+        g->slot_reset_done && g->recorded_ts < RG_MAX_PASSES) {
         vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                              s_query_pool, qbase + g->recorded_ts * 2u + 1u);
         g->recorded_ts++;
     }
+    g->external_ts_open = false;
     if (s_cmd_end_label != nullptr) {
         s_cmd_end_label(cmd);
     }
@@ -694,9 +794,10 @@ void rg_end_frame(RgGraph *g) {
         return;
     }
     const uint32_t slot = g->frame_slot % k_rg_frame_slots;
-    if (s_query_pool != VK_NULL_HANDLE && g->slot_reset_done) {
-        s_slot_rec[slot].pass_count = g->recorded_ts;
-        s_slot_rec[slot].armed      = (g->recorded_ts > 0u);
+    if (s_query_pool != VK_NULL_HANDLE && g->slot_reset_done && !g->ts_skip && g->recorded_ts > 0u) {
+        s_slot_rec[slot].pass_count   = g->recorded_ts;
+        s_slot_rec[slot].signal_point = s_cur_signal_pt;
+        s_slot_rec[slot].armed        = true;
     }
     for (uint32_t r = 0u; r < g->res_count; ++r) {
         if (g->resources[r].kind == RG_RES_IMAGE && g->resources[r].external_layout != nullptr) {

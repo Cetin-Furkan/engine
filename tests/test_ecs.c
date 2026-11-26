@@ -141,10 +141,91 @@ static void test_nonuniform_cofactor_normals_and_world_setter(void) {
           near_f(c_world.pos[2], 40.0f, 1e-3f), "World pos setter accurate on non-uniformly scaled child");
 }
 
+static void test_mirrored_small_scale_bounds_and_live_depth(void) {
+    ecs_world_reset(&s_world);
+
+    // 1. Mirrored negative scale and sub-0.05 glTF scale preserved without clamping
+    EcsEntity mir = ecs_spawn(&s_world, "Mirrored", ECS_KIND_MESH, ECS_COMP_RENDER, 0);
+    ecs_set_local_trs(&s_world, mir,
+                      (const float[3]){ 1.0f, 2.0f, 3.0f },
+                      (const float[4]){ 0.0f, 0.0f, 0.0f, 1.0f },
+                      (const float[3]){ -1.0f, 0.01f, 0.002f });
+    ecs_propagate_transforms(&s_world);
+
+    EcsTrs m_local = {0}, m_world = {0};
+    CHECK(ecs_get_local_trs(&s_world, mir, &m_local), "Get mirrored local TRS");
+    CHECK(ecs_get_world_trs(&s_world, mir, &m_world), "Get mirrored world TRS");
+    CHECK(near_f(m_local.scale[0], -1.0f, 1e-5f) &&
+          near_f(m_local.scale[1],  0.01f, 1e-5f) &&
+          near_f(m_local.scale[2],  0.002f, 1e-6f),
+          "Negative and sub-0.05 local scales preserved exactly");
+    CHECK(m_world.scale[0] < -0.99f && near_f(m_world.scale[1], 0.01f, 1e-5f),
+          "Mirrored world scale keeps negative handedness");
+
+    // 2. Small uniform scale (1e-4 -> det = 1e-12) still inverts cleanly via double precision
+    EcsEntity tiny_p = ecs_spawn(&s_world, "TinyParent", ECS_KIND_EMPTY, ECS_COMP_RENDER, 1);
+    EcsEntity tiny_c = ecs_spawn(&s_world, "TinyChild",  ECS_KIND_MESH,  ECS_COMP_RENDER, 2);
+    ecs_set_local_scale(&s_world, tiny_p, 1.0e-4f, 1.0e-4f, 1.0e-4f);
+    CHECK(ecs_set_parent(&s_world, tiny_c, tiny_p, false), "Attach tiny child");
+    ecs_propagate_transforms(&s_world);
+    ecs_set_world_pos(&s_world, tiny_c, 0.02f, -0.03f, 0.04f);
+    ecs_propagate_transforms(&s_world);
+    EcsTrs tiny_w = {0};
+    CHECK(ecs_get_world_trs(&s_world, tiny_c, &tiny_w), "Get tiny child world TRS");
+    CHECK(near_f(tiny_w.pos[0], 0.02f, 1e-4f) &&
+          near_f(tiny_w.pos[1], -0.03f, 1e-4f) &&
+          near_f(tiny_w.pos[2], 0.04f, 1e-4f),
+          "Double-precision matrix inversion accurate at 1e-4 scale (det=1e-12)");
+
+    // 3. Off-center sub-meter local AABB box preserves exact center & sub-meter extents
+    EcsEntity prop = ecs_spawn(&s_world, "SmallProp", ECS_KIND_MESH, ECS_COMP_RENDER, 3);
+    ecs_set_local_pos(&s_world, prop, 5.0f, 0.0f, 0.0f);
+    ecs_set_local_bounds_box(&s_world, prop,
+                             (const float[3]){ 0.2f, 0.0f, 0.1f },
+                             (const float[3]){ 0.6f, 0.4f, 0.5f });
+    ecs_propagate_transforms(&s_world);
+    EcsAabb paabb = {0};
+    EcsSphere psph = {0};
+    CHECK(ecs_get_world_aabb(&s_world, prop, &paabb), "Get off-center sub-meter AABB");
+    CHECK(ecs_get_world_sphere(&s_world, prop, &psph), "Get off-center sub-meter sphere");
+    CHECK(near_f(paabb.min_v[0], 5.2f, 1e-4f) && near_f(paabb.max_v[0], 5.6f, 1e-4f) &&
+          near_f(paabb.min_v[1], 0.0f, 1e-4f) && near_f(paabb.max_v[1], 0.4f, 1e-4f) &&
+          near_f(paabb.min_v[2], 0.1f, 1e-4f) && near_f(paabb.max_v[2], 0.5f, 1e-4f),
+          "Off-center sub-meter AABB exact without 1.0m clamping");
+    CHECK(near_f(psph.center[0], 5.4f, 1e-4f) && near_f(psph.center[1], 0.2f, 1e-4f) &&
+          near_f(psph.center[2], 0.3f, 1e-4f) && psph.radius < 0.4f,
+          "Bounding sphere centered on local_center with sub-meter radius");
+
+    // 4. Live depth & subtree height guard enforced even while topo_dirty is true
+    ecs_world_reset(&s_world);
+    EcsEntity chain[ECS_MAX_DEPTH];
+    for (uint32_t i = 0u; i < ECS_MAX_DEPTH; ++i) {
+        chain[i] = ecs_spawn(&s_world, "Link", ECS_KIND_EMPTY, ECS_COMP_RENDER, (int32_t)i);
+    }
+    // Build 13-node chain [0..12] (depths 0..12) WITHOUT calling ecs_propagate_transforms!
+    for (uint32_t i = 1u; i < 13u; ++i) {
+        CHECK(ecs_set_parent(&s_world, chain[i], chain[i - 1u], false), "Build unpropagated chain");
+    }
+    CHECK(ecs_get_depth(&s_world, chain[12]) == 12u, "Live ecs_get_depth accurate while topo_dirty");
+
+    // Build separate 4-node subtree [13->14->15] (height = 2) and try attaching at depth 13 -> max depth 16!
+    EcsEntity extra = ecs_spawn(&s_world, "ExtraLeaf", ECS_KIND_EMPTY, ECS_COMP_RENDER, 99);
+    CHECK(ecs_set_parent(&s_world, chain[14], chain[13], false), "Subtree link 1");
+    CHECK(ecs_set_parent(&s_world, chain[15], chain[14], false), "Subtree link 2");
+    CHECK(ecs_set_parent(&s_world, extra,     chain[15], false), "Subtree link 3 (height=3)");
+    // Attaching height-3 subtree under depth-12 node would place `extra` at depth 12+1+3 = 16 >= ECS_MAX_DEPTH!
+    CHECK(!ecs_set_parent(&s_world, chain[13], chain[12], false),
+          "Reject unpropagated subtree attachment exceeding ECS_MAX_DEPTH");
+    // Attaching under depth-11 node places `extra` at depth 11+1+3 = 15 < ECS_MAX_DEPTH -> allowed!
+    CHECK(ecs_set_parent(&s_world, chain[13], chain[11], false),
+          "Accept unpropagated subtree fitting within ECS_MAX_DEPTH");
+}
+
 int main(void) {
     test_generational_handles_and_soa_swap_remove();
     test_deep_hierarchy_and_dirty_caching();
     test_nonuniform_cofactor_normals_and_world_setter();
+    test_mirrored_small_scale_bounds_and_live_depth();
 
     if (s_failures != 0) {
         fprintf(stderr, "[test_ecs] %d check(s) failed!\n", s_failures);

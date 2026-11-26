@@ -44,17 +44,18 @@ enum : uint32_t {
     ENG_PBUF_LEN          = 8192,
     ENG_PBUF_BGID         = 1,
     ENG_PBUF_MIN_LEFT     = 512,
-    ENG_FIXED_FILES       = 16,
-    ENG_WL_SOCK_SLOT      = 0,
-    ENG_RELEASE_FD_SLOT   = 1,
-    ENG_SIGNAL_FD_SLOT    = 2,
-    ENG_SCRATCH_FD_SLOT   = 3,
-    ENG_INOTIFY_FD_SLOT   = 4,
+    ENG_FIXED_FILES          = 20,
+    ENG_WL_SOCK_SLOT         = 0,
+    ENG_RELEASE_FD_SLOT      = 1,
+    ENG_SIGNAL_FD_SLOT       = 2,
+    ENG_SCRATCH_FD_SLOT      = 3,
+    ENG_INOTIFY_FD_SLOT      = 4,
     ENG_CLIPBOARD_FD_SLOT    = 5,
     ENG_PACK_FD_SLOT         = 6,
     ENG_CLIPBOARD_TX_FD_SLOT = 7,
-    ENG_FILE_ALLOC_OFF       = 8,
-    ENG_FILE_ALLOC_LEN       = 8,
+    ENG_HSTREAM_FD_SLOT      = 8,
+    ENG_FILE_ALLOC_OFF       = 9,
+    ENG_FILE_ALLOC_LEN       = 11,
 };
 
 // Slices of one arena slab, registered together for IORING_OP_READ_FIXED.
@@ -98,14 +99,21 @@ enum : uint64_t {
     ENG_UD_TIMER_UPDATE = 20,
     ENG_UD_CLIP_READ    = 21,
     ENG_UD_CLIP_WRITE   = 22,
-    ENG_UD_CLIP_CLOSE   = 23,
-    ENG_UD_CLIP_CANCEL  = 24,
-    ENG_UD_PAGER_BASE   = 0x504147450000ULL,
-    ENG_UD_PAGER_COUNT  = 16ULL,
+    ENG_UD_CLIP_CLOSE     = 23,
+    ENG_UD_CLIP_CANCEL    = 24,
+    ENG_UD_HSTREAM_CANCEL = 25,
+    ENG_UD_PAGER_BASE     = 0x504147450000ULL,
+    ENG_UD_PAGER_COUNT    = 16ULL,
+    ENG_UD_HSTREAM_BASE   = 0x485354520000ULL,
+    ENG_UD_HSTREAM_COUNT  = 8ULL,
 };
 
 static inline bool ring_ud_is_pager(uint64_t ud) {
     return ud >= ENG_UD_PAGER_BASE && ud < (ENG_UD_PAGER_BASE + ENG_UD_PAGER_COUNT);
+}
+
+static inline bool ring_ud_is_hstream(uint64_t ud) {
+    return ud >= ENG_UD_HSTREAM_BASE && ud < (ENG_UD_HSTREAM_BASE + ENG_UD_HSTREAM_COUNT);
 }
 
 // Generation-tagged 64-bit user_data helpers: [63:32]=gen, [31:16]=slot, [15:0]=tag.

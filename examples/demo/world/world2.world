@@ -17,3 +17,5 @@ solid Cylinder 310 -190 360 yaw 20000 spin 1 inf 0 glow 0 bounce 0.20
 cube 0 -180 600 yaw 38000 spin 1 inf 0 glow 1 bounce 0.85
 cube -620 -60 480 yaw 14000 spin 1 inf 0 glow 0 bounce 0.48
 cube 620 -60 380 yaw 62000 spin 1 inf 0 glow 0 bounce 0.08
+light point -380 -210 260 1.00 0.62 0.24 19.0 1100.0
+light point 380 210 280 0.24 0.78 1.00 17.0 1100.0

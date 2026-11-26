@@ -662,6 +662,29 @@ uint32_t texture_register_material(const PbrMaterialGpu *mat) {
     return id;
 }
 
+bool texture_get_material_proxy_radiance(uint32_t mat_id, float out_albedo[3],
+                                         float out_emissive[3], float *out_roughness) {
+    if (!s_gpu_ready || s_mat_buf.map == nullptr || mat_id == 0u || mat_id >= s_mat_cursor) {
+        return false;
+    }
+    const PbrMaterialGpu *m = &((const PbrMaterialGpu *)s_mat_buf.map)[mat_id];
+    const float met_keep = 1.0f - 0.45f * fminf(fmaxf(m->metallic_factor, 0.0f), 1.0f);
+    if (out_albedo != nullptr) {
+        out_albedo[0] = fmaxf(m->base_color_factor[0] * met_keep, 0.0f);
+        out_albedo[1] = fmaxf(m->base_color_factor[1] * met_keep, 0.0f);
+        out_albedo[2] = fmaxf(m->base_color_factor[2] * met_keep, 0.0f);
+    }
+    if (out_emissive != nullptr) {
+        out_emissive[0] = fmaxf(m->emissive_factor[0], 0.0f);
+        out_emissive[1] = fmaxf(m->emissive_factor[1], 0.0f);
+        out_emissive[2] = fmaxf(m->emissive_factor[2], 0.0f);
+    }
+    if (out_roughness != nullptr) {
+        *out_roughness = fminf(fmaxf(m->roughness_factor, 0.04f), 1.0f);
+    }
+    return true;
+}
+
 void texture_reset_scene_assets(void) {
     if (!s_gpu_ready || s_vk == nullptr) {
         return;

@@ -198,12 +198,14 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
     float3 best_emi     = float3(0.0);
 
     // 1. Evaluate 3D Analytical Proxy Volumes from on-chip SLM (cubes + solids + meshes, zero triangle loops!)
+    // Reject backface / inside-out hits (dot(wn, rd) > -0.02) from overlapping body-part proxies.
     if (p_cnt > 0u && p_cnt <= 32u) {
         for (uint i = 0u; i < p_cnt; ++i) {
             LightingProxyGpu pr = s_proxies[i];
             float  th = 0.0;
             float3 wn = float3(0.0);
-            if (lighting_ray_proxy_gpu(world_pos, rd, t_start, best_t, pr, th, wn)) {
+            if (lighting_ray_proxy_gpu(world_pos, rd, t_start, best_t, pr, th, wn) &&
+                dot(wn, rd) < -0.02) {
                 best_t       = th;
                 best_wnrm    = wn;
                 best_alb     = proxy_albedo(pr);
@@ -218,7 +220,8 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
             LightingProxyGpu pr = proxies[i];
             float  th = 0.0;
             float3 wn = float3(0.0);
-            if (lighting_ray_proxy_gpu(world_pos, rd, t_start, best_t, pr, th, wn)) {
+            if (lighting_ray_proxy_gpu(world_pos, rd, t_start, best_t, pr, th, wn) &&
+                dot(wn, rd) < -0.02) {
                 best_t       = th;
                 best_wnrm    = wn;
                 best_alb     = proxy_albedo(pr);
@@ -287,15 +290,13 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
         near_beta = 0.0;
     }
 
-    // Exact Split / Holographic Radiance Cascade coarse-to-fine interval merge
+    // Exact Split / Holographic Radiance Cascade coarse-to-fine interval merge.
+    // Propagates pure real surface bounce + emissive radiance (direct sky IBL is evaluated
+    // via GPU-baked L2 SH9 in surface shaders, avoiding mismatched sky add/subtract flicker).
     float3 merged_rad  = near_rad;
     float  merged_beta = near_beta;
 
-    if (c == 3u) {
-        if (near_beta > 0.0) {
-            merged_rad += near_beta * lighting_eval_sky_env(hdr, rd);
-        }
-    } else if (near_beta > 0.0) {
+    if (c < 3u && near_beta > 0.0) {
         uint pw     = max(hdr.hrc_w0 >> (c + 1u), 1u);
         uint ph     = max(hdr.hrc_h0 >> (c + 1u), 1u);
         uint pm_cnt = 4u << (c + 1u);

@@ -82,7 +82,9 @@ static const char *k_preset_worlds[6] = {
     "solid Cylinder 310 -190 360 yaw 20000 spin 1 inf 0 glow 0 bounce 0.20\n"
     "cube 0 -180 600 yaw 38000 spin 1 inf 0 glow 1 bounce 0.85\n"
     "cube -620 -60 480 yaw 14000 spin 1 inf 0 glow 0 bounce 0.48\n"
-    "cube 620 -60 380 yaw 62000 spin 1 inf 0 glow 0 bounce 0.08\n",
+    "cube 620 -60 380 yaw 62000 spin 1 inf 0 glow 0 bounce 0.08\n"
+    "light point -380 -210 260 1.00 0.62 0.24 19.0 1100.0\n"
+    "light point 380 210 280 0.24 0.78 1.00 17.0 1100.0\n",
 
     // World 3: 2D-Only Gravity & Soft Bodies (pure 2D sheet, zero 3D objects)
     "mode 2d\n"
@@ -881,6 +883,50 @@ static bool match_kw(const char *p, const char *kw) {
 
 static bool resolve_world_file(const char *name, char *out, size_t cap);
 
+static int place_light(const char *line, int number) {
+    char  kind[16] = {0};
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    float dx = 0.0f, dy = 0.0f, dz = -1.0f;
+    float r = 1.0f, g = 0.9f, b = 0.8f;
+    float intensity = 16.0f, range = 950.0f;
+    char  tail = 0;
+    if (sscanf(line, "light %15s", kind) != 1) {
+        fprintf(stderr, "[World] %s:%d light needs point or spot\n", source_name(), number);
+        return -1;
+    }
+    if (strcmp(kind, "point") == 0) {
+        if (sscanf(line, "light point %f %f %f %f %f %f %f %f %c",
+                   &x, &y, &z, &r, &g, &b, &intensity, &range, &tail) != 8 ||
+            !isfinite(x) || !isfinite(y) || !isfinite(z) ||
+            !isfinite(r) || !isfinite(g) || !isfinite(b) ||
+            !isfinite(intensity) || !isfinite(range)) {
+            fprintf(stderr, "[World] %s:%d light point needs x y z r g b intensity range\n",
+                    source_name(), number);
+            return -1;
+        }
+        const float col[3] = { r, g, b };
+        return light_kind_spawn_point("PointLight", (Coord){ x, y, z }, col, intensity, range, 14.0f) ? 0 : -1;
+    }
+    if (strcmp(kind, "spot") == 0) {
+        if (sscanf(line, "light spot %f %f %f %f %f %f %f %f %f %f %f %c",
+                   &x, &y, &z, &dx, &dy, &dz, &r, &g, &b, &intensity, &range, &tail) != 11 ||
+            !isfinite(x) || !isfinite(y) || !isfinite(z) ||
+            !isfinite(dx) || !isfinite(dy) || !isfinite(dz) ||
+            !isfinite(r) || !isfinite(g) || !isfinite(b) ||
+            !isfinite(intensity) || !isfinite(range)) {
+            fprintf(stderr, "[World] %s:%d light spot needs x y z dx dy dz r g b intensity range\n",
+                    source_name(), number);
+            return -1;
+        }
+        const float dir[3] = { dx, dy, dz };
+        const float col[3] = { r, g, b };
+        return light_kind_spawn_spot("SpotLight", (Coord){ x, y, z }, dir, col, intensity, range,
+                                     0.26f, 0.56f, 16.0f) ? 0 : -1;
+    }
+    fprintf(stderr, "[World] %s:%d unknown light kind '%s'\n", source_name(), number, kind);
+    return -1;
+}
+
 static int place_model(const char *line, int number) {
     char  path[256] = {0};
     float x = 0.0f, y = 0.0f, z = 0.0f, scale = 0.0f;
@@ -898,6 +944,92 @@ static int place_model(const char *line, int number) {
     const char *use_path = resolve_world_file(path, resolved, sizeof resolved) ? resolved : path;
     bool auto_fit = (got_s != 5) || (scale <= 0.0f);
     return model_kind_spawn(use_path, (Coord){ x, y, z }, scale, auto_fit) ? 0 : -1;
+}
+
+static int parse_optional_pose_kv(const char *rest, float *io_scale, float *io_yaw_deg,
+                                  bool *io_spin, bool allow_spin, int number, const char *kw) {
+    const char *p = rest;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0') break;
+        char key[16] = {0};
+        int used = 0;
+        if (sscanf(p, "%15s%n", key, &used) != 1 || used <= 0) {
+            fprintf(stderr, "[World] %s:%d %s invalid trailing token\n", source_name(), number, kw);
+            return -1;
+        }
+        p += used;
+        if (strcmp(key, "scale") == 0) {
+            float v = 1.0f;
+            int n = 0;
+            if (sscanf(p, "%f%n", &v, &n) != 1 || !isfinite(v) || v <= 0.0f) {
+                fprintf(stderr, "[World] %s:%d %s scale needs positive number\n", source_name(), number, kw);
+                return -1;
+            }
+            *io_scale = v;
+            p += n;
+        } else if (strcmp(key, "yaw") == 0) {
+            float v = 0.0f;
+            int n = 0;
+            if (sscanf(p, "%f%n", &v, &n) != 1 || !isfinite(v)) {
+                fprintf(stderr, "[World] %s:%d %s yaw needs finite degrees\n", source_name(), number, kw);
+                return -1;
+            }
+            *io_yaw_deg = v;
+            p += n;
+        } else if (allow_spin && strcmp(key, "spin") == 0) {
+            int b = 0;
+            int n = 0;
+            if (sscanf(p, "%d%n", &b, &n) != 1 || !flag_bit(b)) {
+                fprintf(stderr, "[World] %s:%d %s spin needs 0 or 1\n", source_name(), number, kw);
+                return -1;
+            }
+            *io_spin = (b != 0);
+            p += n;
+        } else {
+            fprintf(stderr, "[World] %s:%d %s unknown option '%s'\n", source_name(), number, kw, key);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int place_pbr(const char *line, int number) {
+    char  shape[32] = {0};
+    char  mat[32]   = {0};
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    int   consumed  = 0;
+    if (sscanf(line, "pbr %31s %31s %f %f %f%n", shape, mat, &x, &y, &z, &consumed) != 5 ||
+        !isfinite(x) || !isfinite(y) || !isfinite(z)) {
+        fprintf(stderr, "[World] %s:%d pbr needs <shape> <material> x y z [scale S] [yaw DEG] [spin 0|1]\n",
+                source_name(), number);
+        return -1;
+    }
+    float scale   = 1.0f;
+    float yaw_deg = 0.0f;
+    bool  spin    = false;
+    if (parse_optional_pose_kv(line + consumed, &scale, &yaw_deg, &spin, true, number, "pbr") != 0) {
+        return -1;
+    }
+    return showcase_kind_spawn_pbr(shape, mat, (Coord){ x, y, z }, scale, yaw_deg, spin) ? 0 : -1;
+}
+
+static int place_figure(const char *line, int number) {
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    int   consumed = 0;
+    if (sscanf(line, "figure %f %f %f%n", &x, &y, &z, &consumed) != 3 ||
+        !isfinite(x) || !isfinite(y) || !isfinite(z)) {
+        fprintf(stderr, "[World] %s:%d figure needs x y z [scale S] [yaw DEG]\n",
+                source_name(), number);
+        return -1;
+    }
+    float scale   = 1.0f;
+    float yaw_deg = 0.0f;
+    bool  spin    = false;
+    if (parse_optional_pose_kv(line + consumed, &scale, &yaw_deg, &spin, false, number, "figure") != 0) {
+        return -1;
+    }
+    return showcase_kind_spawn_figure((Coord){ x, y, z }, scale, yaw_deg) ? 0 : -1;
 }
 
 static int place_terrain(const char *line, int number) {
@@ -1018,6 +1150,12 @@ static int parse_document(char *buf, size_t len) {
                 step = place_terrain(p, number);
             } else if (match_kw(p, "model")) {
                 step = place_model(p, number);
+            } else if (match_kw(p, "pbr")) {
+                step = place_pbr(p, number);
+            } else if (match_kw(p, "figure")) {
+                step = place_figure(p, number);
+            } else if (match_kw(p, "light")) {
+                step = place_light(p, number);
             } else if (match_kw(p, "mesh")) {
                 step = place_mesh(p, number);
             } else if (match_kw(p, "gone")) {
@@ -1059,7 +1197,10 @@ int world_load_string(const char *doc, const char *source_label) {
         solid_kind_reset();
         mesh_kind_reset();
         terrain_kind_reset();
+        world_scene_assets_reset();
         model_kind_reset();
+        showcase_kind_reset();
+        light_kind_reset();
         spin_clear();
     }
     ground_set(2, 0.0f);
@@ -1082,7 +1223,10 @@ int world_load_string(const char *doc, const char *source_label) {
         solid_kind_reset();
         mesh_kind_reset();
         terrain_kind_reset();
+        world_scene_assets_reset();
         model_kind_reset();
+        showcase_kind_reset();
+        light_kind_reset();
         spin_clear();
         world_removed_clear();
     }
@@ -1206,7 +1350,7 @@ static int append_line(char *body, size_t cap, size_t *used, const char *fmt, ..
 }
 
 static int append_object(char *body, size_t cap, size_t *used, const WorldObj *o) {
-    if (o->ops == nullptr || o->ops == face_ops()) {
+    if (o->ops == nullptr || o->ops == face_ops() || o->ops == light_ops() || o->ops == showcase_ops()) {
         return 0;
     }
     if (o->spin == nullptr) {

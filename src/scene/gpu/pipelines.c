@@ -322,7 +322,7 @@ bool scene_ensure_gpu_ready(void) {
 
     // 4. Fullscreen R32_UINT Visibility Buffer Analytical Resolve Pipeline
     if (g_scene.can_hiz_push) {
-        VkDescriptorSetLayoutBinding res_binds[2] = {
+        VkDescriptorSetLayoutBinding res_binds[4] = {
             {
                 .binding         = 0u,
                 .descriptorType  = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -335,11 +335,23 @@ bool scene_ensure_gpu_ready(void) {
                 .descriptorCount = 1u,
                 .stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT,
             },
+            {
+                .binding         = 2u,
+                .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .descriptorCount = 1u,
+                .stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT,
+            },
+            {
+                .binding         = 3u,
+                .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .descriptorCount = 1u,
+                .stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT,
+            },
         };
         VkDescriptorSetLayoutCreateInfo res_dsl_ci = {
             .sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
             .flags        = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
-            .bindingCount = 2u,
+            .bindingCount = 4u,
             .pBindings    = res_binds,
         };
         if (vkCreateDescriptorSetLayout(vk->device, &res_dsl_ci, nullptr, &g_scene.resolve_set_layout) != VK_SUCCESS) {

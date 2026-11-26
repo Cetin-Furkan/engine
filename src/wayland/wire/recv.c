@@ -486,6 +486,15 @@ void wayland_on_cqe(WaylandContext *w, const struct io_uring_cqe *cqe) {
         w->noted_pager_res[idx] = cqe->res;
         return;
     }
+    if (ring_ud_is_hstream(cqe->user_data)) {
+        uint32_t idx = (uint32_t)(cqe->user_data - ENG_UD_HSTREAM_BASE);
+        w->noted_hstream_mask |= (uint8_t)(1u << idx);
+        w->noted_hstream_res[idx] = cqe->res;
+        return;
+    }
+    if (cqe->user_data == ENG_UD_HSTREAM_CANCEL) {
+        return;
+    }
     if (cqe->user_data == ENG_UD_SIM_CANCEL) {
         w->noted_sim_cancels++;
         return;

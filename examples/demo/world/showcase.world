@@ -1,0 +1,73 @@
+# ============================================================================
+# Engine v2 — Stage 1 + 2 + 3 PBR, Soft-Body & Virtualized Humanoid Gallery
+# Launch: ./build/release/bin/engine --world=examples/demo/world/showcase.world
+#
+# Showcases:
+#   - ONE Seamless C2-Continuous Classical 8-Head Anatomical SDF Humanoid:
+#       * Zero disconnected limbs or ball-joint seams (Dual Surface Nets + exact SDF normals)
+#       * 11-Bone Zero-Overhead GPU Smooth Skinning (3-bone weights packed in vertex pad0)
+#       * Connected Analytical 2-Bone IK: click any arm/leg + W (Move) bends seamlessly!
+#       * U (Rotate) poses any joint smoothly | R toggles living breathing & contrapposto sway
+#   - Stage 2 Heterogeneous 3D GPU AVBD Soft-Body (90 volumetric nodes layered in root space):
+#       * Rigid Bones (skull/spine/ribcage/shinbone): 0 mm squish
+#       * Firm Muscle (pectorals/quads/biceps/deltoids): tight elastic rebound
+#       * Soft Flesh  (abdomen/belly/waist/cheeks/calves): deep squish & wave
+#       * Left-Click body to poke | F5 = full-body jiggle | G = stiffness heatmap
+#   - Stage 3 Virtualized Out-of-Core Human Meshlet Streaming (.hpack + io_uring):
+#       * Spatial Dual Surface Nets chunks on SSD (human_anatomy_v4.hpack)
+#       * Bounded 14-slot timeline-guarded LRU VRAM cache (~1-2 MiB fixed cap)
+#       * Async non-blocking io_uring reads stream visible/close-up body regions
+#         while back-facing/offscreen chunks drop to lightweight LOD0 & evict
+#       * F12 -> MESHLETS / Indirect GI / World Normals to inspect live pipeline!
+#   - Subsurface Scattering (SSS): Human skin, Imperial Jade, Carrara Marble, Beeswax
+#   - Dual-Lobe Dielectric Clearcoat: Candy Crimson & Cobalt Car Paint, Wet Eyes, Porcelain
+#   - Anisotropic Brushed GGX: 24K Gold & Titanium Trefoil Knots, Spun Rose Copper
+#   - Live Tiled Multi-Light Rig + 4-Cascade CSM + Compute IBL + SSILVB/HRC GI
+#   - Stays <= 32 GI proxies (29 opaque proxies) for the on-chip SLM GI fast path
+# ============================================================================
+
+mode 3d
+tab 0
+draw 0
+ground z
+gimbal 1
+hud 1
+plot 0
+text 0
+clear 0.025 0.035 0.055
+camera 0 30 165 -0.10 1.24 0.68 1
+
+# Centerpiece: Seamless Connected Anatomical Humanoid (SSS Skin + Wet Clearcoat Eyes + 11-Bone Skinning + 2-Bone IK)
+figure 0 75 0 scale 1.05 yaw 10
+
+# Left Gallery Arc: Imperial Jade SSS Vase, Candy Crimson Clearcoat Shaderball, Brushed 24K Gold Trefoil Knot
+pbr pedestal plinth -275 -50 0
+pbr vase jade -275 -50 96 scale 0.96
+
+pbr pedestal plinth -440 120 0
+pbr shaderball carpaint -440 120 96 scale 1.02 yaw 20 spin 1
+
+pbr pedestal plinth -330 320 0
+pbr torusknot gold -330 320 96 scale 1.16 yaw 15 spin 1
+
+# Right Gallery Arc: Carrara Marble SSS Bust, Deep Sapphire Clearcoat Shaderball, Brushed Titanium Trefoil Knot
+pbr pedestal plinth 275 -50 0
+pbr bust marble 275 -50 96 scale 0.96 yaw -24
+
+pbr pedestal plinth 440 120 0
+pbr shaderball cobalt 440 120 96 scale 1.02 yaw -20 spin 1
+
+pbr pedestal plinth 330 320 0
+pbr torusknot titanium 330 320 96 scale 1.16 yaw -15 spin 1
+
+# Studio Floor Accent Quartet: Amber Beeswax SSS, Spun Rose Copper Anisotropy, Glazed Obsidian Porcelain, Cyan GI Emitter
+pbr vase wax -145 -185 0 scale 0.72
+pbr sphere copper 145 -185 0 scale 0.68
+pbr sphere porcelain 170 225 0 scale 0.66
+pbr sphere neon -165 225 0 scale 0.46
+
+# Dramatic Studio Multi-Light Rig (Warm Backlit SSS Rim + Cool Sky Key + Champagne Gallery Fill + Jade Backlight)
+light spot 35 345 365 -0.10 -0.88 -0.46 1.00 0.56 0.22 38.0 1400.0
+light point 395 -245 340 0.56 0.80 1.00 24.0 1450.0
+light point -395 -215 315 1.00 0.82 0.58 22.0 1450.0
+light point -235 65 190 1.00 0.72 0.36 14.0 700.0

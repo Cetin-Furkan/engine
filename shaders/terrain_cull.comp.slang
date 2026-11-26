@@ -72,7 +72,7 @@ bool tile_aabb_in_frustum(uint64_t dir_bda, bool is_v2, GpuMathQuadNodeGpu node,
 
         float3 vpos = view_of(float3(wx, wy, wz), q, cam);
         float4 ndc  = view_ndc(vpos, pc.zoom, pc.width, pc.height, 0.0);
-        float  ndc_z = 0.5 - vpos.z / 65536.0;
+        float  ndc_z = 0.5 + vpos.z / 65536.0;
         float3 p = float3(ndc.x, ndc.y, ndc_z);
         ndc_min = min(ndc_min, p);
         ndc_max = max(ndc_max, p);

@@ -800,6 +800,136 @@ void avbd_step_soft_grid_2d(float          *io_x,
     }
 }
 
+uint32_t avbd_build_heterogeneous_soft_3d(const AvbdTissueNodeDesc *nodes,
+                                          uint32_t                  node_count,
+                                          const AvbdTissueEdgeDesc *edges,
+                                          uint32_t                  edge_count,
+                                          bool                      enable_floor,
+                                          float                     floor_z,
+                                          AvbdVertex               *out_verts,
+                                          AvbdConstraint           *out_cons,
+                                          uint32_t                  con_cap) {
+    if (nodes == nullptr || out_verts == nullptr || out_cons == nullptr ||
+        node_count == 0u || node_count > K_AVBD_MAX_VERTS) {
+        return 0u;
+    }
+    const uint32_t max_c = con_cap < K_AVBD_MAX_CONS ? con_cap : K_AVBD_MAX_CONS;
+    memset(out_verts, 0, (size_t)node_count * sizeof(AvbdVertex));
+
+    uint32_t con_n = 0u;
+
+    // 1. Populate primal vertices: rigid bone anchors (inv_mass = 0) & dynamic heterogeneous tissue nodes
+    for (uint32_t i = 0u; i < node_count; ++i) {
+        const AvbdTissueNodeDesc *d = &nodes[i];
+        AvbdVertex *v = &out_verts[i];
+        if (d->mass > 0.0f) {
+            v->pos[0]   = d->pos[0];
+            v->pos[1]   = d->pos[1];
+            v->pos[2]   = d->pos[2];
+            v->vel[0]   = d->vel[0];
+            v->vel[1]   = d->vel[1];
+            v->vel[2]   = d->vel[2];
+            v->inv_mass = 1.0f / d->mass;
+        } else {
+            // Rigid kinematic bone tracks its exact skeletal target with zero compliance
+            v->pos[0]   = d->anchor_target[0];
+            v->pos[1]   = d->anchor_target[1];
+            v->pos[2]   = d->anchor_target[2];
+            v->inv_mass = 0.0f;
+        }
+    }
+
+    // 2. Per-region Hookean skeletal tether anchors + unilateral bone-core penetration barriers + floor
+    for (uint32_t i = 0u; i < node_count; ++i) {
+        const AvbdTissueNodeDesc *d = &nodes[i];
+        if (!(d->mass > 0.0f)) {
+            continue;
+        }
+        if (d->anchor_stiff > 0.0f && con_n < max_c) {
+            const bool  hard_ligament = (d->compliance <= 0.05f);
+            const float k_min = d->anchor_stiff;
+            const float k_max = hard_ligament ? 1.0e6f : k_min;
+            out_cons[con_n++] = (AvbdConstraint){
+                .kind             = AVBD_CON_ANCHOR_3D,
+                .vert_a           = i,
+                .vert_b           = UINT32_MAX,
+                .hash_key         = avbd_hash_u32(AVBD_CON_ANCHOR_3D, i, 0u),
+                .normal_or_target = { d->anchor_target[0], d->anchor_target[1], d->anchor_target[2] },
+                .stiffness_min    = k_min,
+                .stiffness_max    = k_max,
+                .penalty_k        = k_min,
+                .beta_ramp        = hard_ligament ? 4.0f : 1.0f,
+                .compliance_pad   = clamp_f32(d->compliance, 0.0f, 1.0f),
+            };
+        }
+
+        // Unilateral bone-core barrier: tissue squishes against the rigid skeleton without passing through it
+        if (d->bone_anchor_idx < node_count && d->bone_anchor_idx != i &&
+            d->min_bone_clearance > 1.0e-3f && con_n < max_c) {
+            const float *bp = out_verts[d->bone_anchor_idx].pos;
+            float rx = d->pos[0] - bp[0];
+            float ry = d->pos[1] - bp[1];
+            float rz = d->pos[2] - bp[2];
+            float r2 = rx * rx + ry * ry + rz * rz;
+            if (r2 < 1.0e-4f) {
+                rx = d->anchor_target[0] - bp[0];
+                ry = d->anchor_target[1] - bp[1];
+                rz = d->anchor_target[2] - bp[2];
+                r2 = rx * rx + ry * ry + rz * rz;
+            }
+            if (r2 > 1.0e-4f) {
+                const float inv_r = 1.0f / sqrtf(r2);
+                const float k_bar = fmaxf(d->anchor_stiff * 10.0f, 2400.0f);
+                out_cons[con_n++] = (AvbdConstraint){
+                    .kind             = AVBD_CON_CONTACT_PAIR,
+                    .vert_a           = d->bone_anchor_idx,
+                    .vert_b           = i,
+                    .hash_key         = avbd_hash_u32(AVBD_CON_CONTACT_PAIR, d->bone_anchor_idx, i),
+                    .normal_or_target = { rx * inv_r, ry * inv_r, rz * inv_r },
+                    .rest_or_offset   = d->min_bone_clearance,
+                    .stiffness_min    = k_bar,
+                    .stiffness_max    = 1.0e6f,
+                    .penalty_k        = k_bar,
+                    .beta_ramp        = 4.0f,
+                };
+            }
+        }
+
+        if (enable_floor && con_n < max_c) {
+            out_cons[con_n++] = (AvbdConstraint){
+                .kind             = AVBD_CON_CONTACT_PLANE,
+                .vert_a           = i,
+                .vert_b           = UINT32_MAX,
+                .hash_key         = avbd_hash_u32(AVBD_CON_CONTACT_PLANE, i, 0u),
+                .normal_or_target = { 0.0f, 0.0f, 1.0f },
+                .rest_or_offset   = floor_z,
+                .stiffness_min    = 2500.0f,
+                .stiffness_max    = 1.0e6f,
+                .penalty_k        = 2500.0f,
+                .beta_ramp        = 4.0f,
+            };
+        }
+    }
+
+    // 3. Coupled neighboring tissue Hookean springs (wave propagation + lateral Poisson bulge)
+    if (edges != nullptr) {
+        for (uint32_t e = 0u; e < edge_count && con_n < max_c; ++e) {
+            const AvbdTissueEdgeDesc *ed = &edges[e];
+            if (ed->vert_a >= node_count || ed->vert_b >= node_count ||
+                ed->vert_a == ed->vert_b || !(ed->stiff > 0.0f) || !(ed->rest_len > 1.0e-4f)) {
+                continue;
+            }
+            // Skip redundant bone-to-bone springs where both endpoints are kinematic
+            if (!(nodes[ed->vert_a].mass > 0.0f) && !(nodes[ed->vert_b].mass > 0.0f)) {
+                continue;
+            }
+            push_grid_spring(out_cons, &con_n, max_c, ed->vert_a, ed->vert_b, ed->rest_len, ed->stiff);
+        }
+    }
+
+    return con_n;
+}
+
 bool physics_self_check(void) {
     // 1. Verify LDL^T 3x3 solver at extreme stiffness k = 1e18 (where Cramer det = 1e54 overflows fp32!)
     const float k_huge    = 1.0e18f;

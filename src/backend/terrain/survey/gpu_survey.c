@@ -33,9 +33,10 @@ enum : uint32_t {
     k_mvs_max_photos    = 8u,
     k_mvs_photo_stage_w = 256u,
     k_mvs_photo_stage_h = 256u,
-    k_mvs_queue_cap     = 16u,
-    k_mvs_retire_frames = 4u,
-    k_ind_header_bytes  = 64u,
+    k_mvs_queue_cap      = 16u,
+    k_mvs_retire_frames  = 4u,
+    k_ind_header_bytes   = 64u,
+    k_surfel_ring_slices = 2u,
 };
 
 typedef struct MvsPush {
@@ -183,12 +184,18 @@ typedef struct MvsQueueEntry {
 
 static struct {
     VulkanContext        *vk;
-    DaBuffer              surfel_buf;
+    DaBuffer              surfel_buf[k_surfel_ring_slices];
     DaBuffer              surfel_ind_buf;
     DaBuffer              mvs_buf;
-    TerrainSurfel2DGS    *surfel_cpu;
+    TerrainSurfel2DGS    *surfel_cpu[k_surfel_ring_slices];
     uint32_t             *surfel_ind_cpu;
     GpuMvsWorkspace      *mvs_cpu;
+    VkSemaphore           acquire_sem;
+    uint64_t              cur_gpu_point;
+    uint64_t              surfel_gpu_point[k_surfel_ring_slices];
+    uint32_t              active_slice;
+    bool                  surfel_rebuild_pending;
+    bool                  surfel_res_ready;
     VkPipelineLayout      mvs_layout;
     VkPipeline            mvs_pipe;
     VkPipelineLayout      cull_layout;
@@ -214,6 +221,131 @@ static struct {
     bool                  enabled_2dgs;
     bool                  initialized;
 } s_gs;
+
+static uint64_t surfel_gpu_done_point(void) {
+    if (s_gs.vk == nullptr || s_gs.vk->device == VK_NULL_HANDLE ||
+        s_gs.acquire_sem == VK_NULL_HANDLE) {
+        return UINT64_MAX;
+    }
+    uint64_t done = 0ull;
+    if (vkGetSemaphoreCounterValue(s_gs.vk->device, s_gs.acquire_sem, &done) != VK_SUCCESS) {
+        return 0ull;
+    }
+    return done;
+}
+
+static bool ensure_mvs_pipeline_ready(void) {
+    if (s_gs.mvs_pipe != VK_NULL_HANDLE && s_gs.mvs_layout != VK_NULL_HANDLE) {
+        return true;
+    }
+    if (s_gs.vk == nullptr || s_gs.vk->device == VK_NULL_HANDLE) {
+        return false;
+    }
+    if (s_gs.mvs_layout == VK_NULL_HANDLE) {
+        VkPushConstantRange mvs_push = {
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+            .offset     = 0u,
+            .size       = sizeof(MvsPush),
+        };
+        VkPipelineLayoutCreateInfo mvs_layout_ci = {
+            .sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .pushConstantRangeCount = 1u,
+            .pPushConstantRanges    = &mvs_push,
+        };
+        if (vkCreatePipelineLayout(s_gs.vk->device, &mvs_layout_ci, nullptr, &s_gs.mvs_layout) != VK_SUCCESS) {
+            s_gs.mvs_layout = VK_NULL_HANDLE;
+            return false;
+        }
+    }
+    if (s_gs.mvs_pipe == VK_NULL_HANDLE) {
+        s_gs.mvs_pipe = vulkan_compute_pipeline(s_gs.vk, k_mvs_comp_spv, sizeof k_mvs_comp_spv, s_gs.mvs_layout);
+    }
+    return s_gs.mvs_pipe != VK_NULL_HANDLE;
+}
+
+static bool ensure_surfel_resources_ready(void) {
+    if (s_gs.surfel_res_ready) {
+        return true;
+    }
+    if (!s_gs.initialized || s_gs.vk == nullptr || s_gs.vk->device == VK_NULL_HANDLE ||
+        s_gs.surfel_cap == 0u) {
+        return false;
+    }
+    VulkanContext *vk = s_gs.vk;
+    const VkDeviceSize surfel_bytes = (VkDeviceSize)s_gs.surfel_cap * sizeof(TerrainSurfel2DGS);
+    const VkBufferUsageFlags surfel_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    for (uint32_t i = 0u; i < k_surfel_ring_slices; ++i) {
+        if (s_gs.surfel_buf[i].buffer == VK_NULL_HANDLE) {
+            if (da_buffer_create(vk, surfel_bytes, surfel_usage, true, &s_gs.surfel_buf[i]) != 0 ||
+                s_gs.surfel_buf[i].map == nullptr || s_gs.surfel_buf[i].address == 0ull) {
+                return false;
+            }
+            s_gs.surfel_cpu[i] = (TerrainSurfel2DGS *)s_gs.surfel_buf[i].map;
+        }
+    }
+
+    if (s_gs.surfel_ind_buf.buffer == VK_NULL_HANDLE) {
+        const VkDeviceSize ind_bytes = k_ind_header_bytes + (VkDeviceSize)s_gs.surfel_cap * sizeof(uint32_t);
+        const VkBufferUsageFlags ind_usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                             VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        if (da_buffer_create(vk, ind_bytes, ind_usage, true, &s_gs.surfel_ind_buf) != 0 ||
+            s_gs.surfel_ind_buf.map == nullptr || s_gs.surfel_ind_buf.address == 0ull) {
+            return false;
+        }
+        s_gs.surfel_ind_cpu = (uint32_t *)s_gs.surfel_ind_buf.map;
+        memset(s_gs.surfel_ind_cpu, 0, k_ind_header_bytes);
+        s_gs.surfel_ind_cpu[4u] = 6u;
+    }
+
+    if (s_gs.cull_layout == VK_NULL_HANDLE) {
+        VkPushConstantRange cull_push = {
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+            .offset     = 0u,
+            .size       = sizeof(SurfelCullPush),
+        };
+        VkPipelineLayoutCreateInfo cull_layout_ci = {
+            .sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .pushConstantRangeCount = 1u,
+            .pPushConstantRanges    = &cull_push,
+        };
+        if (vkCreatePipelineLayout(vk->device, &cull_layout_ci, nullptr, &s_gs.cull_layout) != VK_SUCCESS) {
+            s_gs.cull_layout = VK_NULL_HANDLE;
+            return false;
+        }
+    }
+    if (s_gs.cull_pipe == VK_NULL_HANDLE) {
+        s_gs.cull_pipe = vulkan_compute_pipeline(vk, k_cull_comp_spv, sizeof k_cull_comp_spv, s_gs.cull_layout);
+        if (s_gs.cull_pipe == VK_NULL_HANDLE) {
+            return false;
+        }
+    }
+    if (s_gs.draw_layout == VK_NULL_HANDLE) {
+        VkPushConstantRange draw_push = {
+            .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+            .offset     = 0u,
+            .size       = sizeof(SurfelDrawPush),
+        };
+        VkPipelineLayoutCreateInfo draw_layout_ci = {
+            .sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .pushConstantRangeCount = 1u,
+            .pPushConstantRanges    = &draw_push,
+        };
+        if (vkCreatePipelineLayout(vk->device, &draw_layout_ci, nullptr, &s_gs.draw_layout) != VK_SUCCESS) {
+            s_gs.draw_layout = VK_NULL_HANDLE;
+            return false;
+        }
+    }
+
+    s_gs.surfel_res_ready = true;
+    printf("[Backend] 2026 Oriented 2DGS Surfels armed (cap=%u surfels x%u ring, %.0f KiB BDA, 2dgs=%s).\n",
+           s_gs.surfel_cap,
+           k_surfel_ring_slices,
+           (double)(s_gs.surfel_buf[0].bytes + s_gs.surfel_buf[1].bytes + s_gs.surfel_ind_buf.bytes) / 1024.0,
+           s_gs.enabled_2dgs ? "on" : "off");
+    return true;
+}
 
 static bool parse_2dgs_env(void) {
     const char *env = getenv("ENGINE_2DGS");
@@ -537,90 +669,7 @@ int backend_gpu_survey_init(VulkanContext *vk) {
     s_gs.surfel_cap         = is_uma ? k_surfel_cap_uma : k_surfel_cap_dgpu;
     s_gs.tile_sample_stride = is_uma ? 10u : 5u;
     s_gs.mvs_step_scale     = is_uma ? 1.0f : 0.5f;
-
-    const VkDeviceSize surfel_bytes = (VkDeviceSize)s_gs.surfel_cap * sizeof(TerrainSurfel2DGS);
-    const VkBufferUsageFlags surfel_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-    if (da_buffer_create(vk, surfel_bytes, surfel_usage, true, &s_gs.surfel_buf) != 0 ||
-        s_gs.surfel_buf.map == nullptr || s_gs.surfel_buf.address == 0ull) {
-        backend_gpu_survey_shutdown(vk);
-        return -1;
-    }
-    s_gs.surfel_cpu = (TerrainSurfel2DGS *)s_gs.surfel_buf.map;
-
-    const VkDeviceSize ind_bytes = k_ind_header_bytes + (VkDeviceSize)s_gs.surfel_cap * sizeof(uint32_t);
-    const VkBufferUsageFlags ind_usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-    if (da_buffer_create(vk, ind_bytes, ind_usage, true, &s_gs.surfel_ind_buf) != 0 ||
-        s_gs.surfel_ind_buf.map == nullptr || s_gs.surfel_ind_buf.address == 0ull) {
-        backend_gpu_survey_shutdown(vk);
-        return -1;
-    }
-    s_gs.surfel_ind_cpu = (uint32_t *)s_gs.surfel_ind_buf.map;
-    memset(s_gs.surfel_ind_cpu, 0, k_ind_header_bytes);
-    s_gs.surfel_ind_cpu[4u] = 6u;
-
-    VkPushConstantRange mvs_push = {
-        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-        .offset     = 0u,
-        .size       = sizeof(MvsPush),
-    };
-    VkPipelineLayoutCreateInfo mvs_layout_ci = {
-        .sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .pushConstantRangeCount = 1u,
-        .pPushConstantRanges    = &mvs_push,
-    };
-    if (vkCreatePipelineLayout(vk->device, &mvs_layout_ci, nullptr, &s_gs.mvs_layout) != VK_SUCCESS) {
-        backend_gpu_survey_shutdown(vk);
-        return -1;
-    }
-    s_gs.mvs_pipe = vulkan_compute_pipeline(vk, k_mvs_comp_spv, sizeof k_mvs_comp_spv, s_gs.mvs_layout);
-    if (s_gs.mvs_pipe == VK_NULL_HANDLE) {
-        backend_gpu_survey_shutdown(vk);
-        return -1;
-    }
-
-    VkPushConstantRange cull_push = {
-        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-        .offset     = 0u,
-        .size       = sizeof(SurfelCullPush),
-    };
-    VkPipelineLayoutCreateInfo cull_layout_ci = {
-        .sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .pushConstantRangeCount = 1u,
-        .pPushConstantRanges    = &cull_push,
-    };
-    if (vkCreatePipelineLayout(vk->device, &cull_layout_ci, nullptr, &s_gs.cull_layout) != VK_SUCCESS) {
-        backend_gpu_survey_shutdown(vk);
-        return -1;
-    }
-    s_gs.cull_pipe = vulkan_compute_pipeline(vk, k_cull_comp_spv, sizeof k_cull_comp_spv, s_gs.cull_layout);
-    if (s_gs.cull_pipe == VK_NULL_HANDLE) {
-        backend_gpu_survey_shutdown(vk);
-        return -1;
-    }
-
-    VkPushConstantRange draw_push = {
-        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-        .offset     = 0u,
-        .size       = sizeof(SurfelDrawPush),
-    };
-    VkPipelineLayoutCreateInfo draw_layout_ci = {
-        .sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .pushConstantRangeCount = 1u,
-        .pPushConstantRanges    = &draw_push,
-    };
-    if (vkCreatePipelineLayout(vk->device, &draw_layout_ci, nullptr, &s_gs.draw_layout) != VK_SUCCESS) {
-        backend_gpu_survey_shutdown(vk);
-        return -1;
-    }
-
-    s_gs.initialized = true;
-    printf("[Backend] 2026 Oriented 2DGS Surfels & Compute MVS ready (cap=%u surfels, %.0f KiB BDA, 2dgs=%s).\n",
-           s_gs.surfel_cap,
-           (double)(s_gs.surfel_buf.bytes + s_gs.surfel_ind_buf.bytes) / 1024.0,
-           s_gs.enabled_2dgs ? "on" : "off");
+    s_gs.initialized        = true;
     return 0;
 }
 
@@ -641,23 +690,67 @@ void backend_gpu_survey_shutdown(VulkanContext *vk) {
         }
         da_buffer_destroy(ctx, &s_gs.mvs_buf);
         da_buffer_destroy(ctx, &s_gs.surfel_ind_buf);
-        da_buffer_destroy(ctx, &s_gs.surfel_buf);
+        for (uint32_t i = 0u; i < k_surfel_ring_slices; ++i) {
+            da_buffer_destroy(ctx, &s_gs.surfel_buf[i]);
+        }
     }
     memset(&s_gs, 0, sizeof s_gs);
 }
 
+void backend_gpu_survey_claim_frame(VkSemaphore acquire, uint64_t signal_point) {
+    s_gs.acquire_sem   = acquire;
+    s_gs.cur_gpu_point = signal_point;
+}
+
+void backend_gpu_survey_clear(void) {
+    s_gs.surfel_count           = 0u;
+    s_gs.visible_surfels        = 0u;
+    s_gs.surfel_rebuild_pending = false;
+    s_gs.mvs_queue_count        = 0u;
+    s_gs.mvs_job_inflight       = false;
+    if (s_gs.surfel_ind_cpu != nullptr) {
+        memset(s_gs.surfel_ind_cpu, 0, k_ind_header_bytes);
+        s_gs.surfel_ind_cpu[4u] = 6u;
+    }
+}
+
 void backend_gpu_survey_rebuild_surfels(void) {
-    if (!s_gs.initialized || s_gs.surfel_cpu == nullptr || s_gs.surfel_cap == 0u) {
+    if (!s_gs.initialized || s_gs.surfel_cap == 0u) {
+        return;
+    }
+    // .epack v2 real measured catchments encode split DEM/RGB tiles (gpu_slot = rgb_slot,
+    // rel_ssd_payload = dem_slot, often RGB-only tiles with zeroed elevation bytes or coarser
+    // ancestor tiles). Never extract v1-layout surfels from v2 directories!
+    if (g_backend.is_v2) {
+        backend_gpu_survey_clear();
         return;
     }
     const GpuMathArchiveHeader *hdr = g_backend.gpu_hdr;
     if (hdr == nullptr || g_backend.gpu_tiles == nullptr) {
-        s_gs.surfel_count = 0u;
+        backend_gpu_survey_clear();
+        return;
+    }
+    if (!ensure_surfel_resources_ready()) {
+        return;
+    }
+
+    // Timeline-guarded double-buffered write: never overwrite a surfel slice still in flight
+    // on the GPU during rapid zoom/pan! Defer cleanly to the next frame if both slices are busy.
+    const uint64_t gpu_done = surfel_gpu_done_point();
+    uint32_t target_slice = (s_gs.surfel_count == 0u && s_gs.surfel_gpu_point[s_gs.active_slice] <= gpu_done)
+        ? s_gs.active_slice
+        : (s_gs.active_slice ^ 1u);
+    if (s_gs.surfel_gpu_point[target_slice] > gpu_done) {
+        s_gs.surfel_rebuild_pending = true;
+        return;
+    }
+    TerrainSurfel2DGS *dst = s_gs.surfel_cpu[target_slice];
+    if (dst == nullptr) {
         return;
     }
 
     uint32_t written = backend_surfel_2dgs_extract_survey(&g_backend.survey,
-                                                          s_gs.surfel_cpu,
+                                                          dst,
                                                           s_gs.surfel_cap);
 
     uint8_t  visited[k_gmpack_node_count] = {0};
@@ -683,7 +776,7 @@ void backend_gpu_survey_rebuild_surfels(void) {
             nid = 0u;
         }
         uint32_t slot = hdr->nodes[nid].gpu_slot;
-        if (slot >= slot_cap || visited[nid] != 0u) {
+        if (slot >= slot_cap || g_backend.slot_inflight[slot] != 0u || visited[nid] != 0u) {
             continue;
         }
         visited[nid]         = 1u;
@@ -711,15 +804,17 @@ void backend_gpu_survey_rebuild_surfels(void) {
                                                     &g_backend.gpu_tiles[slot],
                                                     vscale,
                                                     s_gs.tile_sample_stride,
-                                                    s_gs.surfel_cpu + written,
+                                                    dst + written,
                                                     tile_cap);
     }
 
-    s_gs.surfel_count = written;
+    s_gs.active_slice           = target_slice;
+    s_gs.surfel_count           = written;
+    s_gs.surfel_rebuild_pending = false;
 }
 
 void backend_gpu_survey_queue_mvs_tile(uint32_t slot_index, uint32_t node_index) {
-    if (!s_gs.initialized || g_backend.gpu_hdr == nullptr) {
+    if (!s_gs.initialized || g_backend.is_v2 || g_backend.gpu_hdr == nullptr) {
         return;
     }
     if (node_index >= k_gmpack_node_count || slot_index >= backend_slot_cap()) {
@@ -744,7 +839,7 @@ void backend_gpu_survey_queue_mvs_tile(uint32_t slot_index, uint32_t node_index)
 }
 
 void backend_gpu_survey_record_compute(VkCommandBuffer cmd, const TerrainCullParams *cull) {
-    if (!s_gs.initialized || cmd == VK_NULL_HANDLE) {
+    if (!s_gs.initialized || cmd == VK_NULL_HANDLE || g_backend.is_v2) {
         return;
     }
     s_gs.frame_tick++;
@@ -752,12 +847,16 @@ void backend_gpu_survey_record_compute(VkCommandBuffer cmd, const TerrainCullPar
     // Harvest previous completed GPU MVS job without blocking the GPU timeline
     retire_completed_mvs_job();
 
+    if (s_gs.surfel_rebuild_pending) {
+        backend_gpu_survey_rebuild_surfels();
+    }
+
     if (s_gs.surfel_ind_cpu != nullptr) {
         s_gs.visible_surfels = s_gs.surfel_ind_cpu[0u];
     }
 
     // 1. Dispatch queued tiled Slang 2026 Compute Plane-Sweep ZNCC MVS + Wendland C^2 RBF
-    if (!s_gs.mvs_job_inflight && s_gs.mvs_queue_count > 0u && s_gs.mvs_pipe != VK_NULL_HANDLE) {
+    if (!s_gs.mvs_job_inflight && s_gs.mvs_queue_count > 0u && ensure_mvs_pipeline_ready()) {
         MvsQueueEntry job = s_gs.mvs_queue[0u];
         memmove(&s_gs.mvs_queue[0u],
                 &s_gs.mvs_queue[1u],
@@ -798,12 +897,15 @@ void backend_gpu_survey_record_compute(VkCommandBuffer cmd, const TerrainCullPar
     }
 
     // 2. Dispatch deterministic subgroup WavePrefixCountBits 2DGS surfel culling
-    if (s_gs.cull_pipe == VK_NULL_HANDLE || s_gs.surfel_ind_buf.address == 0ull) {
+    const uint32_t slice = s_gs.active_slice & 1u;
+    if (!s_gs.surfel_res_ready || s_gs.cull_pipe == VK_NULL_HANDLE ||
+        s_gs.surfel_buf[slice].address == 0ull || s_gs.surfel_ind_buf.address == 0ull) {
         return;
     }
+    s_gs.surfel_gpu_point[slice] = s_gs.cur_gpu_point;
 
     SurfelCullPush pc = {
-        .surfels_bda    = s_gs.surfel_buf.address,
+        .surfels_bda    = s_gs.surfel_buf[slice].address,
         .indirect_bda   = s_gs.surfel_ind_buf.address,
         .qx             = cull != nullptr ? cull->qx : 0.0f,
         .qy             = cull != nullptr ? cull->qy : 0.0f,
@@ -850,7 +952,10 @@ void backend_record_draw_surfels(VkCommandBuffer       cmd,
                                  float                 vertical_scale,
                                  const void           *view_push_ptr,
                                  size_t                view_push_bytes) {
-    if (!s_gs.initialized || !s_gs.enabled_2dgs || s_gs.surfel_count == 0u ||
+    const uint32_t slice = s_gs.active_slice & 1u;
+    if (!s_gs.initialized || g_backend.is_v2 || !s_gs.enabled_2dgs ||
+        !s_gs.surfel_res_ready || s_gs.surfel_count == 0u ||
+        s_gs.surfel_buf[slice].address == 0ull || s_gs.surfel_ind_buf.buffer == VK_NULL_HANDLE ||
         cmd == VK_NULL_HANDLE || s_gs.vk == nullptr || view_push_ptr == nullptr ||
         view_push_bytes != 48u || depth_format == VK_FORMAT_UNDEFINED || samples == 0) {
         return;
@@ -885,9 +990,10 @@ void backend_record_draw_surfels(VkCommandBuffer       cmd,
     if (!vulkan_gfx_bind(s_gs.vk, cmd, &s_gs.draw_gfx)) {
         return;
     }
+    s_gs.surfel_gpu_point[slice] = s_gs.cur_gpu_point;
 
     SurfelDrawPush push = {
-        .surfels_bda    = s_gs.surfel_buf.address,
+        .surfels_bda    = s_gs.surfel_buf[slice].address,
         .indirect_bda   = s_gs.surfel_ind_buf.address,
         .width          = width,
         .height         = height,
@@ -922,7 +1028,7 @@ bool backend_toggle_2dgs(void) {
 }
 
 bool backend_2dgs_active(void) {
-    return s_gs.enabled_2dgs;
+    return s_gs.enabled_2dgs && !g_backend.is_v2;
 }
 
 void backend_gpu_survey_get_stats(uint64_t *out_bda_bytes,
@@ -930,16 +1036,20 @@ void backend_gpu_survey_get_stats(uint64_t *out_bda_bytes,
                                   uint32_t *out_visible_surfels,
                                   uint32_t *out_mvs_dispatches) {
     if (out_bda_bytes != nullptr) {
-        *out_bda_bytes = (uint64_t)s_gs.surfel_buf.bytes +
+        uint64_t ring_bytes = 0u;
+        for (uint32_t i = 0u; i < k_surfel_ring_slices; ++i) {
+            ring_bytes += (uint64_t)s_gs.surfel_buf[i].bytes;
+        }
+        *out_bda_bytes = ring_bytes +
                          (uint64_t)s_gs.surfel_ind_buf.bytes +
                          (uint64_t)s_gs.mvs_buf.bytes;
     }
     if (out_total_surfels != nullptr) {
-        *out_total_surfels = s_gs.surfel_count;
+        *out_total_surfels = g_backend.is_v2 ? 0u : s_gs.surfel_count;
     }
     if (out_visible_surfels != nullptr) {
         uint32_t live_vis = (s_gs.surfel_ind_cpu != nullptr) ? s_gs.surfel_ind_cpu[0u] : s_gs.visible_surfels;
-        *out_visible_surfels = s_gs.enabled_2dgs ? live_vis : 0u;
+        *out_visible_surfels = (s_gs.enabled_2dgs && !g_backend.is_v2) ? live_vis : 0u;
     }
     if (out_mvs_dispatches != nullptr) {
         *out_mvs_dispatches = s_gs.mvs_dispatches;

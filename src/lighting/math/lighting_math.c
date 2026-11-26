@@ -346,32 +346,105 @@ void lighting_gtao_multibounce(float visibility, const float albedo[3], float ou
     }
 }
 
-static void pose_to_local(const float v[3], float pitch_rad, float yaw_rad, float out_local[3]) {
-    float cy = cosf(yaw_rad);
-    float sy = sinf(yaw_rad);
-    float ry_x = v[0] * cy - v[2] * sy;
-    float ry_y = v[1];
-    float ry_z = v[0] * sy + v[2] * cy;
-
-    float cx = cosf(pitch_rad);
-    float sx = sinf(pitch_rad);
-    out_local[0] =  ry_x;
-    out_local[1] =  ry_y * cx + ry_z * sx;
-    out_local[2] = -ry_y * sx + ry_z * cx;
+static void proxy_quat_norm(float q[4]) {
+    float n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if (!isfinite(n2) || n2 < 1.0e-12f) {
+        q[0] = 0.0f;
+        q[1] = 0.0f;
+        q[2] = 0.0f;
+        q[3] = 1.0f;
+        return;
+    }
+    float inv = 1.0f / sqrtf(n2);
+    q[0] *= inv;
+    q[1] *= inv;
+    q[2] *= inv;
+    q[3] *= inv;
 }
 
-static void local_to_pose(const float v[3], float pitch_rad, float yaw_rad, float out_world[3]) {
-    float cx = cosf(pitch_rad);
-    float sx = sinf(pitch_rad);
-    float rx_x = v[0];
-    float rx_y = v[1] * cx - v[2] * sx;
-    float rx_z = v[1] * sx + v[2] * cx;
+static void proxy_quat_from_pose(float pitch_rad, float yaw_rad, float out_q[4]) {
+    float hp = pitch_rad * 0.5f;
+    float hy = yaw_rad   * 0.5f;
+    float sp = sinf(hp), cp = cosf(hp);
+    float sy = sinf(hy), cy = cosf(hy);
+    // Exact q_y(yaw) * q_x(pitch) matching Ry(yaw) * Rx(pitch)
+    out_q[0] =  cy * sp;
+    out_q[1] =  sy * cp;
+    out_q[2] = -sy * sp;
+    out_q[3] =  cy * cp;
+    proxy_quat_norm(out_q);
+}
 
-    float cy = cosf(yaw_rad);
-    float sy = sinf(yaw_rad);
-    out_world[0] =  rx_x * cy + rx_z * sy;
-    out_world[1] =  rx_y;
-    out_world[2] = -rx_x * sy + rx_z * cy;
+static uint32_t proxy_pack_snorm16x2(float a, float b) {
+    int32_t qa = (int32_t)lroundf(clampf(a, -1.0f, 1.0f) * 32767.0f);
+    int32_t qb = (int32_t)lroundf(clampf(b, -1.0f, 1.0f) * 32767.0f);
+    if (qa < -32767) qa = -32767;
+    if (qa >  32767) qa =  32767;
+    if (qb < -32767) qb = -32767;
+    if (qb >  32767) qb =  32767;
+    return ((uint32_t)(uint16_t)(int16_t)qa) | (((uint32_t)(uint16_t)(int16_t)qb) << 16u);
+}
+
+static void proxy_unpack_quat(const LightingProxy *p, float out_q[4]) {
+    if ((p->flags & K_LIGHTING_PROXY_FLAG_QUAT) != 0u) {
+        int16_t qx = (int16_t)(uint16_t)(p->trig_pitch & 0xFFFFu);
+        int16_t qy = (int16_t)(uint16_t)((p->trig_pitch >> 16u) & 0xFFFFu);
+        int16_t qz = (int16_t)(uint16_t)(p->trig_yaw   & 0xFFFFu);
+        int16_t qw = (int16_t)(uint16_t)((p->trig_yaw   >> 16u) & 0xFFFFu);
+        out_q[0] = (float)qx * (1.0f / 32767.0f);
+        out_q[1] = (float)qy * (1.0f / 32767.0f);
+        out_q[2] = (float)qz * (1.0f / 32767.0f);
+        out_q[3] = (float)qw * (1.0f / 32767.0f);
+        proxy_quat_norm(out_q);
+        return;
+    }
+    proxy_quat_from_pose(p->pitch_rad, p->yaw_rad, out_q);
+}
+
+static void proxy_quat_rotate(const float q[4], const float v[3], float out_v[3]) {
+    float tx = 2.0f * (q[1] * v[2] - q[2] * v[1]);
+    float ty = 2.0f * (q[2] * v[0] - q[0] * v[2]);
+    float tz = 2.0f * (q[0] * v[1] - q[1] * v[0]);
+    out_v[0] = v[0] + q[3] * tx + (q[1] * tz - q[2] * ty);
+    out_v[1] = v[1] + q[3] * ty + (q[2] * tx - q[0] * tz);
+    out_v[2] = v[2] + q[3] * tz + (q[0] * ty - q[1] * tx);
+}
+
+static void proxy_quat_inv_rotate(const float q[4], const float v[3], float out_v[3]) {
+    const float qi[4] = { -q[0], -q[1], -q[2], q[3] };
+    proxy_quat_rotate(qi, v, out_v);
+}
+
+static float proxy_bound_radius_calc(uint32_t kind, float ex, float ey, float ez) {
+    if (kind == LIGHTING_PROXY_OBB) {
+        return sqrtf(ex * ex + ey * ey + ez * ez) * 1.015f;
+    }
+    if (kind == LIGHTING_PROXY_TORUS) {
+        return (ex + ey) * 1.015f;
+    }
+    if (kind == LIGHTING_PROXY_CYLINDER || kind == LIGHTING_PROXY_CONE) {
+        float rxz = fmaxf(ex, ez);
+        return sqrtf(rxz * rxz + ey * ey) * 1.015f;
+    }
+    return fmaxf(ex, fmaxf(ey, ez)) * 1.015f;
+}
+
+static void proxy_write_world_nrm(const float pq[4], const float ln[3], float out_nrm[3]) {
+    if (out_nrm == nullptr) {
+        return;
+    }
+    float wn[3];
+    proxy_quat_rotate(pq, ln, wn);
+    float nlen = sqrtf(wn[0] * wn[0] + wn[1] * wn[1] + wn[2] * wn[2]);
+    if (nlen > 1.0e-8f) {
+        out_nrm[0] = wn[0] / nlen;
+        out_nrm[1] = wn[1] / nlen;
+        out_nrm[2] = wn[2] / nlen;
+    } else {
+        out_nrm[0] = 0.0f;
+        out_nrm[1] = 0.0f;
+        out_nrm[2] = 1.0f;
+    }
 }
 
 bool lighting_ray_proxy_interval(const float ro[3], const float rd[3],
@@ -386,10 +459,13 @@ bool lighting_ray_proxy_interval(const float ro[3], const float rd[3],
         ro[1] - proxy->center[1],
         ro[2] - proxy->center[2],
     };
+    float pq[4];
+    proxy_unpack_quat(proxy, pq);
+
     float lo[3];
     float ld[3];
-    pose_to_local(rel, proxy->pitch_rad, proxy->yaw_rad, lo);
-    pose_to_local(rd,  proxy->pitch_rad, proxy->yaw_rad, ld);
+    proxy_quat_inv_rotate(pq, rel, lo);
+    proxy_quat_inv_rotate(pq, rd,  ld);
 
     if (proxy->kind == LIGHTING_PROXY_OBB) {
         float t0 = t_min;
@@ -451,9 +527,247 @@ bool lighting_ray_proxy_interval(const float ro[3], const float rd[3],
         if (out_t != nullptr) {
             *out_t = t0;
         }
-        if (out_nrm != nullptr) {
-            local_to_pose(ln, proxy->pitch_rad, proxy->yaw_rad, out_nrm);
+        proxy_write_world_nrm(pq, ln, out_nrm);
+        return true;
+    }
+
+    if (proxy->kind == LIGHTING_PROXY_TORUS) {
+        const float R     = fmaxf(proxy->extents[0], 1.0e-3f);
+        const float r     = fmaxf(proxy->extents[1], 1.0e-3f);
+        const float r_out = R + r;
+
+        float ty0 = t_min;
+        float ty1 = t_max;
+        if (fabsf(ld[1]) < 1.0e-7f) {
+            if (fabsf(lo[1]) > r) {
+                return false;
+            }
+        } else {
+            float inv_dy = 1.0f / ld[1];
+            float s0 = (-r - lo[1]) * inv_dy;
+            float s1 = ( r - lo[1]) * inv_dy;
+            if (s0 > s1) { float tmp = s0; s0 = s1; s1 = tmp; }
+            ty0 = s0;
+            ty1 = s1;
         }
+
+        float tc0 = t_min;
+        float tc1 = t_max;
+        float qa  = ld[0] * ld[0] + ld[2] * ld[2];
+        float qb  = lo[0] * ld[0] + lo[2] * ld[2];
+        float qc  = lo[0] * lo[0] + lo[2] * lo[2] - r_out * r_out;
+        if (qa < 1.0e-10f) {
+            if (qc > 0.0f) {
+                return false;
+            }
+        } else {
+            float disc = qb * qb - qa * qc;
+            if (disc < 0.0f) {
+                return false;
+            }
+            float root = sqrtf(disc);
+            tc0 = (-qb - root) / qa;
+            tc1 = (-qb + root) / qa;
+        }
+
+        float t_a = fmaxf(t_min, fmaxf(ty0, tc0));
+        float t_b = fminf(t_max, fminf(ty1, tc1));
+        if (t_a > t_b) {
+            return false;
+        }
+
+        const float eps = fmaxf(r_out * 5.0e-4f, 1.0e-3f);
+        float t = t_a;
+        for (int iter = 0; iter < 28; ++iter) {
+            float px  = lo[0] + ld[0] * t;
+            float py  = lo[1] + ld[1] * t;
+            float pz  = lo[2] + ld[2] * t;
+            float pxz = sqrtf(px * px + pz * pz);
+            float qr  = pxz - R;
+            float d   = sqrtf(qr * qr + py * py) - r;
+            if (d <= eps) {
+                if (out_t != nullptr) {
+                    *out_t = t;
+                }
+                float rc_x = pxz > 1.0e-6f ? (px * (R / pxz)) : R;
+                float rc_z = pxz > 1.0e-6f ? (pz * (R / pxz)) : 0.0f;
+                const float ln[3] = { px - rc_x, py, pz - rc_z };
+                proxy_write_world_nrm(pq, ln, out_nrm);
+                return true;
+            }
+            t += d;
+            if (t > t_b) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    if (proxy->kind == LIGHTING_PROXY_CYLINDER) {
+        const float inv_r[3] = {
+            1.0f / fmaxf(proxy->extents[0], 1.0e-4f),
+            1.0f / fmaxf(proxy->extents[1], 1.0e-4f),
+            1.0f / fmaxf(proxy->extents[2], 1.0e-4f),
+        };
+        const float so[3] = { lo[0] * inv_r[0], lo[1] * inv_r[1], lo[2] * inv_r[2] };
+        const float sd[3] = { ld[0] * inv_r[0], ld[1] * inv_r[1], ld[2] * inv_r[2] };
+
+        float t_cap0  = -1.0e30f;
+        float t_cap1  =  1.0e30f;
+        float cap_sgn =  1.0f;
+        if (fabsf(sd[1]) < 1.0e-8f) {
+            if (fabsf(so[1]) > 1.0f) {
+                return false;
+            }
+        } else {
+            float inv_dy = 1.0f / sd[1];
+            float s0 = (-1.0f - so[1]) * inv_dy;
+            float s1 = ( 1.0f - so[1]) * inv_dy;
+            cap_sgn = -1.0f;
+            if (s0 > s1) { float tmp = s0; s0 = s1; s1 = tmp; cap_sgn = 1.0f; }
+            t_cap0 = s0;
+            t_cap1 = s1;
+        }
+
+        float t_cyl0 = -1.0e30f;
+        float t_cyl1 =  1.0e30f;
+        float qa = sd[0] * sd[0] + sd[2] * sd[2];
+        float qb = so[0] * sd[0] + so[2] * sd[2];
+        float qc = so[0] * so[0] + so[2] * so[2] - 1.0f;
+        if (qa < 1.0e-10f) {
+            if (qc > 0.0f) {
+                return false;
+            }
+        } else {
+            float disc = qb * qb - qa * qc;
+            if (disc < 0.0f) {
+                return false;
+            }
+            float root = sqrtf(disc);
+            t_cyl0 = (-qb - root) / qa;
+            t_cyl1 = (-qb + root) / qa;
+        }
+
+        float t_enter = fmaxf(t_min, fmaxf(t_cap0, t_cyl0));
+        float t_exit  = fminf(t_max, fminf(t_cap1, t_cyl1));
+        if (t_enter > t_exit) {
+            return false;
+        }
+        if (out_t != nullptr) {
+            *out_t = t_enter;
+        }
+        float ln[3];
+        if (t_cap0 >= t_cyl0 && t_cap0 >= t_min) {
+            ln[0] = 0.0f;
+            ln[1] = cap_sgn * inv_r[1];
+            ln[2] = 0.0f;
+        } else if (t_cyl0 >= t_min) {
+            float hx = lo[0] + ld[0] * t_enter;
+            float hz = lo[2] + ld[2] * t_enter;
+            ln[0] = hx * inv_r[0] * inv_r[0];
+            ln[1] = 0.0f;
+            ln[2] = hz * inv_r[2] * inv_r[2];
+        } else {
+            float hx = lo[0] + ld[0] * t_enter;
+            float hy = lo[1] + ld[1] * t_enter;
+            float hz = lo[2] + ld[2] * t_enter;
+            float sy = fabsf(hy * inv_r[1]);
+            float sr = sqrtf((hx * inv_r[0]) * (hx * inv_r[0]) + (hz * inv_r[2]) * (hz * inv_r[2]));
+            if (sy >= sr) {
+                ln[0] = 0.0f;
+                ln[1] = (hy >= 0.0f ? 1.0f : -1.0f) * inv_r[1];
+                ln[2] = 0.0f;
+            } else {
+                ln[0] = hx * inv_r[0] * inv_r[0];
+                ln[1] = 0.0f;
+                ln[2] = hz * inv_r[2] * inv_r[2];
+            }
+        }
+        proxy_write_world_nrm(pq, ln, out_nrm);
+        return true;
+    }
+
+    if (proxy->kind == LIGHTING_PROXY_CONE) {
+        const float inv_r[3] = {
+            1.0f / fmaxf(proxy->extents[0], 1.0e-4f),
+            1.0f / fmaxf(proxy->extents[1], 1.0e-4f),
+            1.0f / fmaxf(proxy->extents[2], 1.0e-4f),
+        };
+        const float so[3] = { lo[0] * inv_r[0], lo[1] * inv_r[1], lo[2] * inv_r[2] };
+        const float sd[3] = { ld[0] * inv_r[0], ld[1] * inv_r[1], ld[2] * inv_r[2] };
+
+        float best_t  = t_max + 1.0f;
+        bool  hit     = false;
+        bool  hit_cap = false;
+
+        float u0 = 0.5f * (1.0f - so[1]);
+        float u1 = -0.5f * sd[1];
+        float qa = sd[0] * sd[0] + sd[2] * sd[2] - u1 * u1;
+        float qb = so[0] * sd[0] + so[2] * sd[2] - u0 * u1;
+        float qc = so[0] * so[0] + so[2] * so[2] - u0 * u0;
+        if (fabsf(qa) > 1.0e-8f) {
+            float disc = qb * qb - qa * qc;
+            if (disc >= 0.0f) {
+                float root = sqrtf(disc);
+                float cand[2] = { (-qb - root) / qa, (-qb + root) / qa };
+                for (int k = 0; k < 2; ++k) {
+                    float tc = cand[k];
+                    if (tc >= t_min && tc <= t_max && tc < best_t) {
+                        float yc = so[1] + tc * sd[1];
+                        if (yc >= -1.0f && yc <= 1.0f) {
+                            best_t  = tc;
+                            hit     = true;
+                            hit_cap = false;
+                        }
+                    }
+                }
+            }
+        } else if (fabsf(qb) > 1.0e-8f) {
+            float tc = -qc / (2.0f * qb);
+            if (tc >= t_min && tc <= t_max && tc < best_t) {
+                float yc = so[1] + tc * sd[1];
+                if (yc >= -1.0f && yc <= 1.0f) {
+                    best_t  = tc;
+                    hit     = true;
+                    hit_cap = false;
+                }
+            }
+        }
+
+        if (fabsf(sd[1]) > 1.0e-7f) {
+            float tc = (-1.0f - so[1]) / sd[1];
+            if (tc >= t_min && tc <= t_max && tc < best_t) {
+                float px = so[0] + tc * sd[0];
+                float pz = so[2] + tc * sd[2];
+                if (px * px + pz * pz <= 1.0f) {
+                    best_t  = tc;
+                    hit     = true;
+                    hit_cap = true;
+                }
+            }
+        }
+
+        if (!hit) {
+            return false;
+        }
+        if (out_t != nullptr) {
+            *out_t = best_t;
+        }
+        float ln[3];
+        if (hit_cap) {
+            ln[0] = 0.0f;
+            ln[1] = -inv_r[1];
+            ln[2] = 0.0f;
+        } else {
+            float hx = lo[0] + ld[0] * best_t;
+            float hy = lo[1] + ld[1] * best_t;
+            float hz = lo[2] + ld[2] * best_t;
+            float uh = fmaxf(0.5f * (1.0f - hy * inv_r[1]), 1.0e-4f);
+            ln[0] = hx * inv_r[0] * inv_r[0];
+            ln[1] = 0.5f * uh * inv_r[1];
+            ln[2] = hz * inv_r[2] * inv_r[2];
+        }
+        proxy_write_world_nrm(pq, ln, out_nrm);
         return true;
     }
 
@@ -497,20 +811,60 @@ bool lighting_ray_proxy_interval(const float ro[3], const float rd[3],
             hp[1] * inv_r[1] * inv_r[1],
             hp[2] * inv_r[2] * inv_r[2],
         };
-        float wn[3];
-        local_to_pose(ln, proxy->pitch_rad, proxy->yaw_rad, wn);
-        float nlen = sqrtf(wn[0] * wn[0] + wn[1] * wn[1] + wn[2] * wn[2]);
-        if (nlen > 1.0e-8f) {
-            out_nrm[0] = wn[0] / nlen;
-            out_nrm[1] = wn[1] / nlen;
-            out_nrm[2] = wn[2] / nlen;
-        } else {
-            out_nrm[0] = 0.0f;
-            out_nrm[1] = 0.0f;
-            out_nrm[2] = 1.0f;
-        }
+        proxy_write_world_nrm(pq, ln, out_nrm);
     }
     return true;
+}
+
+void lighting_proxy_fill_quat(LightingProxy *out, uint32_t kind,
+                              const float center[3], const float extents[3],
+                              const float rot_q[4], float roughness,
+                              const float albedo[3], const float emissive[3]) {
+    if (out == nullptr) {
+        return;
+    }
+    const float ex = fmaxf(extents[0], 1.0e-4f);
+    const float ey = fmaxf(extents[1], 1.0e-4f);
+    const float ez = fmaxf(extents[2], 1.0e-4f);
+    const float bound_r = proxy_bound_radius_calc(kind, ex, ey, ez);
+
+    float q[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    if (rot_q != nullptr) {
+        q[0] = rot_q[0];
+        q[1] = rot_q[1];
+        q[2] = rot_q[2];
+        q[3] = rot_q[3];
+        proxy_quat_norm(q);
+    }
+    if (q[3] < 0.0f) {
+        q[0] = -q[0];
+        q[1] = -q[1];
+        q[2] = -q[2];
+        q[3] = -q[3];
+    }
+
+    *out = (LightingProxy){
+        .center           = { center[0], center[1], center[2] },
+        .kind             = kind,
+        .extents          = { ex, ey, ez },
+        .roughness        = clampf(roughness, 0.04f, 1.0f),
+        .pitch_rad        = 0.0f,
+        .yaw_rad          = 0.0f,
+        .alb_f16          = {
+            lighting_f32_to_f16(clampf(albedo[0], 0.0f, 1.0f)),
+            lighting_f32_to_f16(clampf(albedo[1], 0.0f, 1.0f)),
+            lighting_f32_to_f16(clampf(albedo[2], 0.0f, 1.0f)),
+        },
+        .flags            = K_LIGHTING_PROXY_FLAG_QUAT,
+        .emi_f16          = {
+            lighting_f32_to_f16(fmaxf(emissive[0], 0.0f)),
+            lighting_f32_to_f16(fmaxf(emissive[1], 0.0f)),
+            lighting_f32_to_f16(fmaxf(emissive[2], 0.0f)),
+        },
+        .bound_radius_f16 = lighting_f32_to_f16(bound_r),
+        .trig_pitch       = proxy_pack_snorm16x2(q[0], q[1]),
+        .trig_yaw         = proxy_pack_snorm16x2(q[2], q[3]),
+    };
 }
 
 void lighting_proxy_fill(LightingProxy *out, uint32_t kind,
@@ -520,38 +874,11 @@ void lighting_proxy_fill(LightingProxy *out, uint32_t kind,
     if (out == nullptr) {
         return;
     }
-    const float ex = fmaxf(extents[0], 1.0e-4f);
-    const float ey = fmaxf(extents[1], 1.0e-4f);
-    const float ez = fmaxf(extents[2], 1.0e-4f);
-    const float bound_r = (kind == LIGHTING_PROXY_OBB)
-        ? (sqrtf(ex * ex + ey * ey + ez * ez) * 1.015f)
-        : (fmaxf(ex, fmaxf(ey, ez)) * 1.015f);
-    const uint16_t sp = lighting_f32_to_f16(sinf(pitch_rad));
-    const uint16_t cp = lighting_f32_to_f16(cosf(pitch_rad));
-    const uint16_t sy = lighting_f32_to_f16(sinf(yaw_rad));
-    const uint16_t cy = lighting_f32_to_f16(cosf(yaw_rad));
-
-    *out = (LightingProxy){
-        .center           = { center[0], center[1], center[2] },
-        .kind             = kind,
-        .extents          = { ex, ey, ez },
-        .roughness        = clampf(roughness, 0.04f, 1.0f),
-        .pitch_rad        = pitch_rad,
-        .yaw_rad          = yaw_rad,
-        .alb_f16          = {
-            lighting_f32_to_f16(clampf(albedo[0], 0.0f, 1.0f)),
-            lighting_f32_to_f16(clampf(albedo[1], 0.0f, 1.0f)),
-            lighting_f32_to_f16(clampf(albedo[2], 0.0f, 1.0f)),
-        },
-        .emi_f16          = {
-            lighting_f32_to_f16(fmaxf(emissive[0], 0.0f)),
-            lighting_f32_to_f16(fmaxf(emissive[1], 0.0f)),
-            lighting_f32_to_f16(fmaxf(emissive[2], 0.0f)),
-        },
-        .bound_radius_f16 = lighting_f32_to_f16(bound_r),
-        .trig_pitch       = (uint32_t)sp | ((uint32_t)cp << 16u),
-        .trig_yaw         = (uint32_t)sy | ((uint32_t)cy << 16u),
-    };
+    float q[4];
+    proxy_quat_from_pose(pitch_rad, yaw_rad, q);
+    lighting_proxy_fill_quat(out, kind, center, extents, q, roughness, albedo, emissive);
+    out->pitch_rad = pitch_rad;
+    out->yaw_rad   = yaw_rad;
 }
 
 bool lighting_self_check(void) {
@@ -642,7 +969,337 @@ bool lighting_self_check(void) {
         return false;
     }
 
+    // 8. Octahedral environment codec round-trip + stabilized 4-cascade CSM sanity check
+    const float test_d[3] = { 0.35f, -0.52f, 0.779f };
+    float oct_uv[2] = {0};
+    float oct_dec[3] = {0};
+    lighting_oct_env_encode(test_d, oct_uv);
+    lighting_oct_env_decode(oct_uv[0], oct_uv[1], oct_dec);
+    float dlen = sqrtf(test_d[0] * test_d[0] + test_d[1] * test_d[1] + test_d[2] * test_d[2]);
+    float dot_o = (test_d[0] * oct_dec[0] + test_d[1] * oct_dec[1] + test_d[2] * oct_dec[2]) / dlen;
+    if (dot_o < 0.9999f) {
+        return false;
+    }
+
+    LightingCsmPlan plan = {0};
+    const LightingCameraParams cam_chk = { .qw = 1.0f, .zoom = 1.0f, .persp = 0.000833f };
+    const float sc[3] = { 0.0f, 0.0f, 0.0f };
+    float sdir[3] = {0};
+    lighting_sun_dir_from_angles(0.82f, 0.97f, sdir);
+    lighting_csm_build_plan(sdir, &cam_chk, sc, 600.0f, 2048u, &plan);
+    if (plan.cascade_count != K_LIGHTING_CSM_CASCADES || plan.quad_dim != 1024u ||
+        !(plan.splits[0] < plan.splits[1] && plan.splits[1] < plan.splits[2] && plan.splits[2] < plan.splits[3])) {
+        return false;
+    }
+
     return true;
+}
+
+void lighting_light_fill_point(LightingLightGpu *out, const float pos[3], const float color[3],
+                               float intensity, float range, float radius, uint32_t entity_id) {
+    if (out == nullptr) {
+        return;
+    }
+    *out = (LightingLightGpu){0};
+    float intens = isfinite(intensity) ? fmaxf(intensity, 0.0f) : 0.0f;
+    float r = (isfinite(range) && range > 1.0f) ? range : fmaxf(sqrtf(fmaxf(intens, 1.0f)) * 18.0f, 120.0f);
+    out->pos[0]    = pos != nullptr ? pos[0] : 0.0f;
+    out->pos[1]    = pos != nullptr ? pos[1] : 0.0f;
+    out->pos[2]    = pos != nullptr ? pos[2] : 0.0f;
+    out->range     = r;
+    out->dir[2]    = -1.0f;
+    out->kind      = LIGHTING_LIGHT_POINT;
+    out->color[0]  = (color != nullptr ? fmaxf(color[0], 0.0f) : 1.0f) * intens;
+    out->color[1]  = (color != nullptr ? fmaxf(color[1], 0.0f) : 1.0f) * intens;
+    out->color[2]  = (color != nullptr ? fmaxf(color[2], 0.0f) : 1.0f) * intens;
+    out->inner_cos = -1.0f;
+    out->outer_cos = -1.0f;
+    out->radius    = isfinite(radius) ? fmaxf(radius, 0.0f) : 0.0f;
+    out->flags     = K_LIGHTING_LIGHT_ENABLED | K_LIGHTING_LIGHT_SPECULAR;
+    out->entity_id = entity_id;
+}
+
+void lighting_light_fill_spot(LightingLightGpu *out, const float pos[3], const float dir[3],
+                              const float color[3], float intensity, float range,
+                              float inner_rad, float outer_rad, float radius, uint32_t entity_id) {
+    if (out == nullptr) {
+        return;
+    }
+    lighting_light_fill_point(out, pos, color, intensity, range, radius, entity_id);
+    out->kind = LIGHTING_LIGHT_SPOT;
+    float dx = dir != nullptr ? dir[0] : 0.0f;
+    float dy = dir != nullptr ? dir[1] : 0.0f;
+    float dz = dir != nullptr ? dir[2] : -1.0f;
+    float dl = sqrtf(dx * dx + dy * dy + dz * dz);
+    if (dl > 1.0e-6f) {
+        out->dir[0] = dx / dl;
+        out->dir[1] = dy / dl;
+        out->dir[2] = dz / dl;
+    } else {
+        out->dir[0] = 0.0f;
+        out->dir[1] = 0.0f;
+        out->dir[2] = -1.0f;
+    }
+    float oc = clampf(outer_rad, 0.02f, k_half_pi - 0.01f);
+    float ic = clampf(inner_rad, 0.0f, oc - 0.005f);
+    out->inner_cos = cosf(ic);
+    out->outer_cos = cosf(oc);
+}
+
+void lighting_light_fill_directional(LightingLightGpu *out, const float dir[3],
+                                     const float color[3], float intensity, uint32_t entity_id) {
+    if (out == nullptr) {
+        return;
+    }
+    *out = (LightingLightGpu){0};
+    float intens = isfinite(intensity) ? fmaxf(intensity, 0.0f) : 0.0f;
+    float dx = dir != nullptr ? dir[0] : -0.38f;
+    float dy = dir != nullptr ? dir[1] : -0.56f;
+    float dz = dir != nullptr ? dir[2] : -0.735f;
+    float dl = sqrtf(dx * dx + dy * dy + dz * dz);
+    if (dl > 1.0e-6f) {
+        out->dir[0] = dx / dl;
+        out->dir[1] = dy / dl;
+        out->dir[2] = dz / dl;
+    } else {
+        out->dir[2] = -1.0f;
+    }
+    out->kind      = LIGHTING_LIGHT_DIRECTIONAL;
+    out->range     = 1.0e9f;
+    out->color[0]  = (color != nullptr ? fmaxf(color[0], 0.0f) : 1.0f) * intens;
+    out->color[1]  = (color != nullptr ? fmaxf(color[1], 0.0f) : 1.0f) * intens;
+    out->color[2]  = (color != nullptr ? fmaxf(color[2], 0.0f) : 1.0f) * intens;
+    out->inner_cos = -1.0f;
+    out->outer_cos = -1.0f;
+    out->flags     = K_LIGHTING_LIGHT_ENABLED | K_LIGHTING_LIGHT_SPECULAR;
+    out->entity_id = entity_id;
+}
+
+void lighting_sun_dir_from_angles(float elev_rad, float azim_rad, float out_dir[3]) {
+    if (out_dir == nullptr) {
+        return;
+    }
+    float el = clampf(elev_rad, -0.06f, k_half_pi - 0.03f);
+    float ce = cosf(el);
+    out_dir[0] = ce * cosf(azim_rad);
+    out_dir[1] = ce * sinf(azim_rad);
+    out_dir[2] = sinf(el);
+}
+
+void lighting_sun_color_from_elev(float elev_rad, float out_color[3]) {
+    if (out_color == nullptr) {
+        return;
+    }
+    // Physical atmospheric transmittance approximation (Rayleigh + Mie optical airmass)
+    float sin_e = clampf(sinf(clampf(elev_rad, 0.01f, k_half_pi)), 0.01f, 1.0f);
+    float airmass = 1.0f / (sin_e + 0.15f * powf(sin_e * 57.29578f + 3.885f, -1.253f));
+    float tr_r = expf(-0.095f * airmass);
+    float tr_g = expf(-0.185f * airmass);
+    float tr_b = expf(-0.345f * airmass);
+    float fade = clampf((sin_e - 0.01f) / 0.12f, 0.08f, 1.0f);
+    float gain = 3.35f * fade;
+    out_color[0] = tr_r * gain;
+    out_color[1] = tr_g * gain;
+    out_color[2] = tr_b * gain;
+}
+
+void lighting_oct_env_encode(const float dir[3], float out_uv[2]) {
+    if (dir == nullptr || out_uv == nullptr) {
+        return;
+    }
+    float x = dir[0], y = dir[1], z = dir[2];
+    float len = sqrtf(x * x + y * y + z * z);
+    if (len < 1.0e-8f) {
+        out_uv[0] = 0.5f;
+        out_uv[1] = 0.5f;
+        return;
+    }
+    x /= len;
+    y /= len;
+    z /= len;
+    float inv_l1 = 1.0f / (fabsf(x) + fabsf(y) + fabsf(z));
+    float ex = x * inv_l1;
+    float ey = y * inv_l1;
+    if (z < 0.0f) {
+        float sx = ex >= 0.0f ? 1.0f : -1.0f;
+        float sy = ey >= 0.0f ? 1.0f : -1.0f;
+        float ox = (1.0f - fabsf(ey)) * sx;
+        float oy = (1.0f - fabsf(ex)) * sy;
+        ex = ox;
+        ey = oy;
+    }
+    out_uv[0] = clampf(ex * 0.5f + 0.5f, 0.0f, 1.0f);
+    out_uv[1] = clampf(ey * 0.5f + 0.5f, 0.0f, 1.0f);
+}
+
+void lighting_oct_env_decode(float u, float v, float out_dir[3]) {
+    if (out_dir == nullptr) {
+        return;
+    }
+    float ex = u * 2.0f - 1.0f;
+    float ey = v * 2.0f - 1.0f;
+    float z  = 1.0f - fabsf(ex) - fabsf(ey);
+    if (z < 0.0f) {
+        float sx = ex >= 0.0f ? 1.0f : -1.0f;
+        float sy = ey >= 0.0f ? 1.0f : -1.0f;
+        float ox = (1.0f - fabsf(ey)) * sx;
+        float oy = (1.0f - fabsf(ex)) * sy;
+        ex = ox;
+        ey = oy;
+    }
+    float len = sqrtf(ex * ex + ey * ey + z * z);
+    if (len > 1.0e-8f) {
+        out_dir[0] = ex / len;
+        out_dir[1] = ey / len;
+        out_dir[2] = z  / len;
+    } else {
+        out_dir[0] = 0.0f;
+        out_dir[1] = 0.0f;
+        out_dir[2] = 1.0f;
+    }
+}
+
+void lighting_csm_build_plan(const float sun_dir[3],
+                             const LightingCameraParams *cam,
+                             const float scene_center[3],
+                             float scene_radius,
+                             uint32_t atlas_dim,
+                             LightingCsmPlan *out_plan) {
+    if (sun_dir == nullptr || out_plan == nullptr || atlas_dim < 256u) {
+        return;
+    }
+    *out_plan = (LightingCsmPlan){0};
+
+    float slen = sqrtf(sun_dir[0] * sun_dir[0] + sun_dir[1] * sun_dir[1] + sun_dir[2] * sun_dir[2]);
+    if (slen < 1.0e-6f) {
+        return;
+    }
+    const float fwd[3] = { -sun_dir[0] / slen, -sun_dir[1] / slen, -sun_dir[2] / slen };
+    float ref[3] = { 0.0f, 0.0f, 1.0f };
+    if (fabsf(fwd[2]) > 0.98f) {
+        ref[1] = 1.0f;
+        ref[2] = 0.0f;
+    }
+
+    float right[3] = {
+        fwd[1] * ref[2] - fwd[2] * ref[1],
+        fwd[2] * ref[0] - fwd[0] * ref[2],
+        fwd[0] * ref[1] - fwd[1] * ref[0],
+    };
+    float rlen = sqrtf(right[0] * right[0] + right[1] * right[1] + right[2] * right[2]);
+    if (rlen > 1.0e-7f) {
+        right[0] /= rlen; right[1] /= rlen; right[2] /= rlen;
+    }
+    float up[3] = {
+        right[1] * fwd[2] - right[2] * fwd[1],
+        right[2] * fwd[0] - right[0] * fwd[2],
+        right[0] * fwd[1] - right[1] * fwd[0],
+    };
+    float ulen = sqrtf(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
+    if (ulen > 1.0e-7f) {
+        up[0] /= ulen; up[1] /= ulen; up[2] /= ulen;
+    }
+
+    const float sc[3] = {
+        scene_center != nullptr ? scene_center[0] : 0.0f,
+        scene_center != nullptr ? scene_center[1] : 0.0f,
+        scene_center != nullptr ? scene_center[2] : 0.0f,
+    };
+    const float cam_p[3] = {
+        cam != nullptr ? cam->cam_x : sc[0],
+        cam != nullptr ? cam->cam_y : sc[1],
+        cam != nullptr ? cam->cam_z : sc[2],
+    };
+    const float zoom = (cam != nullptr && cam->zoom > 1.0e-3f) ? cam->zoom : 1.0f;
+    const float z_inv = clampf(1.0f / zoom, 0.12f, 8.0f);
+    const float s_rad = clampf(scene_radius, 220.0f, 3600.0f);
+
+    // 4 rotation-invariant concentric cascade radii:
+    //   c0: ultra-crisp hero detail around camera focus
+    //   c1: mid-range neighborhood
+    //   c2: wide foreground + floor shadow catchers
+    //   c3: full scene bounding sphere + cast floor shadows
+    float r_full = clampf(s_rad + 240.0f, 520.0f, 3800.0f);
+    float r0 = clampf(210.0f * z_inv, 140.0f, r_full * 0.34f);
+    float r1 = clampf(fmaxf(460.0f * z_inv, r0 * 1.90f), r0 * 1.65f, r_full * 0.58f);
+    float r2 = clampf(fmaxf(920.0f * z_inv, r1 * 1.75f), r1 * 1.55f, r_full * 0.84f);
+    float r3 = fmaxf(r_full, r2 * 1.25f);
+    const float radii[K_LIGHTING_CSM_CASCADES] = { r0, r1, r2, r3 };
+
+    const uint32_t quad_dim = atlas_dim / 2u;
+    const float    scene_lz = sc[0] * fwd[0] + sc[1] * fwd[1] + sc[2] * fwd[2];
+    const float    z_min    = scene_lz - s_rad - 950.0f;
+    const float    z_max    = scene_lz + s_rad + 1050.0f;
+    const float    inv_z    = 1.0f / fmaxf(z_max - z_min, 1.0f);
+    const float    uv_inset = 2.75f / (float)atlas_dim;
+
+    out_plan->cascade_count = K_LIGHTING_CSM_CASCADES;
+    out_plan->quad_dim      = quad_dim;
+
+    for (uint32_t c = 0u; c < K_LIGHTING_CSM_CASCADES; ++c) {
+        const float *focus = (c < 3u) ? cam_p : sc;
+        const float  half_xy = radii[c];
+        const float  texel_w = (2.0f * half_xy) / (float)quad_dim;
+
+        float lx = focus[0] * right[0] + focus[1] * right[1] + focus[2] * right[2];
+        float ly = focus[0] * up[0]    + focus[1] * up[1]    + focus[2] * up[2];
+        // Texel-snap light-space center to exact texel grid -> 0.00 px edge shimmer on orbit/pan
+        float cx = floorf(lx / texel_w + 0.5f) * texel_w;
+        float cy = floorf(ly / texel_w + 0.5f) * texel_w;
+        float inv_xy = 1.0f / half_xy;
+
+        float *cvp = out_plan->clip_vp[c];
+        cvp[0]  =  right[0] * inv_xy;
+        cvp[1]  =  right[1] * inv_xy;
+        cvp[2]  =  right[2] * inv_xy;
+        cvp[3]  = -cx * inv_xy;
+
+        cvp[4]  = -up[0] * inv_xy;
+        cvp[5]  = -up[1] * inv_xy;
+        cvp[6]  = -up[2] * inv_xy;
+        cvp[7]  =  cy * inv_xy;
+
+        cvp[8]  =  fwd[0] * inv_z;
+        cvp[9]  =  fwd[1] * inv_z;
+        cvp[10] =  fwd[2] * inv_z;
+        cvp[11] = -z_min * inv_z;
+
+        cvp[12] = 0.0f;
+        cvp[13] = 0.0f;
+        cvp[14] = 0.0f;
+        cvp[15] = 1.0f;
+
+        // Direct 2x2 atlas UV+Depth matrix for quadrant c: (qx, qy) in {0.0, 0.5}
+        const float qx = (float)(c & 1u) * 0.5f;
+        const float qy = (float)(c >> 1u) * 0.5f;
+        float *avp = out_plan->atlas_vp[c];
+        avp[0]  = 0.25f * cvp[0];
+        avp[1]  = 0.25f * cvp[1];
+        avp[2]  = 0.25f * cvp[2];
+        avp[3]  = 0.25f * cvp[3] + qx + 0.25f;
+
+        avp[4]  = 0.25f * cvp[4];
+        avp[5]  = 0.25f * cvp[5];
+        avp[6]  = 0.25f * cvp[6];
+        avp[7]  = 0.25f * cvp[7] + qy + 0.25f;
+
+        avp[8]  = cvp[8];
+        avp[9]  = cvp[9];
+        avp[10] = cvp[10];
+        avp[11] = cvp[11];
+
+        avp[12] = 0.0f;
+        avp[13] = 0.0f;
+        avp[14] = 0.0f;
+        avp[15] = 1.0f;
+
+        out_plan->uv_bounds[c][0] = qx + uv_inset;
+        out_plan->uv_bounds[c][1] = qy + uv_inset;
+        out_plan->uv_bounds[c][2] = qx + 0.5f - uv_inset;
+        out_plan->uv_bounds[c][3] = qy + 0.5f - uv_inset;
+        out_plan->splits[c]       = half_xy;
+        out_plan->bias[c]         = texel_w * 1.45f;
+    }
 }
 
 static uint32_t clamp_u32_math(uint32_t v, uint32_t lo, uint32_t hi) {

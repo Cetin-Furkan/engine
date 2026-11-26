@@ -1,14 +1,26 @@
 // Shared Slang 2026 Lighting Constants, BDA Struct Layouts, Surface Interfaces & Math Helpers.
 
 static const uint     k_lighting_magic           = 0x4C474934u;
+static const uint     k_lighting_ext_magic       = 0x4C455831u;
 static const uint64_t k_lighting_header_offset   = 2048ull;
 static const uint64_t k_lighting_scene_offset    = 10496ull;
 static const uint64_t k_lighting_bounds_offset   = 10560ull;
 static const uint64_t k_lighting_shadow_offset   = 12608ull;
+static const uint64_t k_lighting_ext_offset      = 12800ull;
+static const uint64_t k_lighting_lights_offset   = 13312ull;
 static const uint     k_lighting_proxy_obb       = 0u;
 static const uint     k_lighting_proxy_ellipsoid = 1u;
+static const uint     k_lighting_proxy_torus     = 2u;
+static const uint     k_lighting_proxy_cylinder  = 3u;
+static const uint     k_lighting_proxy_cone      = 4u;
+static const uint     k_lighting_proxy_flag_quat = 1u << 0u;
+static const uint     k_lighting_light_point       = 0u;
+static const uint     k_lighting_light_spot        = 1u;
+static const uint     k_lighting_light_directional = 2u;
 static const uint     k_lighting_flag_has_shadow   = 1u << 0u;
 static const uint     k_lighting_flag_filt_in_gbuf = 1u << 1u;
+static const uint     k_lighting_flag_has_ibl      = 1u << 2u;
+static const uint     k_lighting_flag_has_csm      = 1u << 3u;
 static const uint     k_lighting_debug_shift       = 4u;
 static const uint     k_lighting_debug_lit         = 0u;
 static const uint     k_lighting_debug_albedo      = 1u;
@@ -19,6 +31,7 @@ static const uint     k_lighting_debug_gi          = 5u;
 static const uint     k_lighting_debug_ao          = 6u;
 static const uint     k_lighting_debug_shadow      = 7u;
 static const uint     k_lighting_debug_meshlets    = 8u;
+static const uint     k_lighting_debug_cascades    = 9u;
 static const float    k_lighting_pi                = 3.14159265359;
 static const float    k_lighting_inv_pi            = 0.31830988618;
 
@@ -83,6 +96,44 @@ struct LightingShadowBlock {
     uint   shadow_enabled;
 };
 
+struct LightingLightGpu {
+    float3 pos;
+    float  range;
+    float3 dir;
+    uint   kind;
+    float3 color;
+    float  inner_cos;
+    float  outer_cos;
+    float  radius;
+    uint   flags;
+    uint   entity_id;
+};
+
+// Matches LightingExtBlock (512 bytes) at env_bda + 12800 byte-for-byte
+struct LightingExtBlock {
+    float4   csm_vp[16];      // 4 cascades x 4 rows
+    float4   csm_uv_bounds[4];// [u_min, v_min, u_max, v_max]
+    float4   csm_splits;
+    float4   csm_bias;
+    uint     csm_count;
+    float    csm_blend_frac;
+    uint     ibl_ready;
+    uint     ibl_mip_count;
+    uint64_t ibl_sh_bda;
+    uint64_t lights_bda;
+    uint64_t tile_mask_bda;
+    uint     light_count;
+    uint     tile_count_x;
+    uint     tile_count_y;
+    uint     tile_cull_active;
+    float    ibl_intensity;
+    float    sky_turbidity;
+    float    sky_sun_elev_rad;
+    float    sky_sun_azim_rad;
+    uint     ext_magic;
+    uint     pad[21];
+};
+
 struct LightingProxyGpu {
     float3 center;
     uint   kind;
@@ -125,14 +176,23 @@ struct SurfaceFragment : IShadedSurface {
 };
 
 struct PbrSurfaceFragment {
-    float3 nrm;       // View-space shading normal (already normal-mapped & face-flipped)
-    float3 alb_lin;   // Linear RGB baseColor (hardware sRGB decoded * linear factor * vertex COLOR_0)
-    float3 emi_lin;   // Linear HDR emissive RGB * KHR_materials_emissive_strength
-    float  rgh;       // Perceptual roughness [0..1]
-    float  metallic;  // Metallic factor [0..1]
-    float  occlusion; // Baked material AO [0..1]
-    float  ior;       // KHR_materials_ior (default 1.5)
-    bool   unlit;     // KHR_materials_unlit
+    float3 nrm;          // View-space shading normal (already normal-mapped & face-flipped)
+    float3 view_tan;     // View-space tangent direction (for anisotropic GGX)
+    float  bitan_sign;   // Tangent handedness (+1 or -1)
+    bool   has_tan;      // True when view_tan is valid
+    float3 alb_lin;      // Linear RGB baseColor (hardware sRGB decoded * linear factor * vertex COLOR_0)
+    float3 emi_lin;      // Linear HDR emissive RGB * KHR_materials_emissive_strength
+    float  rgh;          // Perceptual roughness [0..1]
+    float  metallic;     // Metallic factor [0..1]
+    float  occlusion;    // Baked material AO [0..1]
+    float  ior;          // KHR_materials_ior (default 1.5)
+    float  clearcoat;    // KHR_materials_clearcoat strength [0..1]
+    float  coat_rgh;     // Clearcoat perceptual roughness [0..1]
+    float  anisotropy;   // KHR_materials_anisotropy strength [-1..+1]
+    float  aniso_rot;    // Anisotropy tangent rotation (radians)
+    float3 sss_color;    // Linear subsurface scatter tint RGB
+    float  sss_strength; // Subsurface wrap + backlit translucency strength [0..1]
+    bool   unlit;        // KHR_materials_unlit
 };
 
 // Accurate fast sRGB -> linear light conversion
@@ -206,4 +266,16 @@ float3 lighting_sv_to_world_persp(LightingFrameHeader hdr, float persp, float2 s
         view_z);
     float4 q = float4(hdr.qx, hdr.qy, hdr.qz, hdr.qw);
     return float3(hdr.cam_x, hdr.cam_y, hdr.cam_z) + lighting_q_inv_rotate(q, vp);
+}
+
+// Pointer-based BDA variant (zero 256B struct copy into fragment shader registers)
+float3 lighting_sv_to_world_persp_ptr(LightingFrameHeader *hdr, float persp, float2 sv_pos_xy, float view_z) {
+    float  z      = max(hdr->zoom, 1.0e-5);
+    float  w_clip = (persp > 1.0e-7) ? max(1.0 - view_z * persp, 1.0e-4) : 1.0;
+    float3 vp     = float3(
+        ((sv_pos_xy.x - float(hdr->full_width)  * 0.5) / z) * w_clip,
+        ((float(hdr->full_height) * 0.5 - sv_pos_xy.y) / z) * w_clip,
+        view_z);
+    float4 q = float4(hdr->qx, hdr->qy, hdr->qz, hdr->qw);
+    return float3(hdr->cam_x, hdr->cam_y, hdr->cam_z) + lighting_q_inv_rotate(q, vp);
 }

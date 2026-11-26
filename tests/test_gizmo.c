@@ -97,6 +97,19 @@ static void test_gizmo_rotate_scale_and_geometry(void) {
     CHECK(ecs_get_world_trs(&s_world, e, &trs), "World TRS after scale");
     CHECK(near_f(trs.scale[0], 2.0f, 0.05f) && near_f(trs.scale[1], 1.0f, 0.05f),
           "Non-uniform local X scale exact");
+
+    // Mirrored entity scaled along X preserves negative sign instead of flipping positive
+    EcsEntity mir = ecs_spawn(&s_world, "Mirrored", ECS_KIND_MESH, ECS_COMP_RENDER, 1);
+    ecs_set_local_scale(&s_world, mir, -1.0f, 1.0f, 1.0f);
+    ecs_propagate_transforms(&s_world);
+    GizmoRay mr0 = { .origin = { sc * 0.5f, 0.0f, 500.0f }, .dir = { 0.0f, 0.0f, -1.0f } };
+    GizmoRay mr1 = { .origin = { sc * 1.5f, 0.0f, 500.0f }, .dir = { 0.0f, 0.0f, -1.0f } };
+    CHECK(gizmo_begin_drag(&st, &s_world, mir, &cam, &mr0), "Begin mirrored X scale drag");
+    CHECK(gizmo_update_drag(&st, &s_world, &cam, &mr1, true), "Update mirrored X scale drag");
+    gizmo_end_drag(&st);
+    CHECK(ecs_get_world_trs(&s_world, mir, &trs), "World TRS after mirrored scale");
+    CHECK(trs.scale[0] < -1.5f && near_f(trs.scale[1], 1.0f, 0.05f),
+          "Gizmo scale preserves negative mirror sign");
 }
 
 int main(void) {

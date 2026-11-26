@@ -1,7 +1,9 @@
 #include "scene/scene.h"
+#include "scene/mesh_stream.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 // Unit & mathematical invariance tests for Engine v0.2 Milestone 3:
 // 1. Octahedral snorm16 normal codec (< 0.02 deg error across 4096-dir Fibonacci sphere)
@@ -289,6 +291,200 @@ static void test_meshlet_builder_invariants(void) {
     free(corners);
 }
 
+typedef struct MockRetireState {
+    bool retired[8];
+} MockRetireState;
+
+static bool mock_slot_retired(uint32_t mesh_id, void *user) {
+    const MockRetireState *st = (const MockRetireState *)user;
+    return (st != nullptr && mesh_id < 8u) ? st->retired[mesh_id] : false;
+}
+
+static void test_grid_meshlets_and_hpack_streaming(void) {
+    // 1. Indexed skinned PBR meshlet builder (14x14 curved anatomical patch + 3-bone skin weights)
+    constexpr uint32_t nu = 14u;
+    constexpr uint32_t nv = 14u;
+    const uint32_t stride = nu + 1u;
+    const uint32_t vert_cnt = stride * (nv + 1u);
+    const uint32_t idx_cnt  = nu * nv * 6u;
+    ScenePbrCorner *grid = calloc(vert_cnt, sizeof(*grid));
+    uint32_t       *skin = calloc(vert_cnt, sizeof(*skin));
+    uint32_t       *idxs = calloc(idx_cnt, sizeof(*idxs));
+    CHECK(grid != nullptr && skin != nullptr && idxs != nullptr);
+    if (grid == nullptr || skin == nullptr || idxs == nullptr) {
+        free(grid);
+        free(skin);
+        free(idxs);
+        return;
+    }
+
+    // Build a smooth front-facing (-Y) curved anatomical patch spanning 60 deg azimuth
+    for (uint32_t j = 0u; j <= nv; ++j) {
+        const float fv = (float)j / (float)nv;
+        const float z  = -20.0f + 40.0f * fv;
+        for (uint32_t i = 0u; i <= nu; ++i) {
+            const float fu  = (float)i / (float)nu;
+            const float phi = -1.5707963f + (fu - 0.5f) * 1.0471975f; // -90 +- 30 deg
+            const float nx  = cosf(phi);
+            const float ny  = sinf(phi);
+            const uint32_t v = j * stride + i;
+            grid[v] = (ScenePbrCorner){
+                .x = 24.0f * nx, .y = 24.0f * ny, .z = z,
+                .nx = nx, .ny = ny, .nz = 0.0f,
+                .tx = -ny, .ty = nx, .tz = 0.0f, .tw = 1.0f,
+                .u = fu, .v = fv,
+                .r = 1.0f, .g = 1.0f, .b = 1.0f, .a = 1.0f,
+            };
+            skin[v] = scene_pack_skin3(10u, 0u, 2u, 0.70f, 0.20f);
+        }
+    }
+    uint32_t ic = 0u;
+    for (uint32_t j = 0u; j < nv; ++j) {
+        for (uint32_t i = 0u; i < nu; ++i) {
+            const uint32_t i00 = j * stride + i;
+            const uint32_t i10 = j * stride + i + 1u;
+            const uint32_t i11 = (j + 1u) * stride + i + 1u;
+            const uint32_t i01 = (j + 1u) * stride + i;
+            idxs[ic++] = i00; idxs[ic++] = i10; idxs[ic++] = i11;
+            idxs[ic++] = i00; idxs[ic++] = i11; idxs[ic++] = i01;
+        }
+    }
+
+    SceneMeshletBuild build = {0};
+    CHECK(scene_build_meshlets_indexed_skinned_pbr(grid, skin, vert_cnt, idxs, idx_cnt,
+                                                   10u, true, true, &build) == 0);
+    CHECK(build.meshlet_count >= 4u && build.meshlet_count <= 10u);
+    CHECK(build.triangle_count == nu * nv * 2u);
+    CHECK(build.meshlets[0].flags == 10u);
+    // Verify packed 3-bone skin word preserved in ScenePackedVertex.pad0 (bit 31 = enabled)
+    CHECK((build.vertices[0].pad0 & 0x80000000u) != 0u);
+    CHECK((build.vertices[0].pad0 & 0xFu) == 10u);
+    CHECK(((build.vertices[0].pad0 >> 4u) & 0xFu) == 0u);
+    CHECK(((build.vertices[0].pad0 >> 8u) & 0xFu) == 2u);
+
+    float center[3] = {0};
+    float radius    = 0.0f;
+    float axis[3]   = {0};
+    float cutoff    = 0.0f;
+    hpack_compute_patch_bounds(&build, center, &radius, axis, &cutoff);
+    CHECK(radius > 15.0f && radius < 40.0f);
+    CHECK(axis[1] < -0.80f); // Average normal points strongly toward -Y (front)
+    CHECK(cutoff < -0.30f && cutoff > -0.95f);
+
+    // 2. .hpack header validation & FNV-1a integrity check
+    const uint32_t pay_b = hpack_payload_bytes(build.meshlet_count, build.vertex_count, build.triangle_count);
+    CHECK(pay_b == build.meshlet_count * 64u + build.vertex_count * 32u + build.triangle_count * 4u);
+    const uint64_t h64 = hpack_fnv1a_64("HPACK_TEST", 10u);
+    const uint32_t h32 = hpack_fnv1a_32(build.meshlets, build.meshlet_count * sizeof(SceneMeshlet));
+    CHECK(h64 != 0ull && h32 != 0u);
+
+    HpackHeader hdr = {
+        .magic                  = K_HPACK_MAGIC,
+        .version                = K_HPACK_VERSION,
+        .patch_count            = 1u,
+        .part_count             = 1u,
+        .max_lod2_meshlets      = build.meshlet_count,
+        .max_lod2_verts         = build.vertex_count,
+        .max_lod2_tris          = build.triangle_count,
+        .max_lod2_payload_bytes = pay_b,
+        .total_lod0_tris        = 98u,
+        .total_lod2_tris        = build.triangle_count,
+        .file_bytes             = sizeof(HpackHeader) + sizeof(HpackPatchEntry) + pay_b,
+        .toc_offset             = sizeof(HpackHeader),
+        .content_hash           = h64,
+    };
+    CHECK(hpack_validate_header(&hdr, h64, hdr.file_bytes));
+    CHECK(!hpack_validate_header(&hdr, h64 ^ 1ull, hdr.file_bytes));
+    CHECK(!hpack_validate_header(&hdr, h64, hdr.file_bytes - 1ull));
+
+    // 3. Camera visibility & priority scoring (front-facing visible > offscreen/back-facing == 0)
+    HpackPatchEntry front_patch = {
+        .patch_id        = 0u,
+        .part_id         = 0u,
+        .region_flags    = HPACK_REGION_HERO_FACE,
+        .center          = { center[0], center[1], center[2] },
+        .radius          = radius,
+        .cone_axis       = { axis[0], axis[1], axis[2] },
+        .cone_cos_cutoff = cutoff,
+    };
+    HpackPatchEntry back_patch = front_patch;
+    back_patch.patch_id     = 1u;
+    back_patch.center[1]    = -center[1];
+    back_patch.cone_axis[1] = -axis[1]; // Points +Y (away from camera on -Y looking toward +Y)
+
+    const float ident_m[12] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+    };
+    // Camera rotated -90 deg around X so world -Y (front face) maps to +Z_view (toward eye)
+    // and world +Z (up) maps to +Y_view.
+    const float s45 = 0.70710678f;
+    SceneViewParams view = {
+        .persp = 1.0f / 400.0f,
+        .qx = -s45, .qy = 0.0f, .qz = 0.0f, .qw = s45,
+        .cam_x = 0.0f, .cam_y = 0.0f, .cam_z = 0.0f,
+        .zoom = 2.0f,
+    };
+    const float sc_front = scene_stream_score_patch(&front_patch, ident_m, &view, 1280u, 720u, 2.0f, 16.0f, false);
+    const float sc_back  = scene_stream_score_patch(&back_patch,  ident_m, &view, 1280u, 720u, 2.0f, 16.0f, false);
+    CHECK(sc_front > 50.0f);
+    CHECK(sc_back == 0.0f);
+
+    // Far-offscreen patch must score 0.0f
+    const float offscreen_m[12] = {
+        1.0f, 0.0f, 0.0f, 4000.0f,
+        0.0f, 1.0f, 0.0f,    0.0f,
+        0.0f, 0.0f, 1.0f,    0.0f,
+    };
+    const float sc_off = scene_stream_score_patch(&front_patch, offscreen_m, &view, 1280u, 720u, 2.0f, 16.0f, false);
+    CHECK(sc_off == 0.0f);
+
+    // 4. Timeline-guarded bounded LRU cache invariants (MUST NOT evict unretired GPU slot!)
+    const uint32_t slot_ids[3] = { 0u, 1u, 2u };
+    SceneStreamCache cache = {0};
+    scene_stream_cache_init(&cache, 3u, slot_ids);
+
+    MockRetireState rt = { .retired = { true, true, true } };
+    scene_stream_cache_begin_frame(&cache);
+    int s0 = scene_stream_cache_acquire_retired(&cache, mock_slot_retired, &rt);
+    CHECK(s0 == 0);
+    scene_stream_cache_bind(&cache, (uint32_t)s0, 10u);
+    int s1 = scene_stream_cache_acquire_retired(&cache, mock_slot_retired, &rt);
+    CHECK(s1 == 1);
+    scene_stream_cache_bind(&cache, (uint32_t)s1, 11u);
+    int s2 = scene_stream_cache_acquire_retired(&cache, mock_slot_retired, &rt);
+    CHECK(s2 == 2);
+    scene_stream_cache_bind(&cache, (uint32_t)s2, 12u);
+    CHECK(scene_stream_cache_resident_count(&cache) == 3u);
+
+    // Frame 2: only patches 11 & 12 stay visible; patch 10 detaches -> slot 0 becomes unpinned/free,
+    // BUT slot 0 is still in-flight on GPU (retired[0] == false)!
+    scene_stream_cache_begin_frame(&cache);
+    scene_stream_cache_pin(&cache, 1u);
+    scene_stream_cache_pin(&cache, 2u);
+    CHECK(scene_stream_cache_release_unpinned(&cache) == 1u);
+    CHECK(scene_stream_cache_resident_count(&cache) == 2u);
+    CHECK(cache.evictions_total == 1ull);
+
+    rt.retired[0] = false; // GPU still drawing slot 0 from frame 1!
+    CHECK(scene_stream_cache_acquire_retired(&cache, mock_slot_retired, &rt) == -1);
+
+    // Once GPU timeline retires slot 0, cache safely hands it out to patch 20!
+    rt.retired[0] = true;
+    int s_reused = scene_stream_cache_acquire_retired(&cache, mock_slot_retired, &rt);
+    CHECK(s_reused == 0);
+    scene_stream_cache_bind(&cache, (uint32_t)s_reused, 20u);
+    CHECK(scene_stream_cache_find(&cache, 20u) == 0);
+    CHECK(scene_stream_cache_find(&cache, 10u) == -1);
+    CHECK(scene_stream_cache_resident_count(&cache) == 3u);
+
+    scene_meshlet_build_free(&build);
+    free(grid);
+    free(skin);
+    free(idxs);
+}
+
 int main(void) {
     CHECK(scene_self_check());
     test_octahedral_snorm16();
@@ -296,11 +492,12 @@ int main(void) {
     test_visbuf_bitpacking();
     test_analytical_barycentrics();
     test_meshlet_builder_invariants();
+    test_grid_meshlets_and_hpack_streaming();
 
     if (s_failures != 0) {
         fprintf(stderr, "[test_scene] FAILED (%d failures)\n", s_failures);
         return 1;
     }
-    printf("[test_scene] All Milestone 3 meshlet, octahedral snorm16, VisBuf & barycentric tests passed.\n");
+    printf("[test_scene] All Milestone 3 + Stage 3 meshlet, .hpack streaming, VisBuf & LRU cache tests passed.\n");
     return 0;
 }

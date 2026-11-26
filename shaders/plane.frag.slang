@@ -12,6 +12,12 @@
 [[vk::binding(1, 0)]]
 Sampler2DShadow g_shadow_map;
 
+[[vk::binding(2, 0)]]
+Sampler2D g_ibl_env;
+
+[[vk::binding(3, 0)]]
+Sampler2D g_ibl_brdf_lut;
+
 struct ScreenPush {
     uint     width;
     uint     height;
@@ -119,41 +125,46 @@ float4 main(float4 frag : SV_Position) : SV_Target0 {
         rd = normalize(view_rotate(q_inv, float3(0.0, 0.0, -1.0)));
     }
 
-    // Read live lighting / shadow / studio sky parameters from BDA environment slab
+    // Read live lighting / shadow / CSM / IBL / sky parameters via BDA pointers (zero 512B register spill)
     float3 sun_dir     = lighting_world_sun_dir();
     float3 sun_col     = float3(2.95, 2.72, 2.38);
     float3 sky_top     = float3(0.34, 0.52, 0.84);
     float3 sky_horizon = float3(0.62, 0.70, 0.80);
     float3 sky_ground  = float3(0.16, 0.19, 0.25);
+    float  turbidity   = 2.2;
     float  ground_z    = 0.0;
     bool   has_hdr     = false;
+    bool   has_ext     = false;
     bool   gi_on       = false;
+    bool   shadow_on   = false;
     uint   debug_view  = 0u;
-    LightingShadowBlock sb = {};
+    LightingFrameHeader *hdr = (LightingFrameHeader *)(pc.view.materials + k_lighting_header_offset);
+    LightingShadowBlock *sb  = (LightingShadowBlock *)(pc.view.materials + k_lighting_shadow_offset);
+    LightingExtBlock    *ext = (LightingExtBlock    *)(pc.view.materials + k_lighting_ext_offset);
 
-    if (pc.view.materials != 0ull) {
-        LightingFrameHeader *hdr = (LightingFrameHeader *)(pc.view.materials + k_lighting_header_offset);
-        if (hdr->magic == k_lighting_magic) {
-            has_hdr     = true;
-            gi_on       = (hdr->gi_enabled != 0u);
-            debug_view  = (hdr->scene_flags >> k_lighting_debug_shift) & 0xFu;
-            ground_z    = hdr->ground_z;
-            sb          = ((LightingShadowBlock *)(pc.view.materials + k_lighting_shadow_offset))[0];
-            sun_dir     = sb.sun_dir;
-            sun_col     = sb.sun_color;
-            sky_top     = sb.sky_top;
-            sky_horizon = sb.sky_horizon;
-            sky_ground  = sb.sky_ground;
+    if (pc.view.materials != 0ull && hdr->magic == k_lighting_magic) {
+        has_hdr     = true;
+        gi_on       = (hdr->gi_enabled != 0u);
+        debug_view  = (hdr->scene_flags >> k_lighting_debug_shift) & 0xFu;
+        ground_z    = hdr->ground_z;
+        shadow_on   = (sb->shadow_enabled != 0u);
+        has_ext     = (ext->ext_magic == k_lighting_ext_magic);
+        sun_dir     = sb->sun_dir;
+        sun_col     = sb->sun_color;
+        sky_top     = sb->sky_top;
+        sky_horizon = sb->sky_horizon;
+        sky_ground  = sb->sky_ground;
+        if (has_ext && ext->sky_turbidity > 0.5) {
+            turbidity = ext->sky_turbidity;
         }
     }
-
-    float3 sky_hdr = (debug_view != 0u)
-        ? float3(0.018, 0.022, 0.032)
-        : lighting_eval_sky_studio(rd, sun_dir, sky_top, sky_horizon, sky_ground, 0.16);
 
     // Ray-plane intersection with z = ground_z
     bool hit_ground = (rd.z < -0.002) && (ro.z > ground_z);
     if (!hit_ground) {
+        float3 sky_hdr = (debug_view != 0u)
+            ? float3(0.018, 0.022, 0.032)
+            : lighting_eval_physical_sky(rd, sun_dir, turbidity, true);
         return float4(max(sky_hdr, float3(0.0)), 1.0);
     }
 
@@ -166,7 +177,18 @@ float4 main(float4 frag : SV_Position) : SV_Target0 {
     float  sky_mix = clamp(max(fog_t, grazing), 0.0, 1.0);
 
     if (sky_mix >= 0.998) {
+        float3 sky_hdr = (debug_view != 0u)
+            ? float3(0.018, 0.022, 0.032)
+            : lighting_eval_physical_sky(rd, sun_dir, turbidity, true);
         return float4(max(sky_hdr, float3(0.0)), 1.0);
+    }
+
+    // Only evaluate physical atmospheric scattering where horizon fog actually mixes (> 0.001)
+    float3 sky_hdr = float3(0.0);
+    if (sky_mix > 0.001) {
+        sky_hdr = (debug_view != 0u)
+            ? float3(0.018, 0.022, 0.032)
+            : lighting_eval_physical_sky(rd, sun_dir, turbidity, false);
     }
 
     // World-space derivative anti-aliased multi-scale architectural grid
@@ -192,9 +214,10 @@ float4 main(float4 frag : SV_Position) : SV_Target0 {
     float  ndv      = max(dot(wnrm, view_dir), 1.0e-3);
     float  ndl      = max(dot(wnrm, sun_dir),  0.0);
 
-    // 9-tap hardware PCF soft shadows from all 3D cubes, solids, and meshes
-    float sun_vis = (has_hdr && sb.shadow_enabled != 0u)
-                  ? lighting_sample_shadow(sb, g_shadow_map, wp, wnrm, frag.xy)
+    // 4-Cascade Stabilized Hardware PCF soft shadows from all 3D cubes, solids, and meshes
+    uint  cascade_idx = 0u;
+    float sun_vis = (has_hdr && shadow_on)
+                  ? lighting_sample_shadow_csm_bda(pc.view.materials, g_shadow_map, wp, wnrm, frag.xy, cascade_idx)
                   : 1.0;
 
     // Live 2026 SSILVB contact AO & Split HRC colored indirect bounce pools
@@ -207,7 +230,7 @@ float4 main(float4 frag : SV_Position) : SV_Target0 {
         have_gi = lighting_sample_gi(pc.view.materials, frag.xy, vp_floor.z, vnrm, ao, bent_n, ind_rgb);
     }
 
-    // Cook-Torrance floor BRDF (matte architectural studio surface, roughness = 0.58)
+    // Cook-Torrance floor BRDF (matte architectural studio surface, roughness = 0.56)
     const float rgh  = lerp(0.56, 0.42, grid_w);
     if (debug_view != 0u) {
         float3 dbg_c = float3(0.018, 0.022, 0.032);
@@ -219,6 +242,7 @@ float4 main(float4 frag : SV_Position) : SV_Target0 {
         if (debug_view == k_lighting_debug_ao)        dbg_c = lighting_srgb_to_linear(float3(ao));
         if (debug_view == k_lighting_debug_shadow)    dbg_c = lighting_srgb_to_linear(float3(sun_vis));
         if (debug_view == k_lighting_debug_meshlets)  dbg_c = lerp(float3(0.022, 0.028, 0.040), float3(0.06, 0.08, 0.11), grid_w);
+        if (debug_view == k_lighting_debug_cascades)  dbg_c = lighting_debug_cascade_color(cascade_idx, sun_vis);
         return float4(lerp(dbg_c, sky_hdr, sky_mix), 1.0);
     }
     const float3 f0  = float3(0.04);
@@ -234,18 +258,31 @@ float4 main(float4 frag : SV_Position) : SV_Target0 {
     float3 ao_mb     = have_gi ? lighting_gtao_multibounce_gpu(ao, alb_lin) : float3(1.0);
     float  spec_occ  = have_gi ? clamp(pow(ndv + ao, exp2(-16.0 * rgh - 1.0)) - 1.0 + ao, 0.0, 1.0) : 1.0;
 
-    float3 sky_amb   = lighting_eval_sky_studio(wnrm, sun_dir, sky_top, sky_horizon, sky_ground, 0.92);
     float3 refl_w    = reflect(-view_dir, wnrm);
-    float3 env_spec  = lighting_eval_sky_studio(refl_w, sun_dir, sky_top, sky_horizon, sky_ground, rgh);
-    float3 F_ibl     = f0 + (max(float3(1.0 - rgh), f0) - f0) * pow(1.0 - ndv, 5.0);
+    float3 ibl;
+    if (has_ext && ext->ibl_ready != 0u && ext->ibl_sh_bda != 0ull && ext->ibl_mip_count > 0u) {
+        float  ibl_int  = ext->ibl_intensity;
+        float3 sh_diff  = lighting_eval_sh9(ext->ibl_sh_bda, wnrm) * ibl_int;
+        float3 F_ibl_d  = f0 + (max(float3(1.0 - rgh), f0) - f0) * pow(1.0 - ndv, 5.0);
+        float3 sp_ibl   = lighting_eval_ibl_specular(
+            g_ibl_env, g_ibl_brdf_lut, refl_w, ndv, rgh, f0, ext->ibl_mip_count, spec_occ, ibl_int);
+        ibl = alb_lin * (float3(1.0) - F_ibl_d) * sh_diff * ao_mb + sp_ibl;
+    } else {
+        float3 sky_amb  = lighting_eval_sky_studio(wnrm, sun_dir, sky_top, sky_horizon, sky_ground, 0.92);
+        float3 env_spec = lighting_eval_sky_studio(refl_w, sun_dir, sky_top, sky_horizon, sky_ground, rgh);
+        float3 F_ibl    = f0 + (max(float3(1.0 - rgh), f0) - f0) * pow(1.0 - ndv, 5.0);
+        ibl = alb_lin * sky_amb * (ao_mb * 0.62) + env_spec * F_ibl * (spec_occ * 0.65);
+    }
+
+    float3 multi_l   = (has_hdr && has_ext && ext->light_count > 0u)
+                     ? lighting_eval_tiled_lights(pc.view.materials, frag.xy, wp, wnrm, view_dir, ndv, alb_lin, f0, rgh, spec_occ)
+                     : float3(0.0);
 
     float3 direct    = alb_lin * kD * (sun_col * (ndl * sun_vis))
                      + sun_col * (D * V * F_sun * (ndl * sun_vis) * spec_occ);
-    float3 ibl       = alb_lin * sky_amb * (ao_mb * 0.62)
-                     + env_spec * F_ibl * (spec_occ * 0.65);
     float3 gi_bounce = alb_lin * min(ind_rgb, float3(4.0)) * (k_lighting_inv_pi * 2.40);
 
-    float3 floor_hdr = direct + ibl + gi_bounce;
+    float3 floor_hdr = direct + multi_l + ibl + gi_bounce;
     float3 final_hdr = lerp(floor_hdr, sky_hdr, sky_mix);
     return float4(max(final_hdr, float3(0.0)), 1.0);
 }

@@ -186,8 +186,30 @@ void terrain_kind_reset(void);
 bool terrain_kind_spawn(void);
 const WorldOps *terrain_ops(void);
 
+void world_scene_assets_acquire_mark(void);
+void world_scene_assets_reset(void);
+
 void model_kind_reset(void);
 bool model_kind_spawn(const char *path, Coord at, float scale, bool auto_fit);
+
+void showcase_kind_reset(void);
+bool showcase_kind_spawn_pbr(const char *shape, const char *material, Coord at,
+                             float scale, float yaw_deg, bool spinning);
+bool showcase_kind_spawn_figure(Coord at, float scale, float yaw_deg);
+bool showcase_apply_gpu_soft_step(const struct PhysicsSolvedStep *step);
+const WorldOps *showcase_ops(void);
+
+void light_kind_reset(void);
+bool light_kind_spawn_point(const char *name, Coord at, const float color[3],
+                            float intensity, float range, float radius);
+bool light_kind_spawn_spot(const char *name, Coord at, const float dir[3],
+                           const float color[3], float intensity, float range,
+                           float inner_cone_rad, float outer_cone_rad, float radius);
+int  light_kind_spawn_node(const char *name, uint32_t kind, const float color[3],
+                           float intensity, float range,
+                           float inner_cone_rad, float outer_cone_rad, float radius);
+bool light_kind_spawn_interactive(bool spot);
+const WorldOps *light_ops(void);
 
 // A removed cube, solid, or mesh. Newest is the last entry. Faces are not stored.
 enum : int {

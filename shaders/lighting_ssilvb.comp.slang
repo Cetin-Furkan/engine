@@ -8,12 +8,12 @@
 
 groupshared LightingFrameHeader s_hdr;
 groupshared LightingShadowBlock s_sb;
-// 10x10 padded halo tile for seam-free 3x3 cross-bilateral filtering across all workgroup borders
-groupshared float  s_halo_vz[100];
-groupshared float3 s_halo_nrm[100];
-groupshared float  s_halo_ao[100];
-groupshared float3 s_halo_bent[100];
-groupshared float3 s_halo_irr[100];
+// 12x12 padded halo tile for seam-free 5x5 cross-bilateral filtering across all workgroup borders
+groupshared float  s_halo_vz[144];
+groupshared float3 s_halo_nrm[144];
+groupshared float  s_halo_ao[144];
+groupshared float3 s_halo_bent[144];
+groupshared float3 s_halo_irr[144];
 
 float fast_atan2_gpu(float y, float x) {
     float ax = abs(x);
@@ -69,10 +69,12 @@ float3 hrc_c0_dir_jit(uint m, uint2 probe, uint frame_idx, bool ground_probe) {
     uint  bayer4 = ((probe.x & 1u) | ((probe.y & 1u) << 1u));
     uint  perm   = (bayer4 ^ (bayer4 >> 1u)) + ((probe.y & 1u) != 0u ? 1u : 0u);
     float jit_p  = frac(0.25 * (float(perm & 3u) + 0.5) + float(frame_idx & 15u) * 0.6180339887);
+    float jit_z  = frac(0.50 * float((probe.x + probe.y) & 1u) + float(frame_idx & 15u) * 0.3819660113);
     float u_phi  = (float(m & 3u) + 0.15 + 0.70 * jit_p) * 0.25;
+    float u_z    = 0.25 + 0.50 * jit_z;
     float phi    = u_phi * (2.0 * k_gi_pi);
-    float z      = ground_probe ? 0.30 : 0.27;
-    float r_xy   = sqrt(1.0 - z * z);
+    float z      = ground_probe ? lerp(0.06, 0.54, u_z) : lerp(-0.38, 0.92, u_z);
+    float r_xy   = sqrt(max(1.0 - z * z, 0.0));
     return float3(r_xy * cos(phi), r_xy * sin(phi), z);
 }
 
@@ -88,22 +90,26 @@ float3 sample_hrc_c0_irradiance(
     }
 
     LightingHrcRayGpu *hrc_buf = (LightingHrcRayGpu *)hdr.hrc_bda;
-    uint   cw   = hdr.hrc_w0;
-    uint   ch   = hdr.hrc_h0;
-    float2 tc   = clamp(uv, float2(0.0), float2(1.0)) * float2(float(cw), float(ch)) - float2(0.5);
-    int2   base = int2(floor(tc));
-    float2 f    = tc - float2(base);
-    int2   maxc = int2(int(cw) - 1, int(ch) - 1);
+    uint   cw     = hdr.hrc_w0;
+    uint   ch     = hdr.hrc_h0;
+    float2 tc     = clamp(uv, float2(0.0), float2(1.0)) * float2(float(cw), float(ch)) - float2(0.5);
+    int2   center = int2(round(tc));
+    float2 df     = tc - float2(center);
+    int2   maxc   = int2(int(cw) - 1, int(ch) - 1);
 
     float3 irr_accum = float3(0.0);
     float  w_accum   = 0.0;
 
+    // 3x3 smooth cubic B-spline tent over the coarse 80x43 C0 probe grid eliminates
+    // 16x16 sparse probe polka-dots on curved/specular-adjacent surfaces even on frame 1.
     [unroll]
-    for (int dy = 0; dy <= 1; ++dy) {
+    for (int dy = -1; dy <= 1; ++dy) {
+        float wy = max(1.0 - abs(float(dy) - df.y) * 0.65, 0.05);
         [unroll]
-        for (int dx = 0; dx <= 1; ++dx) {
-            int2  p     = clamp(base + int2(dx, dy), int2(0), maxc);
-            float wb    = (dx == 0 ? (1.0 - f.x) : f.x) * (dy == 0 ? (1.0 - f.y) : f.y);
+        for (int dx = -1; dx <= 1; ++dx) {
+            float wx    = max(1.0 - abs(float(dx) - df.x) * 0.65, 0.05);
+            int2  p     = clamp(center + int2(dx, dy), int2(0), maxc);
+            float wb    = wx * wy;
             uint  pbase = hdr.hrc_offset_rays[0] + (uint(p.y) * cw + uint(p.x)) * 4u;
 
             [unroll]
@@ -114,9 +120,12 @@ float3 sample_hrc_c0_irradiance(
                     continue;
                 }
                 LightingHrcRayGpu r = hrc_buf[pbase + m];
-                float3 rad          = lighting_unpack_rgb9e5_gpu(r.rad_rgb9e5);
-                float3 sky_base     = lighting_eval_sky_env(hdr, w_dir) * clamp(r.beta, 0.0, 1.0);
-                float3 bounce_rad   = max(rad - sky_base, float3(0.0));
+                float3 bounce_rad   = lighting_unpack_rgb9e5_gpu(r.rad_rgb9e5);
+                // Soft firefly rolloff keeps single sparse C0 emissive hits smooth
+                float  lum          = dot(bounce_rad, float3(0.2126, 0.7152, 0.0722));
+                if (lum > 3.0) {
+                    bounce_rad *= (3.0 + (lum - 3.0) / (1.0 + (lum - 3.0) * 0.5)) / lum;
+                }
                 float  w_total      = wb * cos_w;
                 irr_accum += bounce_rad * w_total;
                 w_accum   += w_total;
@@ -128,18 +137,18 @@ float3 sample_hrc_c0_irradiance(
     return hrc_irr * lerp(0.68, 1.0, near_ao);
 }
 
-void run_seamless_denoise_pass(LightingFrameHeader hdr, uint3 tid, uint3 gtid, uint3 gid) {
+void run_seamless_denoise_pass(LightingFrameHeader hdr, float persp, uint3 tid, uint3 gtid, uint3 gid) {
     uint lidx = gtid.y * 8u + gtid.x;
     LightingGiTexel *src_grid = (LightingGiTexel *)hdr.gi_curr_bda;
     LightingGiTexel *dst_grid = (LightingGiTexel *)hdr.gbuf_bda;
 
-    int2 tile_origin = int2(gid.xy * 8u) - int2(1, 1);
+    int2 tile_origin = int2(gid.xy * 8u) - int2(2, 2);
     int2 max_coord   = int2(int(hdr.gi_width) - 1, int(hdr.gi_height) - 1);
 
-    // Cooperatively load 10x10 padded halo (100 texels across 64 threads -> at most 2 loads/thread)
-    for (uint slot = lidx; slot < 100u; slot += 64u) {
-        int hy = int(slot / 10u);
-        int hx = int(slot - uint(hy) * 10u);
+    // Cooperatively load 12x12 padded halo (144 texels across 64 threads -> at most 3 loads/thread)
+    for (uint slot = lidx; slot < 144u; slot += 64u) {
+        int hy = int(slot / 12u);
+        int hx = int(slot - uint(hy) * 12u);
         int2 sc = clamp(tile_origin + int2(hx, hy), int2(0), max_coord);
         LightingGiTexel tex = src_grid[uint(sc.y) * hdr.gi_width + uint(sc.x)];
         s_halo_vz[slot] = tex.view_z;
@@ -162,7 +171,7 @@ void run_seamless_denoise_pass(LightingFrameHeader hdr, uint3 tid, uint3 gtid, u
     }
 
     uint out_linear = tid.y * hdr.gi_width + tid.x;
-    uint cslot      = (gtid.y + 1u) * 10u + (gtid.x + 1u);
+    uint cslot      = (gtid.y + 2u) * 12u + (gtid.x + 2u);
     float center_vz = s_halo_vz[cslot];
     if (center_vz <= -1.0e19) {
         LightingGiTexel sky_out;
@@ -175,28 +184,34 @@ void run_seamless_denoise_pass(LightingFrameHeader hdr, uint3 tid, uint3 gtid, u
     }
 
     float3 center_nrm = s_halo_nrm[cslot];
-    float  inv_sig_z  = max(hdr.zoom * 0.055, 0.004);
+    float  center_wc  = (persp > 1.0e-7) ? max(1.0 - center_vz * persp, 0.08) : 1.0;
+    float  px_world   = center_wc / max(hdr.zoom, 1.0e-4);
+    float  inv_sig_z  = 1.0 / max(px_world * 15.0, 10.0);
     float  sw_sum     = 1.0;
     float  ao_filt    = s_halo_ao[cslot];
     float3 bent_filt  = s_halo_bent[cslot];
     float3 irr_filt   = s_halo_irr[cslot];
 
+    static const float k_w1d[5] = { 0.32, 0.72, 1.00, 0.72, 0.32 };
+
     [unroll]
-    for (int ky = -1; ky <= 1; ++ky) {
+    for (int ky = -2; ky <= 2; ++ky) {
+        float kwy = k_w1d[ky + 2];
+        uint  row = uint(int(gtid.y) + 2 + ky) * 12u;
         [unroll]
-        for (int kx = -1; kx <= 1; ++kx) {
+        for (int kx = -2; kx <= 2; ++kx) {
             if (kx == 0 && ky == 0) {
                 continue;
             }
-            uint  nslot = uint(int(gtid.y) + 1 + ky) * 10u + uint(int(gtid.x) + 1 + kx);
+            uint  nslot = row + uint(int(gtid.x) + 2 + kx);
             float nvz   = s_halo_vz[nslot];
             if (nvz <= -1.0e19) {
                 continue;
             }
-            float  kw   = (kx == 0 || ky == 0) ? 0.58 : 0.34;
+            float  kw   = kwy * k_w1d[kx + 2];
             float  dz_s = abs(nvz - center_vz) * inv_sig_z;
-            float  wz   = rcp(1.0 + dz_s + 0.45 * dz_s * dz_s);
-            float  nd   = max(dot(s_halo_nrm[nslot], center_nrm), 0.0);
+            float  wz   = rcp(1.0 + dz_s * dz_s * 0.65);
+            float  nd   = saturate(dot(s_halo_nrm[nslot], center_nrm));
             float  wn   = nd * nd * nd;
             float  w    = kw * wz * wn;
 
@@ -245,7 +260,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
     }
 
     if (pc.flags != 0u) {
-        run_seamless_denoise_pass(hdr, tid, gtid, gid);
+        run_seamless_denoise_pass(hdr, sb.persp, tid, gtid, gid);
         return;
     }
 
@@ -421,13 +436,15 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
             float2 pf    = ptc - float2(pbase);
             int2   pmax  = int2(int(hdr.gi_width) - 1, int(hdr.gi_height) - 1);
 
-            float4 pq       = float4(hdr.prev_qx, hdr.prev_qy, hdr.prev_qz, hdr.prev_qw);
-            float3 exp_pnrm = normalize(view_rotate(pq, center_wnrm));
-            float  pw_sum   = 0.0;
-            float  p_ao     = 0.0;
-            float3 p_bent   = float3(0.0);
-            float3 p_irr    = float3(0.0);
-            float  p_conf   = 0.0;
+            float4 pq        = float4(hdr.prev_qx, hdr.prev_qy, hdr.prev_qz, hdr.prev_qw);
+            float3 exp_pnrm  = normalize(view_rotate(pq, center_wnrm));
+            float  prev_wc   = (sb.prev_persp > 1.0e-7) ? max(1.0 - prev_vz * sb.prev_persp, 0.08) : 1.0;
+            float  inv_ppx_w = max(hdr.prev_zoom, 1.0e-4) / prev_wc;
+            float  pw_sum    = 0.0;
+            float  p_ao      = 0.0;
+            float3 p_bent    = float3(0.0);
+            float3 p_irr     = float3(0.0);
+            float  p_conf    = 0.0;
 
             [unroll]
             for (int dy = 0; dy <= 1; ++dy) {
@@ -439,13 +456,13 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
                         continue;
                     }
                     float3 ptnrm = lighting_unpack_oct_snorm8_gpu(pt.packed_nrm_bent & 0xFFFFu);
-                    float  dz_ok = abs(pt.view_z - prev_vz) * max(hdr.prev_zoom, 0.02);
+                    float  dz_ok = abs(pt.view_z - prev_vz) * inv_ppx_w;
                     float  nd_ok = dot(ptnrm, exp_pnrm);
-                    if (dz_ok > 14.0 || nd_ok < 0.72) {
+                    if (dz_ok > 14.0 || nd_ok < 0.78) {
                         continue;
                     }
                     float wb = (dx == 0 ? (1.0 - pf.x) : pf.x) * (dy == 0 ? (1.0 - pf.y) : pf.y);
-                    float w  = max(wb, 0.01) * rcp(1.0 + dz_ok * 0.14) * (nd_ok * nd_ok);
+                    float w  = max(wb, 0.01) * rcp(1.0 + dz_ok * 0.16) * (nd_ok * nd_ok);
                     pw_sum  += w;
                     p_ao    += (float(pt.ao_conf_u16 & 0xFFFFu) * (1.0 / 65535.0)) * w;
                     p_bent  += lighting_unpack_oct_snorm8_gpu((pt.packed_nrm_bent >> 16u) & 0xFFFFu) * w;
@@ -455,22 +472,32 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
             }
 
             if (pw_sum > 1.0e-4) {
-                float  inv_pw  = 1.0 / pw_sum;
-                float  hist_ao = p_ao   * inv_pw;
-                float3 hist_bn = normalize(lighting_inv_view_rotate(pq, p_bent * inv_pw));
-                float3 hist_bv = normalize(view_rotate(q, hist_bn));
-                float3 hist_ir = p_irr  * inv_pw;
-                float  hist_cf = p_conf * inv_pw;
+                float  inv_pw   = 1.0 / pw_sum;
+                float  hist_ao  = p_ao   * inv_pw;
+                float3 pb_avg   = p_bent * inv_pw;
+                float3 hist_bv  = center_vnrm;
+                if (dot(pb_avg, pb_avg) > 1.0e-6) {
+                    float3 hist_bn = normalize(lighting_inv_view_rotate(pq, pb_avg));
+                    hist_bv        = normalize(view_rotate(q, hist_bn));
+                }
+                float3 hist_ir  = p_irr  * inv_pw;
+                float  hist_cf  = p_conf * inv_pw;
 
-                conf        = min(hist_cf + (1.0 / 16.0), 1.0);
-                float alpha = lerp(0.36, 0.14, conf);
+                // Smooth firefly-safe temporal EMA (never resets on single-frame Monte Carlo noise,
+                // never crushes converged history downward when a jittered HRC ray misses an emitter).
+                conf            = min(hist_cf + (1.0 / 16.0), 1.0);
+                float alpha_ao  = lerp(0.30, 0.10, conf);
+                float alpha_irr = lerp(0.26, 0.09, conf);
 
-                float3 irr_max = irr_cur * 2.2 + float3(0.18);
-                hist_ir        = clamp(hist_ir, float3(0.0), irr_max);
+                if (conf > 0.35) {
+                    float3 firefly_cap = max(hist_ir * 3.5 + float3(0.45), float3(1.25));
+                    irr_cur = min(irr_cur, firefly_cap);
+                }
 
-                ao_cur   = lerp(hist_ao, ao_cur, alpha);
-                bent_cur = normalize(lerp(hist_bv, bent_cur, alpha));
-                irr_cur  = lerp(hist_ir, irr_cur, alpha);
+                ao_cur         = lerp(hist_ao, ao_cur, alpha_ao);
+                float3 b_blend = lerp(hist_bv, bent_cur, alpha_ao);
+                bent_cur       = dot(b_blend, b_blend) > 1.0e-6 ? normalize(b_blend) : center_vnrm;
+                irr_cur        = lerp(hist_ir, irr_cur, alpha_irr);
             }
         }
     }

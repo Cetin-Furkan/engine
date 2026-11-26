@@ -1,4 +1,6 @@
 #include "world/world_int.h"
+#include "world/kind/human_stream.h"
+#include "world/kind/soft_human.h"
 #include "backend/backend.h"
 #include "frame/camera.h"
 #include "frame/gimbal.h"
@@ -13,6 +15,7 @@
 #include "physics/physics.h"
 #include "post/post.h"
 #include "scene/scene.h"
+#include "texture/texture.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -22,8 +25,25 @@
 
 enum : uint32_t { k_removed_cap = 24u };
 
-static WorldRemoved s_removed[k_removed_cap];
-static uint32_t     s_removed_n = 0u;
+static WorldRemoved  s_removed[k_removed_cap];
+static uint32_t      s_removed_n = 0u;
+static SceneSlabMark s_scene_asset_mark = {0};
+static bool          s_has_scene_asset_mark = false;
+
+void world_scene_assets_acquire_mark(void) {
+    if (!s_has_scene_asset_mark) {
+        s_scene_asset_mark = scene_slab_mark();
+        s_has_scene_asset_mark = true;
+    }
+}
+
+void world_scene_assets_reset(void) {
+    if (s_has_scene_asset_mark) {
+        scene_slab_restore(s_scene_asset_mark);
+        texture_reset_scene_assets();
+        s_has_scene_asset_mark = false;
+    }
+}
 
 void world_removed_clear(void) {
     s_removed_n = 0u;
@@ -94,7 +114,10 @@ void world_reset(void) {
     solid_kind_reset();
     mesh_kind_reset();
     terrain_kind_reset();
+    world_scene_assets_reset();
     model_kind_reset();
+    showcase_kind_reset();
+    light_kind_reset();
     terrain_set_contours(false);
     scene_invalidate_hiz();
     lighting_reset();
@@ -158,7 +181,10 @@ static void world_harvest_gpu_physics(void) {
     while (physics_poll_solved_step(&step)) {
         if (step.channel_id == PHYSICS_CHAN_3D_BODIES) {
             (void)world_apply_gpu_motion(&step);
-        } else if (step.channel_id >= PHYSICS_CHAN_2D_SOFT_BASE) {
+        } else if (step.channel_id == PHYSICS_CHAN_3D_SOFT_BASE) {
+            (void)showcase_apply_gpu_soft_step(&step);
+        } else if (step.channel_id >= PHYSICS_CHAN_2D_SOFT_BASE &&
+                   step.channel_id < PHYSICS_CHAN_3D_SOFT_BASE) {
             uint32_t soft_idx = step.channel_id - PHYSICS_CHAN_2D_SOFT_BASE;
             (void)sheet_apply_gpu_soft_step(soft_idx, step.epoch,
                                             step.verts, step.vert_count, step.dt);
@@ -347,7 +373,7 @@ bool world_restore(void) {
 bool world_respin_selected(void) {
     WorldObj *o = table_selected();
     if (o == nullptr || o->ops == nullptr || o->ops->respin == nullptr) {
-        return false;
+        return soft_human_trigger_jiggle_test();
     }
     bool changed = o->ops->respin(o);
     if (changed) {
@@ -399,7 +425,7 @@ bool world_toggle_glow(void) {
     }
     o = table_fallback();
     if (o == nullptr || o->ops == nullptr || o->ops->toggle_glow == nullptr) {
-        return false;
+        return soft_human_toggle_heatmap();
     }
     bool changed = o->ops->toggle_glow(o);
     if (changed) {
@@ -483,10 +509,15 @@ static void exec_world_scene_cull(VkCommandBuffer cmd, void *user) {
 
 static void exec_world_shadow_map(VkCommandBuffer cmd, void *user) {
     const WorldPrepCtx *ctx = (const WorldPrepCtx *)user;
-    float light_clip_vp[16];
-    if (lighting_shadow_begin(cmd, light_clip_vp)) {
-        table_draw_shadow(cmd, light_clip_vp, ctx->live);
-        scene_draw_shadow(cmd, light_clip_vp);
+    uint32_t cascade_count = 0u;
+    if (lighting_shadow_begin_atlas(cmd, &cascade_count)) {
+        float light_clip_vp[16];
+        for (uint32_t c = 0u; c < cascade_count; ++c) {
+            if (lighting_shadow_bind_cascade(cmd, c, light_clip_vp)) {
+                table_draw_shadow(cmd, light_clip_vp, ctx->live);
+                scene_draw_shadow(cmd, light_clip_vp);
+            }
+        }
         lighting_shadow_end(cmd);
     }
 }
@@ -541,6 +572,7 @@ void world_prepare_draw(RgGraph *g, VkCommandBuffer cmd, uint32_t width, uint32_
     };
     scene_begin_frame(width, height, &sv);
     table_sync_ecs(live);
+    human_stream_begin_frame(width, height, &sv);
     table_prepare_scene(live);
 
     s_prep_ctx = (WorldPrepCtx){ .width = width, .height = height, .live = live };

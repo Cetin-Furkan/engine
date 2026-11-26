@@ -190,7 +190,67 @@ int main(void) {
         return 1;
     }
 
-    printf("test_physics: ok (AVBD 3x3 LDL^T 1e18 + 1000:1 mass stack + %u-color CSR graph [%u verts, %u cons] + Rockafellar-Wets contact + 2D soft patch)\n",
-           num_colors, (uint32_t)k_vcap, con_n);
+    // 5. Stage 2 Heterogeneous 3D volumetric soft-body: rigid bone vs firm muscle vs soft flesh
+    AvbdTissueNodeDesc tissue[3] = {
+        { // 0: Rigid bone core
+            .pos = { 0.0f, 0.0f, 100.0f }, .anchor_target = { 0.0f, 0.0f, 100.0f },
+            .mass = 0.0f, .anchor_stiff = 0.0f, .compliance = 0.0f,
+            .bone_anchor_idx = UINT32_MAX, .min_bone_clearance = 0.0f,
+        },
+        { // 1: Firm muscle (stiff Hookean tether)
+            .pos = { -16.0f, -20.0f, 100.0f }, .vel = { 0.0f, 260.0f, 0.0f },
+            .anchor_target = { -16.0f, -20.0f, 100.0f },
+            .mass = 1.0f, .anchor_stiff = 520.0f, .compliance = 0.40f,
+            .bone_anchor_idx = 0u, .min_bone_clearance = 14.0f,
+        },
+        { // 2: Soft flesh (compliant Hookean tether)
+            .pos = { 16.0f, -20.0f, 100.0f }, .vel = { 0.0f, 260.0f, 0.0f },
+            .anchor_target = { 16.0f, -20.0f, 100.0f },
+            .mass = 1.0f, .anchor_stiff = 55.0f, .compliance = 0.98f,
+            .bone_anchor_idx = 0u, .min_bone_clearance = 14.0f,
+        },
+    };
+    AvbdTissueEdgeDesc t_edges[1] = {
+        { .vert_a = 1u, .vert_b = 2u, .rest_len = 32.0f, .stiff = 40.0f },
+    };
+    AvbdVertex     tv[3];
+    AvbdConstraint tc[16];
+    float peak_muscle = 0.0f;
+    float peak_flesh  = 0.0f;
+    for (uint32_t step = 0u; step < 16u; ++step) {
+        uint32_t tcn = avbd_build_heterogeneous_soft_3d(tissue, 3u, t_edges, 1u, true, 50.0f, tv, tc, 16u);
+        if (tcn < 5u) {
+            fprintf(stderr, "FAIL: heterogeneous soft 3D built too few constraints (%u)\n", tcn);
+            return 1;
+        }
+        (void)avbd_solve_step(tv, 3u, tc, tcn, 1.0f / 60.0f, grav_zero, 6u);
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            memcpy(tissue[i].pos, tv[i].pos, sizeof(float) * 3u);
+            memcpy(tissue[i].vel, tv[i].vel, sizeof(float) * 3u);
+        }
+        float dm = fabsf(tissue[1].pos[1] - tissue[1].anchor_target[1]);
+        float df = fabsf(tissue[2].pos[1] - tissue[2].anchor_target[1]);
+        if (dm > peak_muscle) peak_muscle = dm;
+        if (df > peak_flesh)  peak_flesh  = df;
+    }
+    const float bone_err = fabsf(tissue[0].pos[0]) + fabsf(tissue[0].pos[1]) + fabsf(tissue[0].pos[2] - 100.0f);
+    if (bone_err > 1.0e-5f || peak_flesh < peak_muscle * 1.6f || peak_muscle < 0.5f) {
+        fprintf(stderr, "FAIL: heterogeneous compliance contrast failed (bone=%.5f, muscle=%.3f, flesh=%.3f)\n",
+                (double)bone_err, (double)peak_muscle, (double)peak_flesh);
+        return 1;
+    }
+    // Verify unilateral bone-core clearance barrier stops extreme inward smash from collapsing into bone
+    tissue[2].vel[1] = 3500.0f;
+    uint32_t bcn = avbd_build_heterogeneous_soft_3d(tissue, 3u, t_edges, 1u, true, 50.0f, tv, tc, 16u);
+    (void)avbd_solve_step(tv, 3u, tc, bcn, 1.0f / 60.0f, grav_zero, 8u);
+    const float bone_dist = sqrtf(tv[2].pos[0] * tv[2].pos[0] + tv[2].pos[1] * tv[2].pos[1] +
+                                  (tv[2].pos[2] - 100.0f) * (tv[2].pos[2] - 100.0f));
+    if (bone_dist < 13.5f) {
+        fprintf(stderr, "FAIL: unilateral bone clearance barrier penetrated (dist=%.3f < 13.5)\n", (double)bone_dist);
+        return 1;
+    }
+
+    printf("test_physics: ok (AVBD 3x3 LDL^T 1e18 + 1000:1 mass stack + %u-color CSR graph [%u verts, %u cons] + Rockafellar-Wets contact + 2D soft patch + 3D heterogeneous bone/muscle/flesh [%.2f vs %.2f])\n",
+           num_colors, (uint32_t)k_vcap, con_n, (double)peak_muscle, (double)peak_flesh);
     return 0;
 }

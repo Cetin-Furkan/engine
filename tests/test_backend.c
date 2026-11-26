@@ -1312,7 +1312,8 @@ int main(void) {
         g_backend.v2_node_to_slot = v2_n2s;
         g_backend.v2_node_inflight= v2_inf;
         for (uint32_t i = 0u; i < 9u; ++i) {
-            v2_n2s[i] = i;
+            v2_n2s[i]                = i;
+            g_backend.slot_to_node[i] = i;
         }
 
         uint32_t needed[64] = {0};
@@ -1368,6 +1369,34 @@ int main(void) {
             free(loaded_nodes);
             unlink(v2_path);
             fprintf(stderr, "FAIL: 64-bit SSD offset arithmetic overflow\n");
+            return 1;
+        }
+
+        // Regression guard: Reverse-Z frustum cull sign (`0.5 + vz / 65536.0`) must keep tiles
+        // near the camera visible and cull tiles far beyond +/-32768 m in view Z.
+        TerrainCullParams v2_cull_far = v2_cull;
+        v2_cull_far.cam_z = -50000.0f;
+        uint32_t v2_vis_far = backend_stream_cull_frustum(&v2_read_hdr, &v2_cull_far, &v2_ind);
+        if (v2_vis_far != 0u) {
+            free(loaded_nodes);
+            unlink(v2_path);
+            fprintf(stderr, "FAIL: Reverse-Z frustum cull failed to cull out-of-range tiles (vis=%u)\n",
+                    v2_vis_far);
+            return 1;
+        }
+        // Verify split DEM/RGB slot separation in v2 active leaf nodes (pad_tail = dem_slot, gpu_slot = rgb_slot)
+        bool saw_split_leaf5 = false;
+        for (uint32_t i = 0u; i < v2_read_hdr.dir.active_leaf_count; ++i) {
+            uint32_t nid = v2_read_hdr.dir.active_leaves[i];
+            if (nid < k_gmpack_node_count && v2_read_hdr.nodes[nid].gpu_slot == 5u &&
+                v2_read_hdr.nodes[nid].pad_tail == 1u) {
+                saw_split_leaf5 = true;
+            }
+        }
+        if (!saw_split_leaf5) {
+            free(loaded_nodes);
+            unlink(v2_path);
+            fprintf(stderr, "FAIL: .epack v2 split leaf 5 did not bind rgb_slot=5 + dem_slot=1\n");
             return 1;
         }
 

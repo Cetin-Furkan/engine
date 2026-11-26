@@ -405,6 +405,8 @@ typedef struct WaylandContext {
     uint32_t recv_cqes;
     uint16_t noted_pager_mask;
     int32_t  noted_pager_res[ENG_UD_PAGER_COUNT];
+    uint8_t  noted_hstream_mask;
+    int32_t  noted_hstream_res[ENG_UD_HSTREAM_COUNT];
     bool     is_initialized;
 } WaylandContext;
 

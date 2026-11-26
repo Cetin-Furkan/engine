@@ -18,10 +18,27 @@ float3 lighting_proxy_emissive(LightingProxyGpu p) {
 
 float lighting_proxy_bound_radius(LightingProxyGpu p) {
     float r = f16tof32((p.emi_b_rad >> 16u) & 0xFFFFu);
-    return r > 1.0e-4 ? r : (length(p.extents) * 1.02);
+    if (r > 1.0e-4) {
+        return r;
+    }
+    if (p.kind == k_lighting_proxy_torus) {
+        return (p.extents.x + p.extents.y) * 1.02;
+    }
+    return length(p.extents) * 1.02;
 }
 
-// Fast exact analytical OBB / Ellipsoid proxy ray intersection (zero SDF march loops)
+float4 lighting_proxy_quat(LightingProxyGpu p) {
+    int qx = (int(p.trig_pitch << 16u)) >> 16;
+    int qy =  int(p.trig_pitch)         >> 16;
+    int qz = (int(p.trig_yaw   << 16u)) >> 16;
+    int qw =  int(p.trig_yaw)           >> 16;
+    float4 q = float4(float(qx), float(qy), float(qz), float(qw)) * (1.0 / 32767.0);
+    float l2 = dot(q, q);
+    return l2 > 1.0e-6 ? (q * rsqrt(l2)) : float4(0.0, 0.0, 0.0, 1.0);
+}
+
+// Fast exact analytical OBB / Ellipsoid / Torus / Cylinder / Cone proxy ray intersection
+// using full 3D unit-quaternion orientation (zero AABB inflation under arbitrary rotation).
 bool lighting_ray_proxy(
     float3           ro,
     float3           rd,
@@ -48,13 +65,9 @@ bool lighting_ray_proxy(
         return false;
     }
 
-    float sx = f16tof32(proxy.trig_pitch & 0xFFFFu);
-    float cx = f16tof32((proxy.trig_pitch >> 16u) & 0xFFFFu);
-    float sy = f16tof32(proxy.trig_yaw   & 0xFFFFu);
-    float cy = f16tof32((proxy.trig_yaw   >> 16u) & 0xFFFFu);
-
-    float3 lo = lighting_pose_to_local_fast(rel, sx, cx, sy, cy);
-    float3 ld = lighting_pose_to_local_fast(rd,  sx, cx, sy, cy);
+    float4 pq = lighting_proxy_quat(proxy);
+    float3 lo = lighting_q_inv_rotate(pq, rel);
+    float3 ld = lighting_q_inv_rotate(pq, rd);
 
     if (proxy.kind == k_lighting_proxy_obb) {
         float t0 = t_min;
@@ -104,7 +117,219 @@ bool lighting_ray_proxy(
             else                                       ln = float3(0.0, 0.0, hp.z >= 0.0 ? 1.0 : -1.0);
         }
         out_t         = t0;
-        out_world_nrm = normalize(lighting_local_to_pose_fast(ln, sx, cx, sy, cy));
+        out_world_nrm = normalize(lighting_q_rotate(pq, ln));
+        return true;
+    }
+
+    if (proxy.kind == k_lighting_proxy_torus) {
+        float R     = max(proxy.extents.x, 1.0e-3);
+        float r     = max(proxy.extents.y, 1.0e-3);
+        float r_out = R + r;
+
+        float ty0 = t_min;
+        float ty1 = t_max;
+        if (abs(ld.y) < 1.0e-7) {
+            if (abs(lo.y) > r) {
+                return false;
+            }
+        } else {
+            float inv_dy = 1.0 / ld.y;
+            float s0 = (-r - lo.y) * inv_dy;
+            float s1 = ( r - lo.y) * inv_dy;
+            if (s0 > s1) { float tmp = s0; s0 = s1; s1 = tmp; }
+            ty0 = s0;
+            ty1 = s1;
+        }
+
+        float tc0 = t_min;
+        float tc1 = t_max;
+        float qa  = ld.x * ld.x + ld.z * ld.z;
+        float qb  = lo.x * ld.x + lo.z * ld.z;
+        float qc  = lo.x * lo.x + lo.z * lo.z - r_out * r_out;
+        if (qa < 1.0e-10) {
+            if (qc > 0.0) {
+                return false;
+            }
+        } else {
+            float disc = qb * qb - qa * qc;
+            if (disc < 0.0) {
+                return false;
+            }
+            float root = sqrt(disc);
+            tc0 = (-qb - root) / qa;
+            tc1 = (-qb + root) / qa;
+        }
+
+        float t_a = max(t_min, max(ty0, tc0));
+        float t_b = min(t_max, min(ty1, tc1));
+        if (t_a > t_b) {
+            return false;
+        }
+
+        float eps = max(r_out * 5.0e-4, 1.0e-3);
+        float t   = t_a;
+        for (int iter = 0; iter < 28; ++iter) {
+            float3 p   = lo + ld * t;
+            float  pxz = length(p.xz);
+            float  qr  = pxz - R;
+            float  d   = sqrt(qr * qr + p.y * p.y) - r;
+            if (d <= eps) {
+                float3 ring_c = pxz > 1.0e-6
+                              ? float3(p.x * (R / pxz), 0.0, p.z * (R / pxz))
+                              : float3(R, 0.0, 0.0);
+                float3 ln     = normalize(p - ring_c);
+                out_t         = t;
+                out_world_nrm = normalize(lighting_q_rotate(pq, ln));
+                return true;
+            }
+            t += d;
+            if (t > t_b) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    if (proxy.kind == k_lighting_proxy_cylinder) {
+        float3 inv_r = 1.0 / max(proxy.extents, float3(1.0e-4));
+        float3 so    = lo * inv_r;
+        float3 sd    = ld * inv_r;
+
+        float t_cap0  = -1.0e30;
+        float t_cap1  =  1.0e30;
+        float cap_sgn =  1.0;
+        if (abs(sd.y) < 1.0e-7) {
+            if (abs(so.y) > 1.0) {
+                return false;
+            }
+        } else {
+            float inv_dy = 1.0 / sd.y;
+            float s0 = (-1.0 - so.y) * inv_dy;
+            float s1 = ( 1.0 - so.y) * inv_dy;
+            cap_sgn = -1.0;
+            if (s0 > s1) { float tmp = s0; s0 = s1; s1 = tmp; cap_sgn = 1.0; }
+            t_cap0 = s0;
+            t_cap1 = s1;
+        }
+
+        float t_cyl0 = -1.0e30;
+        float t_cyl1 =  1.0e30;
+        float qa = sd.x * sd.x + sd.z * sd.z;
+        float qb = so.x * sd.x + so.z * sd.z;
+        float qc = so.x * so.x + so.z * so.z - 1.0;
+        if (qa < 1.0e-10) {
+            if (qc > 0.0) {
+                return false;
+            }
+        } else {
+            float disc = qb * qb - qa * qc;
+            if (disc < 0.0) {
+                return false;
+            }
+            float root = sqrt(disc);
+            t_cyl0 = (-qb - root) / qa;
+            t_cyl1 = (-qb + root) / qa;
+        }
+
+        float t_enter = max(t_min, max(t_cap0, t_cyl0));
+        float t_exit  = min(t_max, min(t_cap1, t_cyl1));
+        if (t_enter > t_exit) {
+            return false;
+        }
+        float3 ln;
+        if (t_cap0 >= t_cyl0 && t_cap0 >= t_min) {
+            ln = float3(0.0, cap_sgn * inv_r.y, 0.0);
+        } else if (t_cyl0 >= t_min) {
+            float3 hp = lo + ld * t_enter;
+            ln = float3(hp.x * inv_r.x * inv_r.x, 0.0, hp.z * inv_r.z * inv_r.z);
+        } else {
+            float3 hp = lo + ld * t_enter;
+            float  sy = abs(hp.y * inv_r.y);
+            float  sr = length(float2(hp.x * inv_r.x, hp.z * inv_r.z));
+            ln = (sy >= sr)
+               ? float3(0.0, (hp.y >= 0.0 ? 1.0 : -1.0) * inv_r.y, 0.0)
+               : float3(hp.x * inv_r.x * inv_r.x, 0.0, hp.z * inv_r.z * inv_r.z);
+        }
+        out_t         = t_enter;
+        out_world_nrm = normalize(lighting_q_rotate(pq, normalize(ln)));
+        return true;
+    }
+
+    if (proxy.kind == k_lighting_proxy_cone) {
+        float3 inv_r = 1.0 / max(proxy.extents, float3(1.0e-4));
+        float3 so    = lo * inv_r;
+        float3 sd    = ld * inv_r;
+
+        float best_t  = t_max + 1.0;
+        bool  hit     = false;
+        bool  hit_cap = false;
+
+        float u0 = 0.5 * (1.0 - so.y);
+        float u1 = -0.5 * sd.y;
+        float qa = sd.x * sd.x + sd.z * sd.z - u1 * u1;
+        float qb = so.x * sd.x + so.z * sd.z - u0 * u1;
+        float qc = so.x * so.x + so.z * so.z - u0 * u0;
+        if (abs(qa) > 1.0e-8) {
+            float disc = qb * qb - qa * qc;
+            if (disc >= 0.0) {
+                float root = sqrt(disc);
+                float t0 = (-qb - root) / qa;
+                float t1 = (-qb + root) / qa;
+                if (t0 >= t_min && t0 <= t_max && t0 < best_t) {
+                    float yc = so.y + t0 * sd.y;
+                    if (yc >= -1.0 && yc <= 1.0) {
+                        best_t  = t0;
+                        hit     = true;
+                        hit_cap = false;
+                    }
+                }
+                if (t1 >= t_min && t1 <= t_max && t1 < best_t) {
+                    float yc = so.y + t1 * sd.y;
+                    if (yc >= -1.0 && yc <= 1.0) {
+                        best_t  = t1;
+                        hit     = true;
+                        hit_cap = false;
+                    }
+                }
+            }
+        } else if (abs(qb) > 1.0e-8) {
+            float tc = -qc / (2.0 * qb);
+            if (tc >= t_min && tc <= t_max && tc < best_t) {
+                float yc = so.y + tc * sd.y;
+                if (yc >= -1.0 && yc <= 1.0) {
+                    best_t  = tc;
+                    hit     = true;
+                    hit_cap = false;
+                }
+            }
+        }
+
+        if (abs(sd.y) > 1.0e-7) {
+            float tc = (-1.0 - so.y) / sd.y;
+            if (tc >= t_min && tc <= t_max && tc < best_t) {
+                float px = so.x + tc * sd.x;
+                float pz = so.z + tc * sd.z;
+                if (px * px + pz * pz <= 1.0) {
+                    best_t  = tc;
+                    hit     = true;
+                    hit_cap = true;
+                }
+            }
+        }
+
+        if (!hit) {
+            return false;
+        }
+        float3 ln;
+        if (hit_cap) {
+            ln = float3(0.0, -inv_r.y, 0.0);
+        } else {
+            float3 hp = lo + ld * best_t;
+            float  uh = max(0.5 * (1.0 - hp.y * inv_r.y), 1.0e-4);
+            ln = float3(hp.x * inv_r.x * inv_r.x, 0.5 * uh * inv_r.y, hp.z * inv_r.z * inv_r.z);
+        }
+        out_t         = best_t;
+        out_world_nrm = normalize(lighting_q_rotate(pq, normalize(ln)));
         return true;
     }
 
@@ -132,7 +357,7 @@ bool lighting_ray_proxy(
     float3 hp     = lo + ld * t_hit;
     float3 ln     = normalize(hp * inv_r * inv_r);
     out_t         = t_hit;
-    out_world_nrm = normalize(lighting_local_to_pose_fast(ln, sx, cx, sy, cy));
+    out_world_nrm = normalize(lighting_q_rotate(pq, ln));
     return true;
 }
 
@@ -163,11 +388,5 @@ float3 lighting_eval_sky_env_hdr(LightingFrameHeader hdr, float3 world_dir) {
         float3 sky     = lerp(float3(0.18, 0.16, 0.14), float3(0.36, 0.46, 0.62), up);
         return sky + float3(0.55, 0.48, 0.36) * sun;
     }
-    return lighting_eval_sky_studio(
-        world_dir,
-        lighting_world_sun_dir(),
-        float3(0.34, 0.52, 0.84),
-        float3(0.62, 0.70, 0.80),
-        float3(0.16, 0.19, 0.25),
-        0.55);
+    return lighting_eval_physical_sky(world_dir, lighting_world_sun_dir(), 2.2, false);
 }

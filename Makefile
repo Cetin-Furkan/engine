@@ -91,7 +91,11 @@ $(GEN_DIR)/post_exposure.comp.spv: shaders/post_exposure.comp.slang
 	@mkdir -p $(dir $@)
 	$(SLANGC) -target spirv -profile spirv_1_6+spvGroupNonUniform+spvGroupNonUniformArithmetic -stage compute -entry main -fvk-use-entrypoint-name -depfile "$(GEN_DIR)/post_exposure.comp.d" -Ishaders -o "$@" "$<"
 
-LIGHTING_HDRS := shaders/lighting.slang shaders/lighting_types.slang shaders/lighting_proxy.slang shaders/lighting_gi_shadow.slang
+$(GEN_DIR)/lighting_ibl_sh.comp.spv: shaders/lighting_ibl_sh.comp.slang shaders/lighting_sky.slang
+	@mkdir -p $(dir $@)
+	$(SLANGC) -target spirv -profile spirv_1_6+spvGroupNonUniform+spvGroupNonUniformArithmetic -stage compute -entry main -fvk-use-entrypoint-name -depfile "$(GEN_DIR)/lighting_ibl_sh.comp.d" -Ishaders -o "$@" "$<"
+
+LIGHTING_HDRS := shaders/lighting.slang shaders/lighting_types.slang shaders/lighting_proxy.slang shaders/lighting_gi_shadow.slang shaders/lighting_sky.slang
 
 # Bindless PBR fragment shaders use NonUniformResourceIndex across Texture2D/SamplerState arrays.
 $(GEN_DIR)/scene_visbuf.frag.spv: shaders/scene_visbuf.frag.slang shaders/scene_common.slang shaders/pbr_bindless.slang
@@ -130,6 +134,8 @@ $(GEN_DIR)/scene_shadow.vert.spv: shaders/scene_common.slang shaders/camera.slan
 $(GEN_DIR)/lighting_gbuf.comp.spv: shaders/lighting_gi_common.slang shaders/camera.slang shaders/terrain_math.slang $(LIGHTING_HDRS)
 $(GEN_DIR)/lighting_hrc.comp.spv: shaders/lighting_gi_common.slang shaders/camera.slang shaders/terrain_math.slang $(LIGHTING_HDRS)
 $(GEN_DIR)/lighting_ssilvb.comp.spv: shaders/lighting_gi_common.slang shaders/camera.slang shaders/terrain_math.slang $(LIGHTING_HDRS)
+$(GEN_DIR)/lighting_ibl_env.comp.spv: shaders/lighting_sky.slang
+$(GEN_DIR)/lighting_light_cull.comp.spv: shaders/camera.slang shaders/lighting_types.slang
 $(GEN_DIR)/survey_2dgs_cull.comp.spv: shaders/camera.slang
 $(GEN_DIR)/survey_2dgs.vert.spv: shaders/camera.slang
 $(GEN_DIR)/survey_2dgs.frag.spv: shaders/camera.slang shaders/terrain_math.slang $(LIGHTING_HDRS)
@@ -179,6 +185,8 @@ $(OBJ_DIR)/src/backend/math/gpu/directory.o: $(GEN_DIR)/terrain_filter.comp.spv 
 $(OBJ_DIR)/src/backend/terrain/survey/gpu_survey.o: $(GEN_DIR)/survey_mvs.comp.spv $(GEN_DIR)/survey_2dgs_cull.comp.spv $(GEN_DIR)/survey_2dgs.vert.spv $(GEN_DIR)/survey_2dgs.frag.spv
 $(OBJ_DIR)/src/scene/gpu/pipelines.o: $(GEN_DIR)/scene_cull.comp.spv $(GEN_DIR)/scene_hiz.comp.spv $(GEN_DIR)/scene_visbuf.vert.spv $(GEN_DIR)/scene_visbuf.frag.spv $(GEN_DIR)/scene_visbuf_resolve.vert.spv $(GEN_DIR)/scene_visbuf_resolve.frag.spv $(GEN_DIR)/scene_meshlet.vert.spv $(GEN_DIR)/scene_meshlet.frag.spv $(GEN_DIR)/scene_shadow.vert.spv
 $(OBJ_DIR)/src/lighting/gpu/lighting_gpu.o: $(GEN_DIR)/lighting_gbuf.comp.spv $(GEN_DIR)/lighting_hrc.comp.spv $(GEN_DIR)/lighting_ssilvb.comp.spv
+$(OBJ_DIR)/src/lighting/gpu/ibl.o: $(GEN_DIR)/lighting_ibl_brdf.comp.spv $(GEN_DIR)/lighting_ibl_env.comp.spv $(GEN_DIR)/lighting_ibl_sh.comp.spv
+$(OBJ_DIR)/src/lighting/gpu/light_cull.o: $(GEN_DIR)/lighting_light_cull.comp.spv
 $(OBJ_DIR)/src/physics/gpu/avbd_gpu.o: $(GEN_DIR)/physics_avbd.comp.spv
 $(OBJ_DIR)/src/post/post.o: $(GEN_DIR)/post_bloom_down.comp.spv $(GEN_DIR)/post_exposure.comp.spv $(GEN_DIR)/post_bloom_up.comp.spv $(GEN_DIR)/plane.vert.spv $(GEN_DIR)/post_composite.frag.spv
 $(OBJ_DIR)/src/gizmo/gizmo_gpu.o: $(GEN_DIR)/gizmo.vert.spv $(GEN_DIR)/gizmo.frag.spv
@@ -399,6 +407,7 @@ test: $(CONFIG_MK)
 	$(CC) $(CFLAGS) -o build/test_scene tests/test_scene.c \
 		src/scene/meshlet/quantize.c \
 		src/scene/meshlet/builder.c \
+		src/scene/meshlet/stream_pack.c \
 		-lm
 	./build/test_scene
 	$(CC) $(CFLAGS) -o build/test_lighting tests/test_lighting.c \

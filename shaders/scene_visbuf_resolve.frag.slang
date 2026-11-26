@@ -14,6 +14,12 @@ Texture2D<uint> g_vis_tex;
 [[vk::binding(1, 0)]]
 Sampler2DShadow g_shadow_map;
 
+[[vk::binding(2, 0)]]
+Sampler2D g_ibl_env;
+
+[[vk::binding(3, 0)]]
+Sampler2D g_ibl_brdf_lut;
+
 [[vk::push_constant]] SceneDrawPush pc;
 
 struct ResolvePSOut {
@@ -44,9 +50,9 @@ ResolvePSOut main(float4 sv_pos : SV_Position) {
     ScenePackedVertex pv1 = vbase[ml.vert_offset + i1];
     ScenePackedVertex pv2 = vbase[ml.vert_offset + i2];
 
-    SceneVertXform x0 = scene_transform_vertex_pbr(pv0, ml, inst, pc.view, pc.width, pc.height);
-    SceneVertXform x1 = scene_transform_vertex_pbr(pv1, ml, inst, pc.view, pc.width, pc.height);
-    SceneVertXform x2 = scene_transform_vertex_pbr(pv2, ml, inst, pc.view, pc.width, pc.height);
+    SceneVertXform x0 = scene_transform_vertex_pbr(pv0, ml, inst, pc.cull_slot_bda, pc.view, pc.width, pc.height);
+    SceneVertXform x1 = scene_transform_vertex_pbr(pv1, ml, inst, pc.cull_slot_bda, pc.view, pc.width, pc.height);
+    SceneVertXform x2 = scene_transform_vertex_pbr(pv2, ml, inst, pc.cull_slot_bda, pc.view, pc.width, pc.height);
 
     SceneBaryResult bary = scene_eval_barycentrics(
         x0.clip, x1.clip, x2.clip, sv_pos.xy, float2(float(pc.width), float(pc.height)));
@@ -81,8 +87,9 @@ ResolvePSOut main(float4 sv_pos : SV_Position) {
         float  rgh    = x0.roughness * w.x + x1.roughness * w.y + x2.roughness * w.z;
         float  aa_rgh = sqrt(clamp(rgh * rgh + n_var, 0.04, 1.0));
         SurfaceFragment surf = { nrm, rgba.rgb, emi, aa_rgh };
-        out.color = float4(shade_surface_gi_shadow_cluster(
-            surf, sv_pos.xy, vz, pc.view.materials, g_shadow_map, cluster_id), 1.0);
+        out.color = float4(shade_surface_gi_shadow_ibl(
+            surf, sv_pos.xy, vz, pc.view.materials,
+            g_shadow_map, g_ibl_env, g_ibl_brdf_lut, cluster_id), 1.0);
         return out;
     }
 
@@ -122,14 +129,14 @@ ResolvePSOut main(float4 sv_pos : SV_Position) {
     }
 
     float3 shaded_nrm = normalize(nrm);
+    float3 vtan       = x0.view_tan * w.x + x1.view_tan * w.y + x2.view_tan * w.z;
+    bool   has_tan    = x0.has_tan && x1.has_tan && x2.has_tan;
+    float  tsign      = x0.bitan_sign;
+    if (!eff_front) {
+        tsign = -tsign;
+    }
     if ((mat.flags & k_pbr_flag_has_normal) != 0u) {
-        float2 ts_rg   = pbr_sample_tex_grad(mat.tex_normal, mat.samp_normal, uv, dux, duy).rg;
-        float3 vtan    = x0.view_tan * w.x + x1.view_tan * w.y + x2.view_tan * w.z;
-        bool   has_tan = x0.has_tan && x1.has_tan && x2.has_tan;
-        float  tsign   = x0.bitan_sign;
-        if (!eff_front) {
-            tsign = -tsign;
-        }
+        float2 ts_rg = pbr_sample_tex_grad(mat.tex_normal, mat.samp_normal, uv, dux, duy).rg;
         float3 dp_dx = x0.view_pos * bary.dlambda_dx.x + x1.view_pos * bary.dlambda_dx.y + x2.view_pos * bary.dlambda_dx.z;
         float3 dp_dy = x0.view_pos * bary.dlambda_dy.x + x1.view_pos * bary.dlambda_dy.y + x2.view_pos * bary.dlambda_dy.z;
         shaded_nrm = pbr_perturb_normal(
@@ -137,17 +144,33 @@ ResolvePSOut main(float4 sv_pos : SV_Position) {
             dp_dx, dp_dy, dux, duy);
     }
 
-    PbrSurfaceFragment surf;
-    surf.nrm       = shaded_nrm;
-    surf.alb_lin   = base_col.rgb;
-    surf.emi_lin   = emissive;
-    surf.rgh       = aa_rgh;
-    surf.metallic  = metallic;
-    surf.occlusion = occlusion;
-    surf.ior       = mat.ior;
-    surf.unlit     = (mat.flags & k_pbr_flag_unlit) != 0u;
+    float  clearcoat, coat_rgh, aniso, aniso_rot;
+    float3 sss_col;
+    float  sss_str;
+    pbr_unpack_coat_aniso(mat.coat_aniso_packed, clearcoat, coat_rgh, aniso, aniso_rot);
+    pbr_unpack_sss(mat.sss_packed, sss_col, sss_str);
 
-    out.color = float4(shade_pbr_gi_shadow_cluster(
-        surf, sv_pos.xy, vz, pc.view.materials, g_shadow_map, cluster_id), 1.0);
+    PbrSurfaceFragment surf;
+    surf.nrm          = shaded_nrm;
+    surf.view_tan     = vtan;
+    surf.bitan_sign   = tsign;
+    surf.has_tan      = has_tan;
+    surf.alb_lin      = base_col.rgb;
+    surf.emi_lin      = emissive;
+    surf.rgh          = aa_rgh;
+    surf.metallic     = metallic;
+    surf.occlusion    = occlusion;
+    surf.ior          = mat.ior;
+    surf.clearcoat    = clearcoat;
+    surf.coat_rgh     = coat_rgh;
+    surf.anisotropy   = aniso;
+    surf.aniso_rot    = aniso_rot;
+    surf.sss_color    = sss_col;
+    surf.sss_strength = sss_str;
+    surf.unlit        = (mat.flags & k_pbr_flag_unlit) != 0u;
+
+    out.color = float4(shade_pbr_gi_shadow_ibl(
+        surf, sv_pos.xy, vz, pc.view.materials,
+        g_shadow_map, g_ibl_env, g_ibl_brdf_lut, cluster_id), 1.0);
     return out;
 }

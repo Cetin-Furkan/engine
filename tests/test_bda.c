@@ -597,6 +597,77 @@ static void test_bda_transient_unretired_poll_nonblocking(void) {
     s_bda_sys = (BdaSystem){0};
 }
 
+static void test_bda_overflow_and_align_guards(void) {
+    BdaPool pool = {
+        .slab_size      = 64 * 1024,
+        .usage          = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        .mem_flags      = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        .is_host_mapped = true,
+    };
+    add_mock_block(&pool, 64 * 1024);
+
+    // Reject size > UINT32_MAX (would silently truncate BdaSlice.bytes!)
+    BdaSlice huge = alloc_from_pool(nullptr, &pool, (VkDeviceSize)UINT32_MAX + 64ull, 64u);
+    CHECK(huge.buffer == VK_NULL_HANDLE && huge.bytes == 0u);
+
+    // Reject non-power-of-two alignment
+    BdaSlice bad_align = alloc_from_pool(nullptr, &pool, 256u, 3u);
+    CHECK(bad_align.buffer == VK_NULL_HANDLE && bad_align.bytes == 0u);
+
+    // Reject offset > UINT32_MAX in an existing block
+    pool.blocks->capacity  = (VkDeviceSize)UINT32_MAX + 4096ull;
+    pool.blocks->allocated = (VkDeviceSize)UINT32_MAX + 64ull;
+    BdaSlice past_u32 = alloc_from_pool(nullptr, &pool, 64u, 64u);
+    CHECK(past_u32.buffer == VK_NULL_HANDLE && past_u32.bytes == 0u);
+
+    free_mock_pool(&pool);
+
+    // Transient ring must also reject non-power-of-two alignment cleanly
+    s_bda_sys = (BdaSystem){0};
+    s_bda_sys.is_initialized          = true;
+    s_bda_sys.transient_ring.buffer   = (VkBuffer)(uintptr_t)0x99;
+    s_bda_sys.transient_ring.capacity = 4096u;
+    s_bda_sys.transient_ring.base_cpu = malloc(4096u);
+    s_bda_sys.transient_ring.base_gpu = 0x400000;
+    VulkanContext vk = { .device = (VkDevice)(uintptr_t)0x1 };
+    bda_transient_begin_frame(VK_NULL_HANDLE, 0u);
+    BdaSlice tbad = bda_alloc_transient(&vk, 64u, 24u);
+    CHECK(tbad.buffer == VK_NULL_HANDLE && tbad.bytes == 0u);
+    free(s_bda_sys.transient_ring.base_cpu);
+    s_bda_sys = (BdaSystem){0};
+}
+
+static void test_bda_progressive_slab_growth(void) {
+    s_bda_sys = (BdaSystem){0};
+    s_bda_sys.unified_uma = true;
+    BdaPool uma_pool = { .slab_size = 40ull * 1024ull * 1024ull };
+
+    // UMA small allocations start at 4 MiB and double smoothly: 4 -> 8 -> 16 -> 32 -> 40 MiB cap
+    uma_pool.block_count = 0u;
+    CHECK(bda_choose_slab_cap(&uma_pool, 65536u) == 4ull * 1024ull * 1024ull);
+    uma_pool.block_count = 1u;
+    CHECK(bda_choose_slab_cap(&uma_pool, 65536u) == 8ull * 1024ull * 1024ull);
+    // Mid-size 10.86 MiB request advances to 16 MiB instead of jumping straight to 40 MiB
+    CHECK(bda_choose_slab_cap(&uma_pool, 11387904u) == 16ull * 1024ull * 1024ull);
+    uma_pool.block_count = 2u;
+    CHECK(bda_choose_slab_cap(&uma_pool, 65536u) == 16ull * 1024ull * 1024ull);
+    uma_pool.block_count = 3u;
+    CHECK(bda_choose_slab_cap(&uma_pool, 65536u) == 32ull * 1024ull * 1024ull);
+    uma_pool.block_count = 4u;
+    CHECK(bda_choose_slab_cap(&uma_pool, 65536u) == 40ull * 1024ull * 1024ull);
+
+    // Discrete GPU starts at 8 MiB and doubles smoothly up to 64 MiB
+    s_bda_sys.unified_uma = false;
+    BdaPool disc_pool = { .slab_size = 64ull * 1024ull * 1024ull };
+    disc_pool.block_count = 0u;
+    CHECK(bda_choose_slab_cap(&disc_pool, 65536u) == 8ull * 1024ull * 1024ull);
+    disc_pool.block_count = 1u;
+    CHECK(bda_choose_slab_cap(&disc_pool, 65536u) == 16ull * 1024ull * 1024ull);
+    disc_pool.block_count = 3u;
+    CHECK(bda_choose_slab_cap(&disc_pool, 65536u) == 64ull * 1024ull * 1024ull);
+    s_bda_sys = (BdaSystem){0};
+}
+
 int main(void) {
     test_da_buffer_write_bounds();
     test_bda_alloc_and_free();
@@ -610,6 +681,8 @@ int main(void) {
     test_bda_bump_padding_coalesce();
     test_bda_four_slice_ring_and_overflow();
     test_bda_transient_unretired_poll_nonblocking();
+    test_bda_overflow_and_align_guards();
+    test_bda_progressive_slab_growth();
     if (s_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", s_failures);
         return 1;

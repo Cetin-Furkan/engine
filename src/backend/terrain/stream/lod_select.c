@@ -525,7 +525,7 @@ static bool tile_aabb_in_frustum_cpu(const GpuMathArchiveHeader *hdr,
 
         float nx = (vx * cull->zoom) / sx;
         float ny = (-vy * cull->zoom) / sy;
-        float nz = 0.5f - vz / 65536.0f;
+        float nz = 0.5f + vz / 65536.0f;
 
         if (nx < min_nx) min_nx = nx;
         if (ny < min_ny) min_ny = ny;

@@ -119,16 +119,41 @@ bool test_hiz_occluded(float3 world_center, float world_radius, float depth_bias
 
 void compute_meshlet_world_sphere(SceneMeshlet ml, SceneInstance inst,
                                   out float3 out_center, out float out_radius) {
-    float sz  = clamp(1.0 + inst.squash, 0.45, 1.85);
-    float sxy = rsqrt(sz);
-    out_center = scene_transform_point_squash(ml.center, inst);
-    out_radius = max(sxy, sz) * inst.bound_scale * ml.radius;
+    float  sz  = clamp(1.0 + inst.squash, 0.45, 1.85);
+    float  sxy = rsqrt(sz);
+    float  pad = 0.0;
+    float3 lc  = ml.center;
+    if ((inst.flags & k_scene_flag_skinned) != 0u && pc.cull_slot_bda != 0ull) {
+        SceneSkinPalette *pal = (SceneSkinPalette *)(pc.cull_slot_bda + k_slot_off_skin);
+        uint bcnt = min(pal->bone_count, 16u);
+        if (bcnt > 0u) {
+            uint          b  = min(ml.flags & 0xFu, bcnt - 1u);
+            SceneSkinBone bm = pal->bones[b];
+            float4        c4 = float4(lc, 1.0);
+            lc   = float3(dot(bm.r0, c4), dot(bm.r1, c4), dot(bm.r2, c4));
+            pad += pal->max_joint_pad;
+        }
+    }
+    if (inst.deform_slot != 0u && inst.deform_slot <= 16u && pc.cull_slot_bda != 0ull) {
+        SceneDeformSlot *ds = &((SceneDeformSlot *)(pc.cull_slot_bda + k_slot_off_deform))[inst.deform_slot - 1u];
+        pad += ds->max_disp;
+    }
+    out_center = scene_transform_point_squash(lc, inst);
+    out_radius = max(sxy, sz) * inst.bound_scale * (ml.radius + pad);
 }
 
 bool test_cone_backfacing(SceneMeshlet ml, SceneInstance inst, float4 q_cam,
                           float3 world_center, float world_radius) {
-    if ((inst.flags & k_scene_flag_two_sided) != 0u || ml.cone_cutoff_s16 <= -32767) {
+    if ((inst.flags & k_scene_flag_two_sided) != 0u ||
+        (inst.flags & k_scene_flag_skinned) != 0u ||
+        ml.cone_cutoff_s16 <= -32767) {
         return false;
+    }
+    if (inst.deform_slot != 0u && inst.deform_slot <= 16u && pc.cull_slot_bda != 0ull) {
+        SceneDeformSlot *ds = &((SceneDeformSlot *)(pc.cull_slot_bda + k_slot_off_deform))[inst.deform_slot - 1u];
+        if (ds->max_disp > 0.35) {
+            return false;
+        }
     }
     float cutoff = float(ml.cone_cutoff_s16) * (1.0 / 32767.0);
     float3 axis  = scene_oct_decode(ml.cone_axis_oct_x, ml.cone_axis_oct_y);

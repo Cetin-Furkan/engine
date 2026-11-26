@@ -164,8 +164,11 @@ float2 lighting_world_to_prev_gi_uv(LightingFrameHeader hdr, float prev_persp, f
     float3 pc   = float3(hdr.prev_cam_x, hdr.prev_cam_y, hdr.prev_cam_z);
     float3 pv   = view_of(world_pos, pq, pc);
     out_prev_vz = pv.z;
+    if (prev_persp > 1.0e-7 && (1.0 - pv.z * prev_persp) <= 0.05) {
+        return float2(-1.0, -1.0);
+    }
     float pz    = max(hdr.prev_zoom, 1.0e-5);
-    float pw    = (prev_persp > 1.0e-7) ? max(1.0 - pv.z * prev_persp, 1.0e-3) : 1.0;
+    float pw    = (prev_persp > 1.0e-7) ? max(1.0 - pv.z * prev_persp, 0.05) : 1.0;
     float px    = float(hdr.full_width)  * 0.5 + (pv.x / pw) * pz;
     float py    = float(hdr.full_height) * 0.5 - (pv.y / pw) * pz;
     return float2(px / max(float(hdr.full_width), 1.0), py / max(float(hdr.full_height), 1.0));
@@ -387,9 +390,11 @@ float3 lighting_eval_direct_radiance_fast(
             uint px = min(uint(puv.x * float(hdr.gi_width)),  hdr.gi_width  - 1u);
             uint py = min(uint(puv.y * float(hdr.gi_height)), hdr.gi_height - 1u);
             LightingGiTexel prev_tex = ((LightingGiTexel *)hdr.gi_prev_bda)[py * hdr.gi_width + px];
-            if (prev_tex.view_z > -1.0e19 && abs(prev_tex.view_z - prev_vz) * max(hdr.prev_zoom, 0.02) < 18.0) {
+            float prev_wc   = (sb.prev_persp > 1.0e-7) ? max(1.0 - prev_vz * sb.prev_persp, 0.08) : 1.0;
+            float inv_ppx_w = max(hdr.prev_zoom, 1.0e-4) / prev_wc;
+            if (prev_tex.view_z > -1.0e19 && abs(prev_tex.view_z - prev_vz) * inv_ppx_w < 14.0) {
                 float3 prev_irr = lighting_unpack_rgb9e5_gpu(prev_tex.irr_rgb9e5);
-                direct_lit += min(alb_lin, float3(0.85)) * min(prev_irr, float3(5.0)) * 0.45;
+                direct_lit += min(alb_lin, float3(0.85)) * min(prev_irr, float3(4.0)) * 0.38;
             }
         }
     }

@@ -56,6 +56,9 @@ typedef struct BackendState {
     uint8_t                node_inflight[k_gmpack_node_count];
     uint32_t               slot_to_node[k_gmpack_gpu_slot_cap];
     uint32_t               slot_lru_clock[k_gmpack_gpu_slot_cap];
+    uint64_t               slot_gpu_point[k_gmpack_gpu_slot_cap];
+    VkSemaphore            acquire_sem;
+    uint64_t               cur_gpu_point;
     uint32_t               pending_needed[k_gmpack_gpu_slot_cap];
     uint32_t               pending_needed_count;
     uint32_t               lru_tick;
@@ -115,8 +118,9 @@ void backend_gpu_record_cull(VkCommandBuffer cmd, const TerrainCullParams *cull)
                                                      const EpackDiskNode *node,
                                                      EpackTileBlock      *out_tile);
 
-// terrain/stream/lod_select.c
+// terrain/stream/lod_select.c & uring_pager.c
 void backend_stream_refresh_v2_leaf_bindings(GpuMathArchiveHeader *hdr);
+bool backend_stream_pump_pending(void);
 
 // terrain/storage/synth_besparmak.c
 float backend_eval_besparmak_elevation_m(double lat, double lon);
@@ -125,6 +129,8 @@ int   backend_synth_besparmak_archive(const char *pack_path);
 // terrain/survey/gpu_survey.c
 int      backend_gpu_survey_init(VulkanContext *vk);
 void     backend_gpu_survey_shutdown(VulkanContext *vk);
+void     backend_gpu_survey_claim_frame(VkSemaphore acquire, uint64_t signal_point);
+void     backend_gpu_survey_clear(void);
 void     backend_gpu_survey_rebuild_surfels(void);
 void     backend_gpu_survey_queue_mvs_tile(uint32_t slot_index, uint32_t node_index);
 void     backend_gpu_survey_record_compute(VkCommandBuffer cmd, const TerrainCullParams *cull);

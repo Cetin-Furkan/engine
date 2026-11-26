@@ -11,6 +11,9 @@ static const uint k_pbr_flag_has_occ      = 1u << 6u;
 static const uint k_pbr_flag_has_base_tex = 1u << 7u;
 static const uint k_pbr_flag_has_mr_tex   = 1u << 8u;
 static const uint k_pbr_flag_has_emi_tex  = 1u << 9u;
+static const uint k_pbr_flag_has_clearcoat  = 1u << 10u;
+static const uint k_pbr_flag_has_anisotropy = 1u << 11u;
+static const uint k_pbr_flag_has_sss        = 1u << 12u;
 
 struct PbrMaterialGpu {
     float4 base_color_factor;
@@ -36,9 +39,26 @@ struct PbrMaterialGpu {
     uint   samp_occ;
     uint   tex_emissive;
     uint   samp_emissive;
-    uint   pad0;
-    uint   pad1;
+    uint   coat_aniso_packed;
+    uint   sss_packed;
 };
+
+void pbr_unpack_coat_aniso(uint packed, out float out_coat, out float out_coat_rgh,
+                           out float out_aniso, out float out_aniso_rot) {
+    out_coat     = float( packed         & 0xFFu) * (1.0 / 255.0);
+    out_coat_rgh = float((packed >>  8u) & 0xFFu) * (1.0 / 255.0);
+    int a_s8     = (int(((packed >> 16u) & 0xFFu) << 24u)) >> 24;
+    out_aniso    = clamp(float(a_s8) * (1.0 / 127.0), -1.0, 1.0);
+    out_aniso_rot = float((packed >> 24u) & 0xFFu) * (6.28318530718 / 255.0);
+}
+
+void pbr_unpack_sss(uint packed, out float3 out_sss_col, out float out_sss_str) {
+    out_sss_col = float3(
+        float( packed         & 0xFFu),
+        float((packed >>  8u) & 0xFFu),
+        float((packed >> 16u) & 0xFFu)) * (1.0 / 255.0);
+    out_sss_str = float((packed >> 24u) & 0xFFu) * (1.0 / 255.0);
+}
 
 [[vk::binding(0, 1)]] Texture2D    g_bindless_tex[1024];
 [[vk::binding(1, 1)]] SamplerState g_bindless_samp[18];

@@ -382,6 +382,38 @@ static int parse_gltf_doc(const JsonVal *root, const uint8_t *glb_bin, size_t gl
             if (json_obj_get(exts, "KHR_materials_unlit") != nullptr) {
                 gm->flags |= PBR_MAT_FLAG_UNLIT;
             }
+            const JsonVal *cc_ext = json_obj_get(exts, "KHR_materials_clearcoat");
+            if (cc_ext != nullptr && cc_ext->type == JSON_OBJECT) {
+                const float cf = (float)json_as_num(json_obj_get(cc_ext, "clearcoatFactor"), 0.0);
+                const float cr = (float)json_as_num(json_obj_get(cc_ext, "clearcoatRoughnessFactor"), 0.06);
+                if (cf > 0.0f && isfinite(cf)) {
+                    gm->clearcoat           = cf > 1.0f ? 1.0f : cf;
+                    gm->clearcoat_roughness = (cr >= 0.0f && cr <= 1.0f) ? cr : 0.06f;
+                    gm->flags              |= PBR_MAT_FLAG_HAS_CLEARCOAT;
+                }
+            }
+            const JsonVal *an_ext = json_obj_get(exts, "KHR_materials_anisotropy");
+            if (an_ext != nullptr && an_ext->type == JSON_OBJECT) {
+                const float astr = (float)json_as_num(json_obj_get(an_ext, "anisotropyStrength"), 0.0);
+                const float arot = (float)json_as_num(json_obj_get(an_ext, "anisotropyRotation"), 0.0);
+                if (fabsf(astr) > 1.0e-3f && isfinite(astr)) {
+                    gm->anisotropy          = astr < -1.0f ? -1.0f : (astr > 1.0f ? 1.0f : astr);
+                    gm->anisotropy_rotation = isfinite(arot) ? arot : 0.0f;
+                    gm->flags              |= PBR_MAT_FLAG_HAS_ANISOTROPY;
+                }
+            }
+            const JsonVal *vol_ext = json_obj_get(exts, "KHR_materials_volume");
+            if (vol_ext != nullptr && vol_ext->type == JSON_OBJECT) {
+                const float thick = (float)json_as_num(json_obj_get(vol_ext, "thicknessFactor"), 0.0);
+                if (thick > 0.0f && isfinite(thick)) {
+                    gm->sss_color[0] = gm->base_color[0];
+                    gm->sss_color[1] = gm->base_color[1];
+                    gm->sss_color[2] = gm->base_color[2];
+                    (void)json_read_f32_arr(json_obj_get(vol_ext, "attenuationColor"), gm->sss_color, 3u);
+                    gm->sss_strength = thick > 1.0f ? 1.0f : thick;
+                    gm->flags       |= PBR_MAT_FLAG_HAS_SSS;
+                }
+            }
         }
     }
 
@@ -580,6 +612,56 @@ static int parse_gltf_doc(const JsonVal *root, const uint8_t *glb_bin, size_t gl
     }
     out->prim_count = p_idx;
 
+    // 7b. Analytic Punctual Lights (KHR_lights_punctual — Blender Point/Spot/Sun export)
+    const JsonVal *j_ext_root = json_obj_get(root, "extensions");
+    const JsonVal *j_khr_lt   = json_obj_get(j_ext_root, "KHR_lights_punctual");
+    const JsonVal *j_lights   = json_obj_get(j_khr_lt, "lights");
+    const uint32_t light_count = (j_lights != nullptr && j_lights->type == JSON_ARRAY) ? j_lights->child_count : 0u;
+    if (light_count > 0u) {
+        out->lights      = calloc(light_count, sizeof(*out->lights));
+        out->light_count = out->lights != nullptr ? light_count : 0u;
+    }
+    uint32_t li = 0u;
+    for (const JsonVal *jl = j_lights != nullptr ? j_lights->first_child : nullptr;
+         jl != nullptr && li < out->light_count; jl = jl->next_sibling, ++li) {
+        GltfLight *gl = &out->lights[li];
+        const char *lname = json_as_str(json_obj_get(jl, "name"), nullptr);
+        if (lname != nullptr && lname[0] != '\0') {
+            snprintf(gl->name, sizeof gl->name, "%s", lname);
+        } else {
+            snprintf(gl->name, sizeof gl->name, "Light_%u", li);
+        }
+        const char *ltype = json_as_str(json_obj_get(jl, "type"), "point");
+        if (strcmp(ltype, "spot") == 0) {
+            gl->kind = GLTF_LIGHT_SPOT;
+        } else if (strcmp(ltype, "directional") == 0) {
+            gl->kind = GLTF_LIGHT_DIRECTIONAL;
+        } else {
+            gl->kind = GLTF_LIGHT_POINT;
+        }
+        gl->color[0] = gl->color[1] = gl->color[2] = 1.0f;
+        (void)json_read_f32_arr(json_obj_get(jl, "color"), gl->color, 3u);
+        gl->intensity = (float)json_as_num(json_obj_get(jl, "intensity"), 1.0);
+        if (!isfinite(gl->intensity) || gl->intensity < 0.0f) {
+            gl->intensity = 1.0f;
+        }
+        gl->range = (float)json_as_num(json_obj_get(jl, "range"), 0.0);
+        if (!isfinite(gl->range) || gl->range < 0.0f) {
+            gl->range = 0.0f;
+        }
+        gl->inner_cone_rad = 0.0f;
+        gl->outer_cone_rad = 0.78539816339f; // pi / 4 per glTF KHR_lights_punctual spec
+        const JsonVal *jspot = json_obj_get(jl, "spot");
+        if (jspot != nullptr && jspot->type == JSON_OBJECT) {
+            gl->inner_cone_rad = (float)json_as_num(json_obj_get(jspot, "innerConeAngle"), 0.0);
+            gl->outer_cone_rad = (float)json_as_num(json_obj_get(jspot, "outerConeAngle"), 0.78539816339);
+            if (gl->outer_cone_rad < 0.02f) gl->outer_cone_rad = 0.02f;
+            if (gl->outer_cone_rad > 1.56f) gl->outer_cone_rad = 1.56f;
+            if (gl->inner_cone_rad < 0.0f)  gl->inner_cone_rad = 0.0f;
+            if (gl->inner_cone_rad > gl->outer_cone_rad) gl->inner_cone_rad = gl->outer_cone_rad;
+        }
+    }
+
     // 8. Scene Graph Nodes & Parent-Child Hierarchy
     const JsonVal *j_nodes = json_obj_get(root, "nodes");
     const uint32_t node_count = (j_nodes != nullptr && j_nodes->type == JSON_ARRAY) ? j_nodes->child_count : 0u;
@@ -590,6 +672,7 @@ static int parse_gltf_doc(const JsonVal *root, const uint8_t *glb_bin, size_t gl
     for (uint32_t i = 0u; i < out->node_count; ++i) {
         out->nodes[i].parent_index = -1;
         out->nodes[i].mesh_index   = -1;
+        out->nodes[i].light_index  = -1;
         out->nodes[i].rotation[3]  = 1.0f;
         out->nodes[i].scale[0] = out->nodes[i].scale[1] = out->nodes[i].scale[2] = 1.0f;
     }
@@ -605,6 +688,13 @@ static int parse_gltf_doc(const JsonVal *root, const uint8_t *glb_bin, size_t gl
             snprintf(gn->name, sizeof gn->name, "Node_%u", ni);
         }
         gn->mesh_index = json_as_i32(json_obj_get(jn, "mesh"), -1);
+        const JsonVal *n_khr_lt = json_obj_get(json_obj_get(jn, "extensions"), "KHR_lights_punctual");
+        if (n_khr_lt != nullptr && n_khr_lt->type == JSON_OBJECT) {
+            int32_t lidx = json_as_i32(json_obj_get(n_khr_lt, "light"), -1);
+            if (lidx >= 0 && (uint32_t)lidx < out->light_count) {
+                gn->light_index = lidx;
+            }
+        }
 
         const JsonVal *jmat = json_obj_get(jn, "matrix");
         float mat16[16];
@@ -660,7 +750,8 @@ static int parse_gltf_doc(const JsonVal *root, const uint8_t *glb_bin, size_t gl
                 }
                 for (uint32_t i = 0u; i < out->node_count; ++i) {
                     if (active[i] == 0u) {
-                        out->nodes[i].mesh_index = -1;
+                        out->nodes[i].mesh_index  = -1;
+                        out->nodes[i].light_index = -1;
                     }
                 }
                 free(active);
@@ -837,5 +928,6 @@ void gltf_asset_free(GltfAsset *asset) {
     free(asset->nodes);
     free(asset->meshes);
     free(asset->materials);
+    free(asset->lights);
     *asset = (GltfAsset){0};
 }

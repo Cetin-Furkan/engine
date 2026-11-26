@@ -140,13 +140,39 @@ static bool overlay_paths_match(const char *a, const char *b) {
     return strcmp(ba, bb) == 0;
 }
 
+static bool ensure_overlay_buffer(void) {
+    if (g_backend.overlay_gpu_pixels != nullptr && g_backend.overlay_buf.address != 0ull) {
+        return true;
+    }
+    if (g_backend.vk == nullptr || g_backend.vk->device == VK_NULL_HANDLE ||
+        g_backend.overlay_bda_bytes == 0u) {
+        return false;
+    }
+    if (da_buffer_create(g_backend.vk, g_backend.overlay_bda_bytes,
+                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                         true, &g_backend.overlay_buf) != 0 ||
+        g_backend.overlay_buf.map == nullptr || g_backend.overlay_buf.address == 0ull) {
+        da_buffer_destroy(g_backend.vk, &g_backend.overlay_buf);
+        fprintf(stderr, "[Backend Error] Failed to allocate lazy GPU BDA bird's-eye overlay buffer\n");
+        return false;
+    }
+    system_vma_set_name(g_backend.overlay_buf.map, g_backend.overlay_bda_bytes, "engine_gpu_math_overlay");
+    g_backend.overlay_gpu_pixels = (uint32_t *)g_backend.overlay_buf.map;
+    return true;
+}
+
 static void sync_committed_ortho_layers_to_bda(void) {
-    if (g_backend.gpu_hdr == nullptr || g_backend.overlay_gpu_pixels == nullptr ||
-        g_backend.overlay_buf.address == 0ull) {
+    if (g_backend.gpu_hdr == nullptr) {
         return;
     }
     memset(&g_backend.gpu_hdr->ortho_layers, 0, sizeof g_backend.gpu_hdr->ortho_layers);
     g_backend.gpu_hdr->ortho_layer_count = 0u;
+    if (g_backend.survey.ortho_overlay_count == 0u) {
+        return;
+    }
+    if (!ensure_overlay_buffer()) {
+        return;
+    }
 
     size_t   arena_off_bytes = (size_t)k_backend_overlay_live_bytes;
     size_t   arena_cap_bytes = g_backend.overlay_bda_bytes > 0u
@@ -370,7 +396,7 @@ static void ensure_default_overlay_image(const char *img_path) {
 }
 
 static void load_overlay_into_bda(void) {
-    if (g_backend.overlay_gpu_pixels == nullptr || g_backend.gpu_hdr == nullptr) {
+    if (g_backend.gpu_hdr == nullptr) {
         return;
     }
     resolve_overlay_image_path(g_backend.pack_path,
@@ -383,6 +409,13 @@ static void load_overlay_into_bda(void) {
     uint32_t *raw_pixels = nullptr;
     if (backend_survey_load_image_file(g_backend.overlay_image_path, &raw_pixels, &raw_w, &raw_h) != 0 ||
         raw_pixels == nullptr || raw_w == 0u || raw_h == 0u) {
+        g_backend.overlay_active = false;
+        sync_gpu_overlay_header();
+        return;
+    }
+
+    if (!ensure_overlay_buffer()) {
+        free(raw_pixels);
         g_backend.overlay_active = false;
         sync_gpu_overlay_header();
         return;
@@ -554,6 +587,7 @@ static bool load_archive_into_bda(void) {
 
         backend_survey_dataset_free(&g_backend.survey);
         backend_survey_dataset_init(&g_backend.survey);
+        backend_gpu_survey_clear();
         g_backend.survey_manifest_path[0] = '\0';
         g_backend.overlay_active          = false;
         g_backend.gpu_hdr->overlay        = (GpuMathOrthoOverlay){0};
@@ -784,21 +818,12 @@ int backend_init(VulkanContext *vk) {
     system_vma_set_name(g_backend.indirect_buf.map, sizeof(GpuMathIndirectBuffer), "engine_gpu_math_indirect");
     memset(g_backend.indirect_buf.map, 0, sizeof(GpuMathIndirectBuffer));
 
-    if (da_buffer_create(vk, g_backend.overlay_bda_bytes,
-                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                         true, &g_backend.overlay_buf) != 0) {
-        fprintf(stderr, "[Backend Error] Failed to allocate GPU BDA bird's-eye overlay buffer\n");
-        da_buffer_destroy(vk, &g_backend.indirect_buf);
-        da_buffer_destroy(vk, &g_backend.bda_buf);
-        return -1;
-    }
-    system_vma_set_name(g_backend.overlay_buf.map, g_backend.overlay_bda_bytes, "engine_gpu_math_overlay");
-    memset(g_backend.overlay_buf.map, 0, g_backend.overlay_bda_bytes);
-
+    // Bird's-eye overlay arena (32 MiB UMA / 64 MiB discrete) is allocated lazily by
+    // ensure_overlay_buffer() only when an overlay image or committed ortho layer is loaded.
     g_backend.gpu_hdr            = (GpuMathArchiveHeader *)g_backend.bda_buf.map;
     g_backend.gpu_tiles          = (EpackTileBlock *)((uint8_t *)g_backend.bda_buf.map + k_gmpack_header_bytes);
     g_backend.indirect_hdr       = (GpuMathIndirectBuffer *)g_backend.indirect_buf.map;
-    g_backend.overlay_gpu_pixels = (uint32_t *)g_backend.overlay_buf.map;
+    g_backend.overlay_gpu_pixels = nullptr;
 
     if (g_backend.zero_copy_uma && g_backend.bda_buf.map != nullptr) {
         (void)ring_register_uma_buffer(ring_get_context(), g_backend.bda_buf.map, g_backend.bda_bytes);
@@ -888,6 +913,65 @@ void backend_shutdown(VulkanContext *vk) {
     g_backend.pack_fd = -1;
 }
 
+void backend_claim_frame(VkSemaphore acquire, uint64_t signal_point) {
+    g_backend.acquire_sem   = acquire;
+    g_backend.cur_gpu_point = signal_point;
+    backend_gpu_survey_claim_frame(acquire, signal_point);
+}
+
+static void stamp_active_terrain_slots_gpu_point(void) {
+    if (g_backend.gpu_hdr == nullptr || g_backend.cur_gpu_point == 0ull) {
+        return;
+    }
+    const uint32_t slot_cap = backend_slot_cap();
+    const uint64_t pt       = g_backend.cur_gpu_point;
+    g_backend.slot_gpu_point[0] = pt;
+
+    const GpuMathArchiveHeader *hdr = g_backend.gpu_hdr;
+    if (g_backend.is_v2) {
+        const EpackV2Meta *meta = backend_epack_v2_meta_const(hdr);
+        uint32_t leaf_cnt = hdr->dir.active_leaf_count;
+        if (leaf_cnt > k_epack_v2_cut_cap) {
+            leaf_cnt = k_epack_v2_cut_cap;
+        }
+        for (uint32_t i = 0u; i < leaf_cnt; ++i) {
+            uint32_t nid = (i < k_gmpack_active_cut_cap)
+                ? hdr->dir.active_leaves[i]
+                : meta->active_leaves_hi[i - k_gmpack_active_cut_cap];
+            if (nid >= k_gmpack_node_count) {
+                continue;
+            }
+            uint32_t rgb_slot = hdr->nodes[nid].gpu_slot;
+            uint32_t dem_slot = hdr->nodes[nid].pad_tail;
+            if (rgb_slot < slot_cap) {
+                g_backend.slot_gpu_point[rgb_slot] = pt;
+            }
+            if (dem_slot < slot_cap) {
+                g_backend.slot_gpu_point[dem_slot] = pt;
+            }
+        }
+        return;
+    }
+
+    uint32_t leaf_cnt = hdr->dir.active_leaf_count;
+    if (leaf_cnt > k_gmpack_active_cut_cap) {
+        leaf_cnt = k_gmpack_active_cut_cap;
+    }
+    for (uint32_t i = 0u; i < leaf_cnt; ++i) {
+        uint32_t nid = hdr->dir.active_leaves[i];
+        for (uint32_t guard = 0u; guard < 8u && nid < k_gmpack_node_count; ++guard) {
+            const GpuMathQuadNode *n = &hdr->nodes[nid];
+            if (n->resident != 0u && n->gpu_slot < slot_cap) {
+                g_backend.slot_gpu_point[n->gpu_slot] = pt;
+            }
+            if (nid == 0u) {
+                break;
+            }
+            nid = n->parent_index;
+        }
+    }
+}
+
 bool backend_update_camera_zoom(float focus_x, float focus_y, float zoom) {
     if (g_backend.gpu_hdr == nullptr || g_backend.gpu_tiles == nullptr) {
         return false;
@@ -896,7 +980,7 @@ bool backend_update_camera_zoom(float focus_x, float focus_y, float zoom) {
         fabsf(focus_x - g_backend.last_focus_x) < 4.0f &&
         fabsf(focus_y - g_backend.last_focus_y) < 4.0f &&
         fabsf(zoom - g_backend.last_zoom) < 0.015f * fmaxf(zoom, 0.005f)) {
-        return false;
+        return backend_stream_pump_pending();
     }
     g_backend.last_focus_x = focus_x;
     g_backend.last_focus_y = focus_y;
@@ -916,7 +1000,9 @@ bool backend_update_camera_zoom(float focus_x, float focus_y, float zoom) {
                                         &newly_paged_mask);
     g_backend.dirty_slots_mask |= newly_paged_mask;
     if (cut_changed || newly_paged_mask != 0ull) {
-        backend_gpu_survey_rebuild_surfels();
+        if (!g_backend.is_v2) {
+            backend_gpu_survey_rebuild_surfels();
+        }
         return true;
     }
     return false;
@@ -926,6 +1012,10 @@ void backend_record_compute(VkCommandBuffer cmd, const TerrainCullParams *cull) 
     if (!g_backend.initialized) {
         return;
     }
+    if (g_backend.pending_needed_count > 0u) {
+        (void)backend_stream_pump_pending();
+    }
+    stamp_active_terrain_slots_gpu_point();
     backend_gpu_record_filter(cmd);
     if (cull != nullptr) {
         backend_gpu_record_cull(cmd, cull);

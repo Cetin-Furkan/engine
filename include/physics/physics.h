@@ -215,6 +215,39 @@ void avbd_step_soft_grid_2d(float          *io_x,
                             AvbdConstraint *opt_gpu_cons,
                             uint32_t       *opt_con_count);
 
+// Heterogeneous 3D volumetric soft-body tissue descriptor (rigid bones + firm muscle + soft flesh).
+typedef struct AvbdTissueNodeDesc {
+    float    pos[3];             // Current world position
+    float    vel[3];             // Current world velocity
+    float    anchor_target[3];   // Live world-space skeletal rest target
+    float    mass;               // <= 0.0f => kinematic rigid bone; > 0.0f => dynamic tissue mass
+    float    anchor_stiff;       // Regional Hookean anchor stiffness k (low = soft flesh, high = muscle/ligament)
+    float    compliance;         // Normalized softness [0 = rigid bone .. 1 = soft flesh]
+    uint32_t bone_anchor_idx;    // Optional rigid bone node index for unilateral clearance barrier (UINT32_MAX = none)
+    float    min_bone_clearance; // Minimum separation from bone_anchor_idx (> 0 enables unilateral bone barrier)
+} AvbdTissueNodeDesc;
+
+typedef struct AvbdTissueEdgeDesc {
+    uint32_t vert_a;
+    uint32_t vert_b;
+    float    rest_len;
+    float    stiff; // Regional Hookean coupling stiffness between tissue nodes
+} AvbdTissueEdgeDesc;
+
+// Builds a coupled heterogeneous 3D volumetric soft-body AVBD system into out_verts / out_cons:
+// rigid kinematic bones + per-region compliant Hookean anchors + neighbor tissue springs +
+// unilateral bone-core penetration barriers + optional unilateral floor plane.
+// Returns constraint count written to out_cons.
+uint32_t avbd_build_heterogeneous_soft_3d(const AvbdTissueNodeDesc *nodes,
+                                          uint32_t                  node_count,
+                                          const AvbdTissueEdgeDesc *edges,
+                                          uint32_t                  edge_count,
+                                          bool                      enable_floor,
+                                          float                     floor_z,
+                                          AvbdVertex               *out_verts,
+                                          AvbdConstraint           *out_cons,
+                                          uint32_t                  con_cap);
+
 [[nodiscard]] bool physics_self_check(void);
 
 // ----------------------------------------------------------------------------
@@ -224,6 +257,7 @@ void avbd_step_soft_grid_2d(float          *io_x,
 enum : uint32_t {
     PHYSICS_CHAN_3D_BODIES    = 0u,
     PHYSICS_CHAN_2D_SOFT_BASE = 1u,
+    PHYSICS_CHAN_3D_SOFT_BASE = 32u,
 };
 
 typedef struct PhysicsSolvedStep {

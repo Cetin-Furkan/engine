@@ -89,7 +89,7 @@ int pass_init(VulkanContext *vk) {
 
 enum : uint32_t { k_pool = 16u };
 static const VkDeviceSize k_pool_gran_discrete = 16ull * 1024ull * 1024ull;
-static const VkDeviceSize k_pool_gran_uma      =  4ull * 1024ull * 1024ull;
+static const VkDeviceSize k_pool_gran_uma      =  1ull * 1024ull * 1024ull;
 
 typedef struct PoolSlot {
     VkDeviceMemory memory;

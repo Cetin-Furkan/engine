@@ -59,6 +59,7 @@ static VulkanGfxLive    s_gfx;
 static bool             s_backend_ready        = false;
 static bool             s_backend_failed       = false;
 static bool             s_world_terrain_active = false;
+static bool             s_compute_ran_frame    = false;
 static uint32_t         s_contour_mode         = 0u;
 static uint32_t         s_last_width           = 1920u;
 static uint32_t         s_last_height          = 1080u;
@@ -73,8 +74,9 @@ static void terrain_release_backend(VulkanContext *vk) {
     if (s_backend_ready) {
         backend_shutdown(vk);
     }
-    s_backend_ready  = false;
-    s_backend_failed = false;
+    s_backend_ready     = false;
+    s_backend_failed    = false;
+    s_compute_ran_frame = false;
     if (vk != nullptr && vk->device != VK_NULL_HANDLE && s_layout != VK_NULL_HANDLE) {
         vkDestroyPipelineLayout(vk->device, s_layout, nullptr);
     }
@@ -220,6 +222,7 @@ void terrain_record_compute(VkCommandBuffer cmd, bool live) {
         .zoom           = view.zoom,
     };
     backend_record_compute(cmd, &cull);
+    s_compute_ran_frame = true;
 }
 
 void terrain_draw(VkCommandBuffer cmd,
@@ -266,8 +269,12 @@ void terrain_draw(VkCommandBuffer cmd,
     };
     view_push_fill(&push.view, k_mat_solid0);
 
-    // Ensure quadtree LOD cut is up to date if draw was invoked without a prior compute record
-    (void)backend_update_camera_zoom(push.view.cam_x, push.view.cam_y, push.view.zoom);
+    // Only update quadtree LOD cut here if draw was invoked without a prior compute record;
+    // otherwise terrain_cull.comp already compacted this frame's visible_nodes[] against it.
+    if (!s_compute_ran_frame) {
+        (void)backend_update_camera_zoom(push.view.cam_x, push.view.cam_y, push.view.zoom);
+    }
+    s_compute_ran_frame = false;
 
     uint32_t leaf_count = backend_active_leaf_count();
     if (leaf_count == 0u) {

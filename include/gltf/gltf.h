@@ -38,7 +38,13 @@ typedef struct GltfMaterial {
     float           occlusion_strength;
     float           alpha_cutoff;
     float           ior;
-    uint32_t        flags;              // PbrMaterialFlags
+    float           clearcoat;           // KHR_materials_clearcoat.clearcoatFactor [0..1]
+    float           clearcoat_roughness; // KHR_materials_clearcoat.clearcoatRoughnessFactor [0..1]
+    float           anisotropy;          // KHR_materials_anisotropy.anisotropyStrength [-1..1]
+    float           anisotropy_rotation; // KHR_materials_anisotropy.anisotropyRotation (radians)
+    float           sss_color[3];        // Subsurface scatter tint (linear RGB)
+    float           sss_strength;        // Subsurface scatter weight [0..1]
+    uint32_t        flags;               // PbrMaterialFlags
     GltfTextureInfo base_tex;
     GltfTextureInfo mr_tex;
     GltfTextureInfo normal_tex;
@@ -68,10 +74,27 @@ typedef struct GltfMesh {
     uint32_t prim_count;
 } GltfMesh;
 
+typedef enum : uint32_t {
+    GLTF_LIGHT_POINT       = 0u,
+    GLTF_LIGHT_SPOT        = 1u,
+    GLTF_LIGHT_DIRECTIONAL = 2u,
+} GltfLightKind;
+
+typedef struct GltfLight {
+    char          name[64];
+    GltfLightKind kind;
+    float         color[3];       // Linear RGB
+    float         intensity;      // Candela (point/spot) or lux (directional) per KHR_lights_punctual
+    float         range;          // Meters (0 = auto / infinite)
+    float         inner_cone_rad; // Spot inner half-angle (rad)
+    float         outer_cone_rad; // Spot outer half-angle (rad)
+} GltfLight;
+
 typedef struct GltfNode {
     char     name[64];
     int32_t  parent_index;   // -1 for scene roots
     int32_t  mesh_index;     // -1 for Blender Empty / pivot / collection root
+    int32_t  light_index;    // -1 if no KHR_lights_punctual light attached
     float    translation[3]; // Local translation (glTF space)
     float    rotation[4];    // Local unit quaternion (x, y, z, w)
     float    scale[3];       // Local scale (may have negative component for mirrored Blender objects)
@@ -92,6 +115,8 @@ typedef struct GltfAsset {
     uint32_t       material_count;
     GltfImage     *images;
     uint32_t       image_count;
+    GltfLight     *lights;
+    uint32_t       light_count;
     float          bounds_min[3]; // Whole-scene AABB in engine Z-up coordinates (1:1 meters)
     float          bounds_max[3];
 } GltfAsset;
@@ -101,6 +126,13 @@ void gltf_yup_to_zup_quat(float out_q[4]);
 
 // Generates smooth Lengyel/MikkTSpace-compatible orthogonalized tangents + bitangent sign (tw = +-1).
 void gltf_generate_tangents(ScenePbrCorner *corners, uint32_t corner_count);
+
+// Optional event-loop wait hook for headless Blender pidfd monitoring (e.g. io_uring
+// IORING_OP_POLL_ADD so Wayland pings & signals stay live while Blender exports).
+// Return 0 when pidfd is readable (exited), -ETIMEDOUT / -ECANCELED to terminate child,
+// or -ENOTSUP / -ENOSPC to fall back to monotonic poll(2).
+typedef int (*GltfWaitPidfdFn)(int pidfd, uint32_t timeout_ms, void *user);
+void gltf_blend_set_wait_hook(GltfWaitPidfdFn fn, void *user);
 
 // Exports a Blender .blend file into a deterministic mtime/size-keyed cached .glb via headless Blender.
 [[nodiscard]] int gltf_blend_export_to_glb(const char *blend_path, char *out_glb_path, size_t out_cap);

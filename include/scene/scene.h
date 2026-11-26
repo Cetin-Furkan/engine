@@ -17,6 +17,9 @@ enum : uint32_t {
     K_SCENE_MAX_MESHES        = 512u,
     K_SCENE_MAX_MESHLETS      = 16384u,
     K_SCENE_MAX_INSTANCES     = 512u,
+    K_SCENE_MAX_DEFORM_SLOTS  = 16u,
+    K_SCENE_DEFORM_MAX_NODES  = 24u,
+    K_SCENE_MAX_SKIN_BONES    = 16u,
     K_SCENE_INVALID_MESH      = 0xFFFFFFFFu,
 };
 
@@ -26,6 +29,8 @@ enum : uint32_t {
     SCENE_INST_FLAG_ALPHA_BLEND  = 1u << 2,
     SCENE_INST_FLAG_PBR          = 1u << 3,
     SCENE_INST_FLAG_FLIP_WINDING = 1u << 4,
+    SCENE_INST_FLAG_NO_GI_PROXY  = 1u << 5,
+    SCENE_INST_FLAG_SKINNED      = 1u << 6,
 };
 
 enum : uint16_t {
@@ -99,10 +104,69 @@ typedef struct SceneInstance {
     uint32_t flags;                // SCENE_INST_FLAG_*
     uint32_t entity_id;
     uint32_t pbr_mat_id;           // 0 = legacy vertex-color path; >0 = PbrMaterialGpu index
-    uint32_t pad1;
+    uint32_t deform_slot;          // 0 = rigid; 1..K_SCENE_MAX_DEFORM_SLOTS = GPU BDA soft-body field
 } SceneInstance;
 
 static_assert(sizeof(SceneInstance) == 96u, "SceneInstance must be 96 bytes");
+
+// 32-byte volumetric RBF soft-body control node uploaded per frame into SceneCullSlot.
+typedef struct SceneDeformNode {
+    alignas(16) float rest_pos[3]; // Control center in instance local space
+    float             inv_r2;      // 1 / (2 * sigma^2) Gaussian influence sharpness
+    float             disp[3];     // Live AVBD displacement (pos - rest) in instance local space
+    float             compliance;  // [0=rigid bone .. 1=soft flesh]
+} SceneDeformNode;
+
+static_assert(sizeof(SceneDeformNode) == 32u, "SceneDeformNode must be 32 bytes");
+
+// 832-byte (64B-aligned) per-instance soft-body RBF deformation field.
+typedef struct SceneDeformSlot {
+    alignas(64) uint32_t node_count;
+    float                max_disp;   // Conservative max |disp| in local units for meshlet culling
+    float                debug_heat; // [0..1] optional compliance heatmap visualization blend
+    uint32_t             pad0;
+    SceneDeformNode      nodes[K_SCENE_DEFORM_MAX_NODES];
+    uint32_t             pad_tail[12];
+} SceneDeformSlot;
+
+static_assert(sizeof(SceneDeformSlot) == 832u, "SceneDeformSlot must be 832 bytes");
+
+// 48-byte row-major 3x4 affine skinning delta matrix (live_bone * inverse(bind_bone)).
+typedef struct SceneSkinBone {
+    alignas(16) float r0[4];
+    float             r1[4];
+    float             r2[4];
+} SceneSkinBone;
+
+static_assert(sizeof(SceneSkinBone) == 48u, "SceneSkinBone must be 48 bytes");
+
+// 832-byte (64B-aligned) GPU bone palette uploaded per frame into SceneCullSlot.
+typedef struct SceneSkinPalette {
+    alignas(64) uint32_t bone_count;
+    float                max_joint_pad;
+    uint32_t             pad[14];
+    SceneSkinBone        bones[K_SCENE_MAX_SKIN_BONES];
+} SceneSkinPalette;
+
+static_assert(sizeof(SceneSkinPalette) == 832u, "SceneSkinPalette must be 832 bytes");
+
+// Pack 3-bone smooth linear-blend skinning indices + weights into ScenePackedVertex.pad0 (0 extra bytes).
+static inline uint32_t scene_pack_skin3(uint32_t b0, uint32_t b1, uint32_t b2,
+                                        float w0, float w1) {
+    if (w0 < 0.0f) w0 = 0.0f; else if (w0 > 1.0f) w0 = 1.0f;
+    if (w1 < 0.0f) w1 = 0.0f; else if (w1 > 1.0f - w0) w1 = 1.0f - w0;
+    uint32_t q0 = (uint32_t)(w0 * 255.0f + 0.5f);
+    uint32_t q1 = (uint32_t)(w1 * 255.0f + 0.5f);
+    if (q0 + q1 > 255u) {
+        q1 = 255u - q0;
+    }
+    return 0x80000000u |
+           (b0 & 0xFu) |
+           ((b1 & 0xFu) << 4u) |
+           ((b2 & 0xFu) << 8u) |
+           ((q0 & 0xFFu) << 12u) |
+           ((q1 & 0xFFu) << 20u);
+}
 
 // Legacy unindexed corner (compatible byte-for-byte with ObjCorner and MeshVertex).
 typedef struct SceneCorner {
@@ -225,6 +289,11 @@ SceneBarycentrics2D scene_eval_barycentrics_2d(const float clip0[4], const float
 [[nodiscard]] int scene_build_meshlets_pbr(const ScenePbrCorner *corners, uint32_t corner_count,
                                            bool has_uv, bool has_tangent,
                                            SceneMeshletBuild *out_build);
+[[nodiscard]] int scene_build_meshlets_indexed_skinned_pbr(
+    const ScenePbrCorner *verts, const uint32_t *skin_packed, uint32_t vert_count,
+    const uint32_t *indices, uint32_t index_count,
+    uint32_t meshlet_flags, bool has_uv, bool has_tangent,
+    SceneMeshletBuild *out_build);
 void scene_meshlet_build_free(SceneMeshletBuild *build);
 
 // ---------------------------------------------------------------------------
@@ -239,6 +308,21 @@ void scene_shutdown(VulkanContext *vk);
                                            float default_roughness);
 [[nodiscard]] uint32_t scene_register_mesh_pbr(const ScenePbrCorner *corners, uint32_t corner_count,
                                                bool has_uv, bool has_tangent);
+[[nodiscard]] uint32_t scene_register_mesh_prebaked(const SceneMeshlet *meshlets, uint32_t ml_cnt,
+                                                    const ScenePackedVertex *verts, uint32_t vx_cnt,
+                                                    const uint32_t *tris, uint32_t tr_cnt);
+[[nodiscard]] uint32_t scene_alloc_stream_slot(uint32_t max_meshlets,
+                                               uint32_t max_verts,
+                                               uint32_t max_tris);
+[[nodiscard]] bool scene_stream_slot_retired(uint32_t mesh_id);
+[[nodiscard]] int scene_upload_stream_slot(uint32_t mesh_id,
+                                           const SceneMeshlet *meshlets, uint32_t ml_cnt,
+                                           const ScenePackedVertex *verts, uint32_t vx_cnt,
+                                           const uint32_t *tris, uint32_t tr_cnt);
+void scene_set_mesh_proxy_shape(uint32_t mesh_id, uint32_t proxy_kind, const float params[3]);
+void scene_submit_gi_proxy(uint32_t proxy_kind, const float local_center[3],
+                           const float half_extents[3], const float world_m[12],
+                           uint32_t pbr_mat_id);
 [[nodiscard]] int scene_update_mesh(uint32_t mesh_id, const SceneCorner *corners,
                                     uint32_t corner_count, float default_roughness);
 [[nodiscard]] SceneSlabMark scene_slab_mark(void);
@@ -252,6 +336,14 @@ void scene_submit_instance(uint32_t mesh_id, const float world_m[12],
                            uint32_t mat_index, uint32_t flags, uint32_t entity_id);
 void scene_submit_instance_pbr(uint32_t mesh_id, const float world_m[12],
                                uint32_t pbr_mat_id, uint32_t flags, uint32_t entity_id);
+[[nodiscard]] uint32_t scene_submit_deform_field(const SceneDeformNode *nodes,
+                                                 uint32_t node_count,
+                                                 float debug_heat);
+void scene_submit_skin_palette(const float bone_matrices[][12], uint32_t bone_count,
+                               float max_joint_pad);
+void scene_submit_instance_pbr_deform(uint32_t mesh_id, const float world_m[12],
+                                      uint32_t pbr_mat_id, uint32_t flags,
+                                      uint32_t entity_id, uint32_t deform_slot);
 
 void scene_prepare_draw(VkCommandBuffer cmd, uint32_t width, uint32_t height);
 void scene_draw_shadow(VkCommandBuffer cmd, const float light_clip_vp[16]);

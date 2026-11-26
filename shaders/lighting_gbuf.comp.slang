@@ -106,11 +106,26 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
             LightingProxyGpu pr = proxies[i];
             float  r  = proxy_bound_radius(pr);
             float3 vc = view_of(pr.center, q, cam);
-            float  w_c = (sb.persp > 1.0e-7) ? max(1.0 - vc.z * sb.persp, 0.08) : 1.0;
-            float2 pc_proj = vc.xy / w_c;
-            float  r_proj  = r / max(w_c - r * sb.persp, 0.08);
-            if (pc_proj.x + r_proj >= vmin.x && pc_proj.x - r_proj <= vmax.x &&
-                pc_proj.y + r_proj >= vmin.y && pc_proj.y - r_proj <= vmax.y) {
+            bool in_tile = false;
+            if (sb.persp > 1.0e-7) {
+                float w_far  = 1.0 - (vc.z - r) * sb.persp;
+                float w_near = 1.0 - (vc.z + r) * sb.persp;
+                if (w_far > 0.01) {
+                    if (w_near <= 0.08) {
+                        in_tile = true;
+                    } else {
+                        float  w_c     = max(1.0 - vc.z * sb.persp, 0.08);
+                        float2 pc_proj = vc.xy / w_c;
+                        float2 r_proj  = (float2(r) + abs(pc_proj) * (r * sb.persp)) / w_near;
+                        in_tile = (pc_proj.x + r_proj.x >= vmin.x && pc_proj.x - r_proj.x <= vmax.x &&
+                                   pc_proj.y + r_proj.y >= vmin.y && pc_proj.y - r_proj.y <= vmax.y);
+                    }
+                }
+            } else {
+                in_tile = (vc.x + r >= vmin.x && vc.x - r <= vmax.x &&
+                           vc.y + r >= vmin.y && vc.y - r <= vmax.y);
+            }
+            if (in_tile) {
                 uint slot = 0u;
                 InterlockedAdd(s_tile_proxy_cnt, 1u, slot);
                 if (slot < 32u) {
@@ -278,7 +293,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
         float3 view_nrm  = normalize(view_rotate(q, best_wnrm));
         float  sun_vis   = best_is_terrain
                          ? 1.0
-                         : lighting_sample_shadow_1tap(sb, g_shadow_map, world_pos, best_wnrm);
+                         : lighting_sample_shadow_1tap_bda(pc.env_bda, g_shadow_map, world_pos, best_wnrm);
         float3 rad       = lighting_eval_direct_radiance_fast(
             hdr, sb, world_pos, best_wnrm, best_alb, best_emi, sun_vis, best_is_terrain);
 

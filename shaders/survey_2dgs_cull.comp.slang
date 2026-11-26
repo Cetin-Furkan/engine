@@ -79,7 +79,7 @@ bool surfel_visible(TerrainSurfel2DGSGpu s) {
     float  wz   = (s.elev_m - pc.elev_base_m) * pc.vertical_scale;
     float3 vpos = view_of(float3(s.center_x, s.center_y, wz), q, cam);
     float4 ndc  = view_ndc(vpos, pc.zoom, pc.width, pc.height, 0.0);
-    float  ndc_z = 0.5 - vpos.z / 65536.0;
+    float  ndc_z = 0.5 + (vpos.z + 0.45) / 65536.0;
 
     float rx_ndc = (max_r * pc.zoom) / max(float(pc.width) * 0.5, 1.0);
     float ry_ndc = (max_r * pc.zoom) / max(float(pc.height) * 0.5, 1.0);

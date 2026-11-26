@@ -216,32 +216,83 @@ static bool node_in_needed_list(uint32_t node_idx, const uint32_t *needed, uint3
     return false;
 }
 
+static uint64_t pager_gpu_done_point(void) {
+    if (g_backend.vk == nullptr || g_backend.vk->device == VK_NULL_HANDLE ||
+        g_backend.acquire_sem == VK_NULL_HANDLE) {
+        return UINT64_MAX;
+    }
+    uint64_t done = 0ull;
+    if (vkGetSemaphoreCounterValue(g_backend.vk->device, g_backend.acquire_sem, &done) != VK_SUCCESS) {
+        return 0ull;
+    }
+    return done;
+}
+
+static bool slot_bound_in_active_v2_cut(const GpuMathArchiveHeader *hdr, uint32_t slot) {
+    if (!g_backend.is_v2 || hdr == nullptr) {
+        return false;
+    }
+    const EpackV2Meta *meta = backend_epack_v2_meta_const(hdr);
+    uint32_t leaf_cnt = hdr->dir.active_leaf_count;
+    if (leaf_cnt > k_epack_v2_cut_cap) {
+        leaf_cnt = k_epack_v2_cut_cap;
+    }
+    for (uint32_t i = 0u; i < leaf_cnt; ++i) {
+        uint32_t nid = (i < k_gmpack_active_cut_cap)
+            ? hdr->dir.active_leaves[i]
+            : meta->active_leaves_hi[i - k_gmpack_active_cut_cap];
+        if (nid >= k_gmpack_node_count) {
+            continue;
+        }
+        const GpuMathQuadNode *gn = &hdr->nodes[nid];
+        if ((uint32_t)gn->gpu_slot == slot || (uint32_t)gn->pad_tail == slot) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static int allocate_gpu_tile_slot(GpuMathArchiveHeader *hdr,
                                   EpackTileBlock       *gpu_tile_pool,
                                   uint32_t              node_idx,
                                   const uint32_t       *needed,
-                                  uint32_t              needed_count) {
+                                  uint32_t              needed_count,
+                                  bool                 *out_evicted) {
     const uint32_t slot_cap = backend_slot_cap();
+    const uint64_t gpu_done = pager_gpu_done_point();
     if (!g_backend.is_v2 && slot_cap >= k_gmpack_node_count && node_idx < slot_cap &&
         g_backend.slot_inflight[node_idx] == 0u &&
+        g_backend.slot_gpu_point[node_idx] <= gpu_done &&
         (g_backend.slot_to_node[node_idx] == UINT32_MAX || g_backend.slot_to_node[node_idx] == node_idx)) {
         return (int)node_idx;
     }
-    // 1. Prefer an unoccupied GPU slot in [1 .. slot_cap - 1]
+    // 1. Prefer an unoccupied, GPU-retired slot in [1 .. slot_cap - 1]
     for (uint32_t s = 1u; s < slot_cap; ++s) {
-        if (g_backend.slot_to_node[s] == UINT32_MAX && g_backend.slot_inflight[s] == 0u) {
+        if (g_backend.slot_to_node[s] == UINT32_MAX &&
+            g_backend.slot_inflight[s] == 0u &&
+            g_backend.slot_gpu_point[s] <= gpu_done) {
             return (int)s;
         }
     }
-    // 2. Evict the least-recently-used non-inflight slot outside the current needed list
-    uint32_t best_slot = 0u;
-    uint32_t best_lru  = UINT32_MAX;
+    // 2. Evict the least-recently-used GPU-retired, non-inflight slot outside the needed list.
+    //    On v2 maps, strongly prefer slots not currently bound as an active leaf's DEM/RGB tile.
+    uint32_t best_slot        = 0u;
+    uint32_t best_lru         = UINT32_MAX;
+    uint32_t fallback_slot    = 0u;
+    uint32_t fallback_lru     = UINT32_MAX;
     for (uint32_t s = 1u; s < slot_cap; ++s) {
-        if (g_backend.slot_inflight[s] != 0u) {
+        if (g_backend.slot_inflight[s] != 0u || g_backend.slot_gpu_point[s] > gpu_done) {
             continue;
         }
         uint32_t occupant = g_backend.slot_to_node[s];
         if (node_in_needed_list(occupant, needed, needed_count)) {
+            continue;
+        }
+        if (g_backend.is_v2 && slot_bound_in_active_v2_cut(hdr, s)) {
+            if (g_backend.slot_lru_clock[s] < fallback_lru) {
+                fallback_lru  = g_backend.slot_lru_clock[s];
+                fallback_slot = s;
+            }
             continue;
         }
         if (g_backend.slot_lru_clock[s] < best_lru) {
@@ -250,7 +301,13 @@ static int allocate_gpu_tile_slot(GpuMathArchiveHeader *hdr,
         }
     }
     if (best_slot == 0u) {
+        best_slot = fallback_slot;
+    }
+    if (best_slot == 0u) {
         return -1;
+    }
+    if (out_evicted != nullptr) {
+        *out_evicted = true;
     }
     uint32_t evicted_idx = g_backend.slot_to_node[best_slot];
     if (g_backend.is_v2) {
@@ -572,6 +629,7 @@ static uint32_t submit_async_needed_tiles(const char           *epack_path,
     const uint32_t node_cap       = pager_node_cap();
     uint32_t       queued_async   = 0u;
     uint32_t       instant_cached = 0u;
+    bool           evicted_any    = false;
 
     uint32_t clamp_n = needed_count > k_gmpack_gpu_slot_cap ? k_gmpack_gpu_slot_cap : needed_count;
     uint32_t local_needed[k_gmpack_gpu_slot_cap];
@@ -597,8 +655,11 @@ static uint32_t submit_async_needed_tiles(const char           *epack_path,
             g_backend.fused_cache[node_idx] != nullptr) {
             int slot = (node_idx == 0u)
                 ? 0
-                : allocate_gpu_tile_slot(hdr, gpu_tile_pool, node_idx, local_needed, clamp_n);
+                : allocate_gpu_tile_slot(hdr, gpu_tile_pool, node_idx, local_needed, clamp_n, &evicted_any);
             if (slot < 0) {
+                if (rem_needed < k_gmpack_gpu_slot_cap) {
+                    g_backend.pending_needed[rem_needed++] = node_idx;
+                }
                 continue;
             }
             GpuMathStreamCell tmp_cell;
@@ -640,7 +701,7 @@ static uint32_t submit_async_needed_tiles(const char           *epack_path,
 
         int slot = (node_idx == 0u)
             ? 0
-            : allocate_gpu_tile_slot(hdr, gpu_tile_pool, node_idx, local_needed, clamp_n);
+            : allocate_gpu_tile_slot(hdr, gpu_tile_pool, node_idx, local_needed, clamp_n, &evicted_any);
         if (slot < 0) {
             if (rem_needed < k_gmpack_gpu_slot_cap) {
                 g_backend.pending_needed[rem_needed++] = node_idx;
@@ -674,6 +735,15 @@ static uint32_t submit_async_needed_tiles(const char           *epack_path,
     }
     g_backend.pending_needed_count = rem_needed;
 
+    // On v2 maps, unbind any evicted slots from active leaves BEFORE submitting zero-copy DMA
+    // so the next frame falls back cleanly to a resident ancestor rather than reading mid-DMA bytes.
+    if (evicted_any || instant_cached > 0u) {
+        if (g_backend.is_v2) {
+            backend_stream_refresh_v2_leaf_bindings(hdr);
+        }
+        refresh_resident_tile_count(hdr);
+    }
+
     if (queued_async > 0u) {
         unsigned to_submit = ring_submit(ring);
         if (to_submit > 0u) {
@@ -683,13 +753,23 @@ static uint32_t submit_async_needed_tiles(const char           *epack_path,
         }
     }
 
-    if (instant_cached > 0u) {
-        if (g_backend.is_v2) {
-            backend_stream_refresh_v2_leaf_bindings(hdr);
-        }
-        refresh_resident_tile_count(hdr);
-    }
     return queued_async + instant_cached;
+}
+
+bool backend_stream_pump_pending(void) {
+    if (!g_backend.initialized || g_backend.pending_needed_count == 0u ||
+        g_backend.gpu_hdr == nullptr || g_backend.gpu_tiles == nullptr) {
+        return false;
+    }
+    uint64_t dirty_mask = 0ull;
+    uint32_t moved = submit_async_needed_tiles(g_backend.epack_path,
+                                               g_backend.gpu_hdr,
+                                               g_backend.gpu_tiles,
+                                               g_backend.pending_needed,
+                                               g_backend.pending_needed_count,
+                                               &dirty_mask);
+    g_backend.dirty_slots_mask |= dirty_mask;
+    return moved > 0u;
 }
 
 bool backend_on_cqe(const struct io_uring_cqe *cqe) {
@@ -936,7 +1016,7 @@ int backend_stream_page_ssd_tiles(const char           *epack_path,
 
             int slot = (node_idx == 0u)
                 ? 0
-                : allocate_gpu_tile_slot(hdr, gpu_tile_pool, node_idx, needed_nodes, clamp_n);
+                : allocate_gpu_tile_slot(hdr, gpu_tile_pool, node_idx, needed_nodes, clamp_n, nullptr);
             if (slot < 0) {
                 continue;
             }

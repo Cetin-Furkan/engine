@@ -106,4 +106,22 @@ void absorb_side_cqes(RingContext *ring, WaylandContext *wl, VulkanContext *vk,
             }
         }
     }
+    if (wl->noted_hstream_mask != 0u) {
+        uint8_t hmask = wl->noted_hstream_mask;
+        wl->noted_hstream_mask = 0u;
+        while (hmask != 0u) {
+            uint32_t idx = (uint32_t)__builtin_ctz((unsigned)hmask);
+            hmask &= (uint8_t)(hmask - 1u);
+            struct io_uring_cqe synth = {
+                .user_data = ENG_UD_HSTREAM_BASE + (uint64_t)idx,
+                .res       = wl->noted_hstream_res[idx],
+                .flags     = 0u,
+            };
+            wl->noted_hstream_res[idx] = 0;
+            if (engine_app() != nullptr && engine_app()->on_cqe != nullptr &&
+                engine_app()->on_cqe(&synth)) {
+                frame_note_picture();
+            }
+        }
+    }
 }

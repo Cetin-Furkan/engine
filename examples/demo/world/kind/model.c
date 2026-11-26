@@ -1,5 +1,6 @@
 #include "world/world_int.h"
 #include "gltf/gltf.h"
+#include "lighting/lighting.h"
 #include "scene/scene.h"
 #include "texture/texture.h"
 #include <math.h>
@@ -32,8 +33,6 @@ static ModelNodeRec  s_nodes[k_model_node_cap];
 static uint32_t      s_node_count = 0u;
 static ModelPrimSlot s_prims[k_model_prim_cap];
 static uint32_t      s_prim_count = 0u;
-static SceneSlabMark s_slab_mark  = {0};
-static bool          s_has_mark   = false;
 static const WorldOps s_ops;
 
 static bool ray_aabb_hit(const CameraRay *ray, const EcsAabb *box, float *out_t) {
@@ -153,11 +152,6 @@ static const WorldOps s_ops = {
 };
 
 void model_kind_reset(void) {
-    if (s_has_mark) {
-        scene_slab_restore(s_slab_mark);
-        texture_reset_scene_assets();
-        s_has_mark = false;
-    }
     memset(s_nodes, 0, sizeof s_nodes);
     memset(s_prims, 0, sizeof s_prims);
     s_node_count = 0u;
@@ -209,10 +203,7 @@ bool model_kind_spawn(const char *path, Coord at, float scale, bool auto_fit) {
         return false;
     }
 
-    if (!s_has_mark) {
-        s_slab_mark = scene_slab_mark();
-        s_has_mark  = true;
-    }
+    world_scene_assets_acquire_mark();
     (void)texture_ensure_ready();
 
     // 1. Deduplicated texture upload cache per (image_index, srgb)
@@ -241,6 +232,10 @@ bool model_kind_spawn(const char *path, Coord at, float scale, bool auto_fit) {
         gpu.alpha_cutoff       = gm->alpha_cutoff;
         gpu.ior                = gm->ior;
         gpu.flags              = gm->flags;
+        gpu.coat_aniso_packed  = texture_pbr_pack_coat_aniso(
+            gm->clearcoat, gm->clearcoat_roughness, gm->anisotropy, gm->anisotropy_rotation);
+        gpu.sss_packed         = texture_pbr_pack_sss(
+            gm->sss_color[0], gm->sss_color[1], gm->sss_color[2], gm->sss_strength);
 
         if (gm->base_tex.image_index >= 0) {
             gpu.tex_base  = upload_gltf_image_cached(&asset, gm->base_tex.image_index, true, tex_srgb, tex_lin);
@@ -349,9 +344,43 @@ bool model_kind_spawn(const char *path, Coord at, float scale, bool auto_fit) {
         }
     }
 
-    uint32_t spawned_nodes = 0u;
+    uint32_t spawned_nodes  = 0u;
+    uint32_t spawned_lights = 0u;
     for (uint32_t i = 0u; i < asset.node_count && s_node_count < k_model_node_cap; ++i) {
         const GltfNode *gn = &asset.nodes[i];
+        const bool has_mesh  = (gn->mesh_index >= 0 && (uint32_t)gn->mesh_index < asset.mesh_count);
+        const bool has_light = (gn->light_index >= 0 && (uint32_t)gn->light_index < asset.light_count);
+
+        if (!has_mesh && has_light) {
+            const GltfLight *gl = &asset.lights[gn->light_index];
+            uint32_t lkind = LIGHTING_LIGHT_POINT;
+            float    lint  = fmaxf(0.5f, fminf(gl->intensity * 0.28f, 45.0f));
+            float    lrng  = gl->range > 0.0f ? gl->range : fmaxf(4.0f, fminf(sqrtf(lint * 25.0f), 18.0f));
+            if (gl->kind == GLTF_LIGHT_SPOT) {
+                lkind = LIGHTING_LIGHT_SPOT;
+            } else if (gl->kind == GLTF_LIGHT_DIRECTIONAL) {
+                lkind = LIGHTING_LIGHT_DIRECTIONAL;
+                lint  = fmaxf(0.2f, fminf(gl->intensity * 0.35f, 6.0f));
+                lrng  = 100.0f;
+            }
+            const char *lname = gn->name[0] != '\0' ? gn->name : gl->name;
+            int ltidx = light_kind_spawn_node(lname, lkind, gl->color, lint, lrng,
+                                              gl->inner_cone_rad, gl->outer_cone_rad, 0.14f);
+            if (ltidx >= 0) {
+                WorldObj *lwo = table_at(ltidx);
+                EcsEntity lent = lwo != nullptr ? lwo->entity : ECS_NULL_ENTITY;
+                if (node_ents != nullptr) {
+                    node_ents[i] = lent;
+                }
+                if (lent != ECS_NULL_ENTITY) {
+                    ecs_set_local_trs(ecs, lent, gn->translation, gn->rotation, gn->scale);
+                }
+                spawned_lights++;
+                spawned_nodes++;
+            }
+            continue;
+        }
+
         ModelNodeRec *nrec = &s_nodes[s_node_count++];
         *nrec = (ModelNodeRec){
             .used       = true,
@@ -365,7 +394,7 @@ bool model_kind_spawn(const char *path, Coord at, float scale, bool auto_fit) {
         float lmax[3] = { -1.0e30f, -1.0e30f, -1.0e30f };
         bool  have_b  = false;
 
-        if (gn->mesh_index >= 0 && (uint32_t)gn->mesh_index < asset.mesh_count) {
+        if (has_mesh) {
             const GltfMesh *mesh = &asset.meshes[gn->mesh_index];
             for (uint32_t p = 0u; p < mesh->prim_count && s_prim_count < k_model_prim_cap; ++p) {
                 uint32_t pid = mesh->first_prim + p;
@@ -407,14 +436,32 @@ bool model_kind_spawn(const char *path, Coord at, float scale, bool auto_fit) {
                 ecs->kind[d] = (uint8_t)(nrec->prim_count > 0u ? ECS_KIND_MESH : ECS_KIND_EMPTY);
             }
             ecs_set_local_trs(ecs, ent, gn->translation, gn->rotation, gn->scale);
-            float ext[3] = { 0.25f, 0.25f, 0.25f };
             if (have_b) {
-                ext[0] = fmaxf(0.5f * (lmax[0] - lmin[0]), 0.05f);
-                ext[1] = fmaxf(0.5f * (lmax[1] - lmin[1]), 0.05f);
-                ext[2] = fmaxf(0.5f * (lmax[2] - lmin[2]), 0.05f);
+                ecs_set_local_bounds_box(ecs, ent, lmin, lmax);
+            } else {
+                const float ext[3] = { 0.25f, 0.25f, 0.25f };
+                float rad = sqrtf(ext[0]*ext[0] + ext[1]*ext[1] + ext[2]*ext[2]);
+                ecs_set_local_bounds(ecs, ent, ext, rad);
             }
-            float rad = sqrtf(ext[0]*ext[0] + ext[1]*ext[1] + ext[2]*ext[2]);
-            ecs_set_local_bounds(ecs, ent, ext, rad);
+
+            if (has_light) {
+                const GltfLight *gl = &asset.lights[gn->light_index];
+                uint32_t lkind = (gl->kind == GLTF_LIGHT_SPOT) ? LIGHTING_LIGHT_SPOT
+                    : ((gl->kind == GLTF_LIGHT_DIRECTIONAL) ? LIGHTING_LIGHT_DIRECTIONAL : LIGHTING_LIGHT_POINT);
+                float lint = (lkind == LIGHTING_LIGHT_DIRECTIONAL)
+                    ? fmaxf(0.2f, fminf(gl->intensity * 0.35f, 6.0f))
+                    : fmaxf(0.5f, fminf(gl->intensity * 0.28f, 45.0f));
+                float lrng = gl->range > 0.0f ? gl->range : fmaxf(4.0f, fminf(sqrtf(lint * 25.0f), 18.0f));
+                int ltidx = light_kind_spawn_node(gl->name, lkind, gl->color, lint, lrng,
+                                                  gl->inner_cone_rad, gl->outer_cone_rad, 0.14f);
+                if (ltidx >= 0) {
+                    WorldObj *lwo = table_at(ltidx);
+                    if (lwo != nullptr && lwo->entity != ECS_NULL_ENTITY) {
+                        (void)ecs_set_parent(ecs, lwo->entity, ent, false);
+                    }
+                    spawned_lights++;
+                }
+            }
         }
         spawned_nodes++;
     }
@@ -444,11 +491,11 @@ bool model_kind_spawn(const char *path, Coord at, float scale, bool auto_fit) {
 
     TextureBenchStats tstat = {0};
     texture_get_stats(&tstat);
-    printf("[Model] Loaded '%s'%s: %u nodes (%u hierarchy links), %u prims, %u tris, %u PBR mats, %u bindless textures (scale=%.1f)\n",
+    printf("[Model] Loaded '%s'%s: %u nodes (%u hierarchy links), %u prims, %u tris, %u PBR mats, %u lights, %u bindless textures (scale=%.1f)\n",
            path,
            asset.from_blend ? " [Blender .blend -> cached GLB]" : "",
            spawned_nodes, hier_links, asset.prim_count, total_tris,
-           asset.material_count, tstat.texture_count, (double)root_s);
+           asset.material_count, spawned_lights, tstat.texture_count, (double)root_s);
     fflush(stdout);
 
     free(node_ents);

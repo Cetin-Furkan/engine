@@ -10,7 +10,7 @@
 // - Automatic minimal Vulkan 1.4 Synchronization2 barrier batching (RAW/WAW/WAR)
 // - Zero redundant barriers across consecutive read-only passes (RAR merge)
 // - Automatic VK_KHR_unified_image_layouts & skipped-producer UNDEFINED safety
-// - Double-buffered hardware VkQueryPool per-pass timestamps + debug labels
+// - Timeline-synchronized quad-buffered hardware VkQueryPool per-pass timestamps + debug labels
 // ============================================================================
 
 enum : uint32_t {
@@ -74,6 +74,7 @@ typedef struct RgResourceState {
     VkAccessFlags2        write_access;
     VkPipelineStageFlags2 read_stages;
     VkPipelineStageFlags2 visible_stages;
+    VkAccessFlags2        visible_access;
     bool                  dirty_write;
     bool                  has_readers;
 } RgResourceState;
@@ -97,6 +98,8 @@ typedef struct RgGraph {
     uint32_t        recorded_ts;
     uint32_t        frame_slot;
     bool            slot_reset_done;
+    bool            ts_skip;
+    bool            external_ts_open;
 } RgGraph;
 
 typedef struct RgBarrierBatch {
@@ -122,6 +125,10 @@ typedef struct RgProfileSnapshot {
 // Lifecycle for per-pass hardware timestamp profiler & debug labels.
 void rg_init(VulkanContext *vk);
 void rg_shutdown(VulkanContext *vk);
+// Binds the frame's timeline semaphore & signal point so query slots are never
+// host-reset or reused until GPU retirement is proven via vkGetSemaphoreCounterValue.
+void rg_claim_frame(VkSemaphore acquire, uint64_t signal_point);
+void rg_abort_frame(uint64_t signal_point);
 
 // Pure C23 per-frame graph construction (zero heap allocations).
 void rg_begin_frame(RgGraph *g, uint32_t frame_slot);

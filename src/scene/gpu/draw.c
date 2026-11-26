@@ -9,20 +9,22 @@ void scene_begin_frame(uint32_t width, uint32_t height, const SceneViewParams *v
     (void)height;
     g_scene.prepared_this_frame = false;
     if (!g_scene.ready || view == nullptr) {
-        g_scene.cur_instances   = 0u;
-        g_scene.cur_work_items  = 0u;
-        g_scene.cur_blend_items = 0u;
-        g_scene.blend_entry_cnt = 0u;
-        g_scene.any_two_sided   = false;
+        g_scene.cur_instances    = 0u;
+        g_scene.cur_work_items   = 0u;
+        g_scene.cur_blend_items  = 0u;
+        g_scene.cur_deform_slots = 0u;
+        g_scene.blend_entry_cnt  = 0u;
+        g_scene.any_two_sided    = false;
         return;
     }
-    g_scene.frame_slot      = (uint32_t)(g_scene.frame_counter % K_SCENE_CULL_RING_SLOTS);
-    g_scene.cur_instances   = 0u;
-    g_scene.cur_work_items  = 0u;
-    g_scene.cur_blend_items = 0u;
-    g_scene.blend_entry_cnt = 0u;
-    g_scene.any_two_sided   = false;
-    g_scene.cur_view        = *view;
+    g_scene.frame_slot       = (uint32_t)(g_scene.frame_counter % K_SCENE_CULL_RING_SLOTS);
+    g_scene.cur_instances    = 0u;
+    g_scene.cur_work_items   = 0u;
+    g_scene.cur_blend_items  = 0u;
+    g_scene.cur_deform_slots = 0u;
+    g_scene.blend_entry_cnt  = 0u;
+    g_scene.any_two_sided    = false;
+    g_scene.cur_view         = *view;
 }
 
 static float mat3x4_spectral_bound(const float m[12]) {
@@ -58,14 +60,267 @@ static float point_view_z(const SceneViewParams *v, float wx, float wy, float wz
     return rz + v->qw * tz + (v->qx * ty - v->qy * tx);
 }
 
+static void mat3_to_quat_unit(const float m[9], float out_q[4]) {
+    const float tr = m[0] + m[4] + m[8];
+    if (tr > 0.0f) {
+        const float s = sqrtf(tr + 1.0f) * 2.0f;
+        out_q[3] = 0.25f * s;
+        out_q[0] = (m[7] - m[5]) / s;
+        out_q[1] = (m[2] - m[6]) / s;
+        out_q[2] = (m[3] - m[1]) / s;
+    } else if (m[0] > m[4] && m[0] > m[8]) {
+        const float s = sqrtf(fmaxf(1.0f + m[0] - m[4] - m[8], 1.0e-12f)) * 2.0f;
+        out_q[3] = (m[7] - m[5]) / s;
+        out_q[0] = 0.25f * s;
+        out_q[1] = (m[1] + m[3]) / s;
+        out_q[2] = (m[2] + m[6]) / s;
+    } else if (m[4] > m[8]) {
+        const float s = sqrtf(fmaxf(1.0f + m[4] - m[0] - m[8], 1.0e-12f)) * 2.0f;
+        out_q[3] = (m[2] - m[6]) / s;
+        out_q[0] = (m[1] + m[3]) / s;
+        out_q[1] = 0.25f * s;
+        out_q[2] = (m[5] + m[7]) / s;
+    } else {
+        const float s = sqrtf(fmaxf(1.0f + m[8] - m[0] - m[4], 1.0e-12f)) * 2.0f;
+        out_q[3] = (m[3] - m[1]) / s;
+        out_q[0] = (m[2] + m[6]) / s;
+        out_q[1] = (m[5] + m[7]) / s;
+        out_q[2] = 0.25f * s;
+    }
+    const float n2 = out_q[0] * out_q[0] + out_q[1] * out_q[1] +
+                     out_q[2] * out_q[2] + out_q[3] * out_q[3];
+    if (n2 > 1.0e-12f) {
+        const float inv = 1.0f / sqrtf(n2);
+        out_q[0] *= inv;
+        out_q[1] *= inv;
+        out_q[2] *= inv;
+        out_q[3] *= inv;
+    } else {
+        out_q[0] = 0.0f;
+        out_q[1] = 0.0f;
+        out_q[2] = 0.0f;
+        out_q[3] = 1.0f;
+    }
+}
+
+// 6-sweep Cyclic Jacobi eigendecomposition of 3x3 symmetric positive-semidefinite matrix S = B*B^T.
+// Recovers exact world-space principal axes (V in SO(3)) and semi-axes (sqrt(lambda)) for any
+// rotated, scaled, mirrored, or squash-and-stretch deformed ellipsoid with zero AABB inflation.
+static void sym3_jacobi_eigen(float s[3][3], float v[9], float out_eval[3]) {
+    v[0] = 1.0f; v[1] = 0.0f; v[2] = 0.0f;
+    v[3] = 0.0f; v[4] = 1.0f; v[5] = 0.0f;
+    v[6] = 0.0f; v[7] = 0.0f; v[8] = 1.0f;
+
+    static const int k_pairs[3][2] = { { 0, 1 }, { 0, 2 }, { 1, 2 } };
+    for (int sweep = 0; sweep < 6; ++sweep) {
+        for (int k = 0; k < 3; ++k) {
+            const int p = k_pairs[k][0];
+            const int q = k_pairs[k][1];
+            const float spq = s[p][q];
+            const float thresh = 1.0e-7f * (fabsf(s[p][p]) + fabsf(s[q][q]) + 1.0e-7f);
+            if (fabsf(spq) <= thresh) {
+                continue;
+            }
+            const float tau = (s[q][q] - s[p][p]) / (2.0f * spq);
+            const float t   = (tau >= 0.0f)
+                ? (1.0f / (tau + sqrtf(1.0f + tau * tau)))
+                : (-1.0f / (-tau + sqrtf(1.0f + tau * tau)));
+            const float c = 1.0f / sqrtf(1.0f + t * t);
+            const float sn = t * c;
+
+            const float spp = s[p][p];
+            const float sqq = s[q][q];
+            s[p][p] = spp - t * spq;
+            s[q][q] = sqq + t * spq;
+            s[p][q] = 0.0f;
+            s[q][p] = 0.0f;
+
+            const int r = 3 - p - q;
+            const float srp = s[r][p];
+            const float srq = s[r][q];
+            s[r][p] = s[p][r] = c * srp - sn * srq;
+            s[r][q] = s[q][r] = sn * srp + c * srq;
+
+            for (int row = 0; row < 3; ++row) {
+                const float vp = v[row * 3 + p];
+                const float vq = v[row * 3 + q];
+                v[row * 3 + p] = c * vp - sn * vq;
+                v[row * 3 + q] = sn * vp + c * vq;
+            }
+        }
+    }
+    out_eval[0] = s[0][0];
+    out_eval[1] = s[1][1];
+    out_eval[2] = s[2][2];
+}
+
+// Extracts an exact right-handed orthonormal frame R in SO(3) (preserving local +Y symmetry axis)
+// and per-axis column scale norms (s0, s1, s2) from effective 3x3 world linear matrix A.
+static void extract_axis_frame_y(const float a[9], float out_q[4], float out_s[3]) {
+    const float c0[3] = { a[0], a[3], a[6] };
+    const float c1[3] = { a[1], a[4], a[7] };
+    const float c2[3] = { a[2], a[5], a[8] };
+    const float s0 = sqrtf(c0[0] * c0[0] + c0[1] * c0[1] + c0[2] * c0[2]);
+    const float s1 = sqrtf(c1[0] * c1[0] + c1[1] * c1[1] + c1[2] * c1[2]);
+    const float s2 = sqrtf(c2[0] * c2[0] + c2[1] * c2[1] + c2[2] * c2[2]);
+    out_s[0] = s0;
+    out_s[1] = s1;
+    out_s[2] = s2;
+
+    float u1[3] = { 0.0f, 1.0f, 0.0f };
+    if (s1 > 1.0e-6f) {
+        u1[0] = c1[0] / s1;
+        u1[1] = c1[1] / s1;
+        u1[2] = c1[2] / s1;
+    }
+
+    float u0[3];
+    if (s0 > 1.0e-6f) {
+        const float dot01 = c0[0] * u1[0] + c0[1] * u1[1] + c0[2] * u1[2];
+        u0[0] = c0[0] - dot01 * u1[0];
+        u0[1] = c0[1] - dot01 * u1[1];
+        u0[2] = c0[2] - dot01 * u1[2];
+    } else {
+        u0[0] = fabsf(u1[0]) < 0.9f ? 1.0f : 0.0f;
+        u0[1] = 0.0f;
+        u0[2] = fabsf(u1[0]) < 0.9f ? 0.0f : 1.0f;
+        const float dot01 = u0[0] * u1[0] + u0[1] * u1[1] + u0[2] * u1[2];
+        u0[0] -= dot01 * u1[0];
+        u0[1] -= dot01 * u1[1];
+        u0[2] -= dot01 * u1[2];
+    }
+    const float u0l = sqrtf(u0[0] * u0[0] + u0[1] * u0[1] + u0[2] * u0[2]);
+    if (u0l > 1.0e-6f) {
+        u0[0] /= u0l;
+        u0[1] /= u0l;
+        u0[2] /= u0l;
+    } else {
+        u0[0] = 1.0f; u0[1] = 0.0f; u0[2] = 0.0f;
+    }
+
+    // u2 = u0 x u1 guarantees det([u0, u1, u2]) == +1 (proper rotation in SO(3))
+    const float u2[3] = {
+        u0[1] * u1[2] - u0[2] * u1[1],
+        u0[2] * u1[0] - u0[0] * u1[2],
+        u0[0] * u1[1] - u0[1] * u1[0],
+    };
+    const float r[9] = {
+        u0[0], u1[0], u2[0],
+        u0[1], u1[1], u2[1],
+        u0[2], u1[2], u2[2],
+    };
+    mat3_to_quat_unit(r, out_q);
+}
+
+static void submit_gi_proxy_impl(uint32_t proxy_kind, const float c_world[3],
+                                 const float linear_a[9], const float local_ext[3],
+                                 const float base_albedo[3], float roughness,
+                                 uint32_t mat_index, uint32_t pbr_mat_id) {
+    const float px = local_ext[0];
+    const float py = local_ext[1];
+    const float pz = local_ext[2];
+
+    float rot_q[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    float p_ext[3] = { 1.0f, 1.0f, 1.0f };
+
+    if (proxy_kind == LIGHTING_PROXY_ELLIPSOID) {
+        // Exact oriented ellipsoid decomposition via SPD covariance S = (A * diag(px,py,pz)) * (...)^T
+        const float b[9] = {
+            linear_a[0] * px, linear_a[1] * py, linear_a[2] * pz,
+            linear_a[3] * px, linear_a[4] * py, linear_a[5] * pz,
+            linear_a[6] * px, linear_a[7] * py, linear_a[8] * pz,
+        };
+        float cov[3][3];
+        for (int r = 0; r < 3; ++r) {
+            for (int c = r; c < 3; ++c) {
+                const float dot = b[r * 3 + 0] * b[c * 3 + 0] +
+                                  b[r * 3 + 1] * b[c * 3 + 1] +
+                                  b[r * 3 + 2] * b[c * 3 + 2];
+                cov[r][c] = dot;
+                cov[c][r] = dot;
+            }
+        }
+        float eig_v[9];
+        float eval[3];
+        sym3_jacobi_eigen(cov, eig_v, eval);
+        mat3_to_quat_unit(eig_v, rot_q);
+        p_ext[0] = fmaxf(sqrtf(fmaxf(eval[0], 0.0f)), 1.0f);
+        p_ext[1] = fmaxf(sqrtf(fmaxf(eval[1], 0.0f)), 1.0f);
+        p_ext[2] = fmaxf(sqrtf(fmaxf(eval[2], 0.0f)), 1.0f);
+    } else {
+        float axis_s[3];
+        extract_axis_frame_y(linear_a, rot_q, axis_s);
+        if (proxy_kind == LIGHTING_PROXY_TORUS) {
+            const float r_plane = 0.5f * (axis_s[0] + axis_s[2]);
+            p_ext[0] = fmaxf(px * r_plane, 1.0f);
+            p_ext[1] = fmaxf(py * axis_s[1], 0.5f);
+            p_ext[2] = 0.0f;
+        } else {
+            p_ext[0] = fmaxf(px * axis_s[0], 1.0f);
+            p_ext[1] = fmaxf(py * axis_s[1], 1.0f);
+            p_ext[2] = fmaxf(pz * axis_s[2], 1.0f);
+        }
+    }
+
+    float alb[3] = { base_albedo[0], base_albedo[1], base_albedo[2] };
+    float emi[3] = {0};
+    float rgh    = roughness;
+    if (pbr_mat_id == 0u) {
+        lighting_material_get_emissive(mat_index, emi);
+    } else {
+        float pbr_alb[3] = { 1.0f, 1.0f, 1.0f };
+        float pbr_emi[3] = { 0.0f, 0.0f, 0.0f };
+        float pbr_rgh    = rgh;
+        if (texture_get_material_proxy_radiance(pbr_mat_id, pbr_alb, pbr_emi, &pbr_rgh)) {
+            alb[0] *= pbr_alb[0];
+            alb[1] *= pbr_alb[1];
+            alb[2] *= pbr_alb[2];
+            emi[0]  = pbr_emi[0];
+            emi[1]  = pbr_emi[1];
+            emi[2]  = pbr_emi[2];
+            rgh     = pbr_rgh;
+        }
+    }
+    LightingProxy proxy = {0};
+    lighting_proxy_fill_quat(&proxy, proxy_kind, c_world, p_ext, rot_q, rgh, alb, emi);
+    lighting_submit_proxy(&proxy);
+}
+
+void scene_submit_gi_proxy(uint32_t proxy_kind, const float local_center[3],
+                           const float half_extents[3], const float world_m[12],
+                           uint32_t pbr_mat_id) {
+    if (!g_scene.ready || local_center == nullptr || half_extents == nullptr || world_m == nullptr) {
+        return;
+    }
+    const float lx = local_center[0];
+    const float ly = local_center[1];
+    const float lz = local_center[2];
+    const float c_world[3] = {
+        world_m[0] * lx + world_m[1] * ly + world_m[2]  * lz + world_m[3],
+        world_m[4] * lx + world_m[5] * ly + world_m[6]  * lz + world_m[7],
+        world_m[8] * lx + world_m[9] * ly + world_m[10] * lz + world_m[11],
+    };
+    const float linear_a[9] = {
+        world_m[0], world_m[1], world_m[2],
+        world_m[4], world_m[5], world_m[6],
+        world_m[8], world_m[9], world_m[10],
+    };
+    const float white[3] = { 1.0f, 1.0f, 1.0f };
+    submit_gi_proxy_impl(proxy_kind, c_world, linear_a, half_extents, white, 0.40f, 0u, pbr_mat_id);
+}
+
 static void submit_instance_impl(uint32_t mesh_id, const float world_m[12],
                                  float squash, float roughness, float depth_bias,
                                  uint32_t mat_index, uint32_t pbr_mat_id,
-                                 uint32_t flags, uint32_t entity_id) {
+                                 uint32_t flags, uint32_t entity_id,
+                                 uint32_t deform_slot) {
     if (!g_scene.ready || world_m == nullptr || mesh_id >= g_scene.mesh_count ||
         !g_scene.meshes[mesh_id].used || g_scene.meshes[mesh_id].meshlet_count == 0u ||
         g_scene.cur_instances >= K_SCENE_MAX_INSTANCES) {
         return;
+    }
+    if (deform_slot > g_scene.cur_deform_slots || deform_slot > K_SCENE_MAX_DEFORM_SLOTS) {
+        deform_slot = 0u;
     }
     SceneMeshRecord *rec = &g_scene.meshes[mesh_id];
     const bool is_blend = (flags & SCENE_INST_FLAG_ALPHA_BLEND) != 0u;
@@ -81,9 +336,11 @@ static void submit_instance_impl(uint32_t mesh_id, const float world_m[12],
 
     if (mat3x4_det3(world_m) < 0.0f) {
         flags |= SCENE_INST_FLAG_FLIP_WINDING;
-        g_scene.any_two_sided = true;
+        if (!is_blend) {
+            g_scene.any_two_sided = true;
+        }
     }
-    if ((flags & SCENE_INST_FLAG_TWO_SIDED) != 0u) {
+    if (!is_blend && (flags & SCENE_INST_FLAG_TWO_SIDED) != 0u) {
         g_scene.any_two_sided = true;
     }
 
@@ -102,7 +359,7 @@ static void submit_instance_impl(uint32_t mesh_id, const float world_m[12],
         .flags         = flags,
         .entity_id     = entity_id,
         .pbr_mat_id    = pbr_mat_id,
-        .pad1          = 0u,
+        .deform_slot   = deform_slot,
     };
     memcpy(inst.world_m, world_m, sizeof inst.world_m);
     slot->instances[inst_idx] = inst;
@@ -137,30 +394,80 @@ static void submit_instance_impl(uint32_t mesh_id, const float world_m[12],
     const float hy = rec->half_extents[1];
     const float hz = rec->half_extents[2];
     const float scale_max = fmaxf(sxy, sz) * bound_scale;
-    const float bound_r   = sqrtf(hx * hx + hy * hy + hz * hz) * scale_max * 1.04f + 0.5f;
+    const float deform_pad = deform_slot != 0u ? slot->deform_slots[deform_slot - 1u].max_disp : 0.0f;
+    const float bound_r   = (sqrtf(hx * hx + hy * hy + hz * hz) + deform_pad) * scale_max * 1.04f + 0.5f;
 
     g_scene.inst_bounds[inst_idx][0] = c_world_x;
     g_scene.inst_bounds[inst_idx][1] = c_world_y;
     g_scene.inst_bounds[inst_idx][2] = c_world_z;
     g_scene.inst_bounds[inst_idx][3] = bound_r;
 
-    if (!is_blend) {
-        const float aabb_hx = (fabsf(world_m[0])*hx + fabsf(world_m[1])*hy + fabsf(world_m[2])*hz)  * sxy;
-        const float aabb_hy = (fabsf(world_m[4])*hx + fabsf(world_m[5])*hy + fabsf(world_m[6])*hz)  * sxy;
-        const float aabb_hz = (fabsf(world_m[8])*hx + fabsf(world_m[9])*hy + fabsf(world_m[10])*hz) * sz;
-
-        float emi[3] = {0};
-        if (pbr_mat_id == 0u) {
-            lighting_material_get_emissive(mat_index, emi);
-        }
-        const float alb[3]      = { rec->avg_albedo[0], rec->avg_albedo[1], rec->avg_albedo[2] };
+    if (!is_blend && (flags & SCENE_INST_FLAG_NO_GI_PROXY) == 0u) {
+        // Effective world-space 3x3 linear map A = diag(sxy, sxy, sz) * world_m_3x3
+        const float a[9] = {
+            world_m[0] * sxy, world_m[1] * sxy, world_m[2]  * sxy,
+            world_m[4] * sxy, world_m[5] * sxy, world_m[6]  * sxy,
+            world_m[8] * sz,  world_m[9] * sz,  world_m[10] * sz,
+        };
+        const uint32_t proxy_kind = rec->has_custom_proxy ? rec->proxy_kind : LIGHTING_PROXY_ELLIPSOID;
+        const float local_ext[3] = {
+            rec->has_custom_proxy ? rec->proxy_params[0] : hx,
+            rec->has_custom_proxy ? rec->proxy_params[1] : hy,
+            rec->has_custom_proxy ? rec->proxy_params[2] : hz,
+        };
         const float p_center[3] = { c_world_x, c_world_y, c_world_z };
-        const float p_ext[3]    = { fmaxf(aabb_hx, 1.0f), fmaxf(aabb_hy, 1.0f), fmaxf(aabb_hz, 1.0f) };
-        LightingProxy proxy = {0};
-        lighting_proxy_fill(&proxy, LIGHTING_PROXY_ELLIPSOID, p_center, p_ext,
-                            0.0f, 0.0f, roughness > 0.0f ? roughness : rec->avg_roughness,
-                            alb, emi);
-        lighting_submit_proxy(&proxy);
+        const float rgh = roughness > 0.0f ? roughness : rec->avg_roughness;
+        submit_gi_proxy_impl(proxy_kind, p_center, a, local_ext,
+                             rec->avg_albedo, rgh, mat_index, pbr_mat_id);
+    }
+}
+
+uint32_t scene_submit_deform_field(const SceneDeformNode *nodes,
+                                   uint32_t node_count,
+                                   float debug_heat) {
+    if (!g_scene.ready || !g_scene.gpu_ready || g_scene.cull_buf.map == nullptr ||
+        nodes == nullptr || node_count == 0u ||
+        g_scene.cur_deform_slots >= K_SCENE_MAX_DEFORM_SLOTS) {
+        return 0u;
+    }
+    const uint32_t cnt = node_count > K_SCENE_DEFORM_MAX_NODES ? K_SCENE_DEFORM_MAX_NODES : node_count;
+    const uint32_t idx = g_scene.cur_deform_slots++;
+    SceneCullSlot   *cslot = scene_cull_slot_cpu(g_scene.frame_slot);
+    SceneDeformSlot *dst   = &cslot->deform_slots[idx];
+
+    float max_d2 = 0.0f;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        dst->nodes[i] = nodes[i];
+        const float dx = nodes[i].disp[0];
+        const float dy = nodes[i].disp[1];
+        const float dz = nodes[i].disp[2];
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 > max_d2) {
+            max_d2 = d2;
+        }
+    }
+    dst->node_count = cnt;
+    dst->max_disp   = sqrtf(max_d2);
+    dst->debug_heat = fminf(fmaxf(debug_heat, 0.0f), 1.0f);
+    dst->pad0       = 0u;
+    return idx + 1u;
+}
+
+void scene_submit_skin_palette(const float bone_matrices[][12], uint32_t bone_count,
+                               float max_joint_pad) {
+    if (!g_scene.ready || !g_scene.gpu_ready || g_scene.cull_buf.map == nullptr ||
+        bone_matrices == nullptr || bone_count == 0u) {
+        return;
+    }
+    const uint32_t cnt = bone_count > K_SCENE_MAX_SKIN_BONES ? K_SCENE_MAX_SKIN_BONES : bone_count;
+    SceneCullSlot    *cslot = scene_cull_slot_cpu(g_scene.frame_slot);
+    SceneSkinPalette *pal   = &cslot->skin_palette;
+    pal->bone_count    = cnt;
+    pal->max_joint_pad = fmaxf(max_joint_pad, 0.0f);
+    for (uint32_t b = 0u; b < cnt; ++b) {
+        memcpy(pal->bones[b].r0, &bone_matrices[b][0], 4u * sizeof(float));
+        memcpy(pal->bones[b].r1, &bone_matrices[b][4], 4u * sizeof(float));
+        memcpy(pal->bones[b].r2, &bone_matrices[b][8], 4u * sizeof(float));
     }
 }
 
@@ -168,13 +475,20 @@ void scene_submit_instance(uint32_t mesh_id, const float world_m[12],
                            float squash, float roughness, float depth_bias,
                            uint32_t mat_index, uint32_t flags, uint32_t entity_id) {
     submit_instance_impl(mesh_id, world_m, squash, roughness, depth_bias,
-                         mat_index, 0u, flags, entity_id);
+                         mat_index, 0u, flags, entity_id, 0u);
 }
 
 void scene_submit_instance_pbr(uint32_t mesh_id, const float world_m[12],
                                uint32_t pbr_mat_id, uint32_t flags, uint32_t entity_id) {
     submit_instance_impl(mesh_id, world_m, 0.0f, 0.0f, 0.0f,
-                         0u, pbr_mat_id, flags | SCENE_INST_FLAG_PBR, entity_id);
+                         0u, pbr_mat_id, flags | SCENE_INST_FLAG_PBR, entity_id, 0u);
+}
+
+void scene_submit_instance_pbr_deform(uint32_t mesh_id, const float world_m[12],
+                                      uint32_t pbr_mat_id, uint32_t flags,
+                                      uint32_t entity_id, uint32_t deform_slot) {
+    submit_instance_impl(mesh_id, world_m, 0.0f, 0.0f, 0.0f,
+                         0u, pbr_mat_id, flags | SCENE_INST_FLAG_PBR, entity_id, deform_slot);
 }
 
 static void cmd_push_sampled_image(VkCommandBuffer cmd, VkPipelineBindPoint bind_point,
@@ -204,6 +518,15 @@ static void cmd_push_resolve_descriptors(VkCommandBuffer cmd, VkPipelineLayout l
     VkImageLayout sh_layout  = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     lighting_shadow_get_descriptor(&sh_view, &sh_sampler, &sh_layout);
 
+    VkImageView   env_view    = VK_NULL_HANDLE;
+    VkSampler     env_sampler = VK_NULL_HANDLE;
+    VkImageLayout env_layout  = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkImageView   lut_view    = VK_NULL_HANDLE;
+    VkSampler     lut_sampler = VK_NULL_HANDLE;
+    VkImageLayout lut_layout  = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    lighting_get_ibl_descriptors(&env_view, &env_sampler, &env_layout,
+                                 &lut_view, &lut_sampler, &lut_layout);
+
     VkDescriptorImageInfo vis_info = {
         .sampler     = VK_NULL_HANDLE,
         .imageView   = vis_view,
@@ -216,7 +539,17 @@ static void cmd_push_resolve_descriptors(VkCommandBuffer cmd, VkPipelineLayout l
         .imageView   = sh_view,
         .imageLayout = sh_layout,
     };
-    VkWriteDescriptorSet writes[2] = {
+    VkDescriptorImageInfo env_info = {
+        .sampler     = env_sampler,
+        .imageView   = env_view,
+        .imageLayout = env_layout,
+    };
+    VkDescriptorImageInfo lut_info = {
+        .sampler     = lut_sampler,
+        .imageView   = lut_view,
+        .imageLayout = lut_layout,
+    };
+    VkWriteDescriptorSet writes[4] = {
         {
             .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet          = VK_NULL_HANDLE,
@@ -235,8 +568,26 @@ static void cmd_push_resolve_descriptors(VkCommandBuffer cmd, VkPipelineLayout l
             .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             .pImageInfo      = &sh_info,
         },
+        {
+            .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet          = VK_NULL_HANDLE,
+            .dstBinding      = 2u,
+            .dstArrayElement = 0u,
+            .descriptorCount = 1u,
+            .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo      = &env_info,
+        },
+        {
+            .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet          = VK_NULL_HANDLE,
+            .dstBinding      = 3u,
+            .dstArrayElement = 0u,
+            .descriptorCount = 1u,
+            .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo      = &lut_info,
+        },
     };
-    vulkan_cmd_push_descriptors(g_scene.vk, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0u, 2u, writes);
+    vulkan_cmd_push_descriptors(g_scene.vk, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0u, 4u, writes);
 }
 
 static void bind_bindless_set(VkCommandBuffer cmd, VkPipelineLayout layout) {

@@ -22,6 +22,7 @@
 #include "frame/frame.h"
 #include "ecs/ecs.h"
 #include "gizmo/gizmo.h"
+#include "gltf/gltf.h"
 #include "graph/graph.h"
 #include "lighting/lighting.h"
 #include "physics/physics.h"
@@ -30,10 +31,15 @@
 #include "texture/texture.h"
 #include "ring/ring.h"
 #include "vulkan/core.h"
+#include "wayland/wayland.h"
 #include "input/pointer.h"
 #include "world/world_int.h"
+#include "world/kind/human_stream.h"
+#include <errno.h>
 #include <linux/input-event-codes.h>
+#include <malloc.h>
 #include <math.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -73,6 +79,140 @@ static RgGraph     s_rg                = {0};
 static uint32_t    s_rg_frame_slot     = 0u;
 static bool        s_rg_open           = false;
 static uint64_t    s_post_last_ns      = 0u;
+static RingCqeFn   s_forward_cqe       = nullptr;
+static void       *s_forward_user      = nullptr;
+
+enum : uint64_t {
+    k_ud_blend_pidfd  = 0x424C4E4400000101ull,
+    k_ud_blend_cancel = 0x424C4E4400000102ull,
+};
+
+// Monitors a headless Blender child's pidfd via raw io_uring IORING_OP_POLL_ADD on
+// the live engine ring so Wayland xdg_wm_base.ping/pong and signalfd remain active.
+static int demo_wait_pidfd(int pidfd, uint32_t timeout_ms, void *user) {
+    (void)user;
+    RingContext *r = ring_get_context();
+    if (r == nullptr || !r->is_initialized || pidfd < 0) {
+        return -ENOTSUP;
+    }
+    WaylandContext *wl = wayland_get_context();
+    RingCqeFn cb      = (r->default_cqe_fn != nullptr) ? r->default_cqe_fn : s_forward_cqe;
+    void     *cb_user = (r->default_cqe_fn != nullptr) ? r->default_cqe_user : s_forward_user;
+
+    if (wl != nullptr && !wl->failed && !wl->recv_armed) {
+        (void)wayland_ensure_recv(wl);
+    }
+
+    struct io_uring_sqe *sqe = ring_sqe(r);
+    if (sqe == nullptr) {
+        unsigned flush_n = ring_submit(r);
+        if (flush_n > 0u) {
+            (void)ring_enter(r, flush_n, 0u, -1);
+        }
+        sqe = ring_sqe(r);
+        if (sqe == nullptr) {
+            return -ENOSPC;
+        }
+    }
+    sqe->opcode        = IORING_OP_POLL_ADD;
+    sqe->fd            = pidfd;
+    sqe->poll32_events = (uint32_t)POLLIN;
+    sqe->user_data     = k_ud_blend_pidfd;
+
+    bool     poll_armed      = true;
+    bool     cancel_sent     = false;
+    bool     cancel_done     = false;
+    bool     saw_signal      = false;
+    int      outcome         = 0;
+    uint64_t deadline_ns     = ring_mono_ns() + (uint64_t)timeout_ms * 1000000ull;
+    uint64_t cancel_deadline = 0ull;
+
+    for (;;) {
+        struct io_uring_cqe cqe;
+        while (ring_peek(r, &cqe)) {
+            if (cqe.user_data == k_ud_blend_pidfd) {
+                poll_armed = false;
+                if (outcome == 0 && cqe.res < 0 && cqe.res != -ECANCELED) {
+                    outcome = cqe.res;
+                }
+            } else if (cqe.user_data == k_ud_blend_cancel) {
+                cancel_done = true;
+            } else {
+                if (cqe.user_data == ENG_UD_SIGNAL) {
+                    saw_signal = true;
+                }
+                if (cb != nullptr) {
+                    cb(&cqe, cb_user);
+                } else if (wl != nullptr) {
+                    wayland_on_cqe(wl, &cqe);
+                }
+            }
+        }
+
+        if (!poll_armed && (!cancel_sent || cancel_done)) {
+            return outcome;
+        }
+
+        uint64_t now = ring_mono_ns();
+        if (cancel_sent && now >= cancel_deadline) {
+            return outcome != 0 ? outcome : -ETIMEDOUT;
+        }
+
+        bool abort_now = saw_signal ||
+                         (wl != nullptr && (wl->noted_signal || wl->toplevel_closed || wl->failed));
+        if (poll_armed && !cancel_sent && (abort_now || now >= deadline_ns)) {
+            outcome = abort_now ? -ECANCELED : -ETIMEDOUT;
+            struct io_uring_sqe *csqe = ring_sqe(r);
+            if (csqe != nullptr) {
+                csqe->opcode       = IORING_OP_ASYNC_CANCEL;
+                csqe->cancel_flags = IORING_ASYNC_CANCEL_ALL;
+                csqe->addr         = k_ud_blend_pidfd;
+                csqe->user_data    = k_ud_blend_cancel;
+                cancel_sent        = true;
+                cancel_deadline    = now + 1000000000ull;
+            }
+        }
+
+        if (!cancel_sent && wl != nullptr && !wl->failed && !wl->recv_armed) {
+            (void)wayland_ensure_recv(wl);
+        }
+
+        int wait_ms = 100;
+        if (!cancel_sent) {
+            uint64_t rem_ns = (deadline_ns > now) ? (deadline_ns - now) : 0ull;
+            if (rem_ns < 100000000ull) {
+                wait_ms = (int)((rem_ns + 999999ull) / 1000000ull);
+                if (wait_ms < 1) {
+                    wait_ms = 1;
+                }
+            }
+        }
+
+        unsigned sub = ring_submit(r);
+        int rc = ring_enter(r, sub, 1u, wait_ms);
+        if (rc < 0 && rc != -EINTR && rc != -ETIME) {
+            if (!poll_armed) {
+                return outcome;
+            }
+            if (!cancel_sent) {
+                outcome = rc;
+                struct io_uring_sqe *csqe = ring_sqe(r);
+                if (csqe != nullptr) {
+                    csqe->opcode       = IORING_OP_ASYNC_CANCEL;
+                    csqe->cancel_flags = IORING_ASYNC_CANCEL_ALL;
+                    csqe->addr         = k_ud_blend_pidfd;
+                    csqe->user_data    = k_ud_blend_cancel;
+                    cancel_sent        = true;
+                    cancel_deadline    = ring_mono_ns() + 500000000ull;
+                } else {
+                    return outcome;
+                }
+            } else {
+                return outcome != 0 ? outcome : rc;
+            }
+        }
+    }
+}
 
 static TargetEntry *target_find_by_depth(VkImage depth_image) {
     if (depth_image == VK_NULL_HANDLE) {
@@ -262,7 +402,7 @@ static void emit_bench_summary(uint32_t width, uint32_t height, uint64_t modifie
            "tiles_res=%u/%u stream_loads=%u uring_us=%llu uring_boot_us=%llu async_cqes=%u fixed_buf_reads=%u zero_copy_uma=%u "
            "2dgs=%u surfels=%u/%u surfel_kib=%.1f mvs_gpu=%u "
            "scene_slab_kib=%.1f meshlets=%u/%u(p1=%u,p2=%u,cone=%u,frust=%u,hiz=%u) visbuf=%u hiz_pass=%u "
-           "gi=%u gi_oracle=%u gi_res=%ux%u gi_rays=%u gi_proxies=%u gi_mib=%.2f "
+           "gi=%u gi_oracle=%u gi_res=%ux%u gi_rays=%u gi_proxies=%u gi_mib=%.2f ibl=%u csm=%u lights=%u "
            "phys_gpu=%u phys_iters=%u phys_verts=%u phys_cons=%u phys_colors=%u phys_disp=%u phys_kib=%.1f "
            "hdr=%s bloom=%u auto_exp=%u exp_scale=%.2f post_mib=%.2f rg_us=%u rg_passes=\"%s\" "
            "ecs_ents=%u ecs_hier=%u dbg_view=\"%s\" tex_cnt=%u pbr_mats=%u tex_mib=%.2f "
@@ -305,6 +445,9 @@ static void emit_bench_summary(uint32_t width, uint32_t height, uint64_t modifie
            lstat.hrc_total_rays,
            lstat.active_proxies,
            (double)lstat.bda_bytes / (1024.0 * 1024.0),
+           lstat.ibl_ready ? 1u : 0u,
+           lstat.csm_cascades,
+           lstat.active_lights,
            (phys_on && pstat.gpu_enabled) ? 1u : 0u,
            pstat.iterations,
            pstat.active_verts,
@@ -328,6 +471,22 @@ static void emit_bench_summary(uint32_t width, uint32_t height, uint64_t modifie
            (unsigned long long)modifier,
            vk != nullptr ? vk->device_info.name : "unknown",
            vk != nullptr ? vulkan_profile_to_str(vk->device_info.execution_profile) : "unknown");
+    HumanStreamStats hs = {0};
+    human_stream_get_stats(&hs);
+    if (hs.active) {
+        printf("[BenchHumanStream] res=%u/%u(cap=%u) inflight=%u lod2_tris=%u/%u lod0_tris=%u "
+               "cache_vram_kib=%.1f lod0_vram_kib=%.1f archive_mib=%.2f "
+               "uring_reads=%llu evictions=%llu streamed_kib=%.1f\n",
+               hs.resident_patches, hs.total_patches, hs.cache_slots,
+               hs.inflight_reads,
+               hs.resident_lod2_tris, hs.disk_lod2_tris_total, hs.lod0_tris_total,
+               (double)hs.cache_vram_bytes / 1024.0,
+               (double)hs.lod0_vram_bytes / 1024.0,
+               (double)hs.archive_file_bytes / (1024.0 * 1024.0),
+               (unsigned long long)hs.uring_reads_total,
+               (unsigned long long)hs.evictions_total,
+               (double)hs.bytes_streamed_total / 1024.0);
+    }
     fflush(stdout);
 }
 
@@ -550,6 +709,9 @@ static int demo_configure(int argc, char **argv) {
 }
 
 static int demo_init(VulkanContext *vk, RingCqeFn forward_cqe, void *forward_user) {
+    s_forward_cqe  = forward_cqe;
+    s_forward_user = forward_user;
+    gltf_blend_set_wait_hook(demo_wait_pidfd, nullptr);
     world_apply_policy();
     rg_init(vk);
     if (post_init(vk) != 0 ||
@@ -568,10 +730,15 @@ static int demo_init(VulkanContext *vk, RingCqeFn forward_cqe, void *forward_use
         gimbal_init(vk) != 0 || hud_init(vk) != 0 || text_init(vk) != 0 || grid_init(vk) != 0) {
         return -1;
     }
+    (void)malloc_trim(0u);
     return 0;
 }
 
 static void demo_shutdown(VulkanContext *vk) {
+    gltf_blend_set_wait_hook(nullptr, nullptr);
+    s_forward_cqe  = nullptr;
+    s_forward_user = nullptr;
+    human_stream_reset();
     if (s_bench_target == 0u) {
         (void)world_save();
         (void)sheet_save();
@@ -616,7 +783,9 @@ static void demo_prepare_draw(VkCommandBuffer cmd, VkImage depth_image) {
 static void demo_claim_frame(VkSemaphore acquire, uint64_t signal_point) {
     // Rewind this frame's timeline-guarded quarter of the transient bump.
     bda_transient_begin_frame(acquire, signal_point);
+    rg_claim_frame(acquire, signal_point);
     lighting_claim_frame(acquire, signal_point);
+    backend_claim_frame(acquire, signal_point);
     physics_claim_frame(acquire, signal_point);
     texture_claim_frame(acquire, signal_point);
     scene_claim_frame(acquire, signal_point);
@@ -629,6 +798,8 @@ static void demo_claim_frame(VkSemaphore acquire, uint64_t signal_point) {
 
 static void demo_release_frame(uint64_t signal_point) {
     bda_transient_abort_frame(signal_point);
+    rg_abort_frame(signal_point);
+    s_rg_open = false;
     physics_abort_frame(signal_point);
     scene_abort_frame(signal_point);
     shape_release(signal_point);
@@ -687,7 +858,7 @@ static void demo_post_process(VkCommandBuffer cmd, uint32_t slot_index,
     rg_flush(&s_rg, cmd);
     rg_end_frame(&s_rg);
     s_rg_open = false;
-    s_rg_frame_slot ^= 1u;
+    s_rg_frame_slot = (s_rg_frame_slot + 1u) & 3u;
 }
 
 static void demo_draw_overlay(VkCommandBuffer cmd, uint32_t width, uint32_t height,
@@ -838,7 +1009,9 @@ static uint8_t demo_route_key(uint32_t key) {
             return ENGINE_KEY_TAP;
         }
     } else if (key == KEY_W || key == KEY_U || key == KEY_I ||
-               key == KEY_O || key == KEY_P || key == KEY_N || key == KEY_B) {
+               key == KEY_O || key == KEY_P || key == KEY_N || key == KEY_B ||
+               key == KEY_LEFTBRACE || key == KEY_RIGHTBRACE ||
+               key == KEY_SEMICOLON || key == KEY_APOSTROPHE) {
         return ENGINE_KEY_TAP;
     }
     KeyRoute route = policy_route(policy_active(), (uint16_t)key, demo_shift_down());
@@ -915,6 +1088,29 @@ static bool demo_key(uint32_t key, EngineKeyContext *ctx) {
         }
         if (key == KEY_N) {
             return world_select_cycle(demo_shift_down() ? -1 : 1);
+        }
+        if (key == KEY_LEFTBRACE) {
+            if (demo_shift_down()) {
+                lighting_adjust_sun_angles(-8.0f, 0.0f);
+            } else {
+                lighting_adjust_sun_angles(0.0f, -15.0f);
+            }
+            return true;
+        }
+        if (key == KEY_RIGHTBRACE) {
+            if (demo_shift_down()) {
+                lighting_adjust_sun_angles(8.0f, 0.0f);
+            } else {
+                lighting_adjust_sun_angles(0.0f, 15.0f);
+            }
+            return true;
+        }
+        if (key == KEY_APOSTROPHE) {
+            lighting_cycle_sky_preset();
+            return true;
+        }
+        if (key == KEY_SEMICOLON) {
+            return light_kind_spawn_interactive(demo_shift_down());
         }
     }
     if (terrain_is_active()) {
@@ -1102,6 +1298,13 @@ static bool demo_drag(float dx, float dy, uint32_t buttons) {
     return world_pointer_drag(dx, dy, buttons);
 }
 
+static bool demo_on_cqe(const struct io_uring_cqe *cqe) {
+    if (cqe != nullptr && ring_ud_is_hstream(cqe->user_data)) {
+        return human_stream_on_cqe(cqe);
+    }
+    return backend_on_cqe(cqe);
+}
+
 static const EngineApp s_app = {
     .help = "One turn, then io_uring idle. Points stay off until numpad 9. "
             "Empty clicks then place points, and F closes them into a face that stays. "
@@ -1113,7 +1316,8 @@ static const EngineApp s_app = {
             "8 toggles GPU Augmented Vertex Block Descent (AVBD) physics compute. "
             "9 toggles Physically-Based Bloom (Shift+9 toggles 256-Bin Histogram Auto-Exposure). "
             "F11 toggles the Render Graph per-pass GPU microsecond profiler overlay (Shift+F11 or B toggles 3D AABB/Hierarchy/Triad overlays). "
-            "F12 cycles GPU Debug Views (Albedo/Normals/Roughness/Depth/GI/AO/Shadow/Meshlets; Shift+F12 resets to Lit). "
+            "F12 cycles GPU Debug Views (Albedo/Normals/Roughness/Depth/GI/AO/Shadow/Meshlets/CSM Cascades; Shift+F12 resets to Lit). "
+            "[ / ] rotate the Physical Sky Sun azimuth (Shift+[ / ] adjust elevation), ' cycles Sky/IBL presets, ; spawns a gizmo-movable Point Light (Shift+; spawns a Spot Light). "
             "Space/W/U/I switch 3D Transform Gizmos (Move/Rotate/Scale), O or Shift+Space toggles World/Local, Ctrl snaps while dragging. "
             "N/Shift+N cycle ECS entities, P parents selected entity preserving world pose, Shift+P detaches to root. "
             "A click on a mesh "
@@ -1164,7 +1368,7 @@ static const EngineApp s_app = {
     .consume_spin      = world_consume_spin,
     .commit            = world_commit,
     .note_cqe          = hud_note_cqe,
-    .on_cqe            = backend_on_cqe,
+    .on_cqe            = demo_on_cqe,
     .turn_report       = hud_turn_report,
     .click             = demo_click,
     .hover             = demo_hover,

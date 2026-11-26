@@ -44,6 +44,7 @@ typedef enum : uint8_t {
     ECS_KIND_MESH    = 3u,
     ECS_KIND_FACE    = 4u,
     ECS_KIND_TERRAIN = 5u,
+    ECS_KIND_LIGHT   = 6u,
 } EcsKind;
 
 typedef enum : uint8_t {
@@ -112,7 +113,8 @@ typedef struct EcsWorld {
     alignas(64) uint16_t  depth[ECS_MAX_ENTITIES];
     alignas(64) uint8_t   dirty[ECS_MAX_ENTITIES];
 
-    // Bounds SoA (local OBB half-extents + transformed Arvo world AABB + sphere)
+    // Bounds SoA (local OBB center + half-extents + transformed Arvo world AABB + sphere)
+    alignas(64) float local_center[ECS_MAX_ENTITIES][3];
     alignas(64) float local_ext[ECS_MAX_ENTITIES][3];
     alignas(64) float local_rad[ECS_MAX_ENTITIES];
     alignas(64) float world_aabb_min[ECS_MAX_ENTITIES][3];
@@ -172,6 +174,8 @@ EcsKind ecs_get_kind(const EcsWorld *w, EcsEntity e);
 int32_t ecs_get_user_slot(const EcsWorld *w, EcsEntity e);
 void ecs_set_user_slot(EcsWorld *w, EcsEntity e, int32_t user_slot);
 void ecs_set_local_bounds(EcsWorld *w, EcsEntity e, const float half_ext[3], float radius);
+void ecs_set_local_bounds_box(EcsWorld *w, EcsEntity e,
+                              const float local_min[3], const float local_max[3]);
 
 // ----------------------------------------------------------------------------
 // 3D Local/World Transforms & Topological Hierarchy Propagation

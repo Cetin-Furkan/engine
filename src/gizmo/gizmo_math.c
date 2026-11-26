@@ -514,11 +514,12 @@ bool gizmo_update_drag(GizmoState *st, EcsWorld *w,
             (void)ray_axis_closest(ray, st->start_pivot, st->start_axes[ai], &s, nullptr);
             float ratio = 1.0f + (s - st->drag_axis_t0) / fmaxf(st->drag_world_scale, 1.0f);
             ratio = fminf(fmaxf(ratio, 0.10f), 8.0f);
-            float target = st->start_scale[ai] * ratio;
+            float sgn = signbit(st->start_scale[ai]) ? -1.0f : 1.0f;
+            float mag = fabsf(st->start_scale[ai]) * ratio;
             if (snap_enabled) {
-                target = fmaxf(roundf(target / k_snap_scale) * k_snap_scale, 0.25f);
+                mag = fmaxf(roundf(mag / k_snap_scale) * k_snap_scale, 0.25f);
             }
-            new_scl[ai] = fminf(fmaxf(target, 0.10f), 8.0f);
+            new_scl[ai] = sgn * fminf(fmaxf(mag, 0.10f), 8.0f);
         } else {
             float hit[3];
             if (!ray_plane_hit(ray, st->start_pivot, st->drag_plane_n, hit)) {
@@ -537,11 +538,12 @@ bool gizmo_update_drag(GizmoState *st, EcsWorld *w,
             float ratio = 1.0f + (d1 - d0) / fmaxf(st->drag_world_scale, 1.0f);
             ratio = fminf(fmaxf(ratio, 0.10f), 8.0f);
             for (int i = 0; i < 3; ++i) {
-                float target = st->start_scale[i] * ratio;
+                float sgn = signbit(st->start_scale[i]) ? -1.0f : 1.0f;
+                float mag = fabsf(st->start_scale[i]) * ratio;
                 if (snap_enabled) {
-                    target = fmaxf(roundf(target / k_snap_scale) * k_snap_scale, 0.25f);
+                    mag = fmaxf(roundf(mag / k_snap_scale) * k_snap_scale, 0.25f);
                 }
-                new_scl[i] = fminf(fmaxf(target, 0.10f), 8.0f);
+                new_scl[i] = sgn * fminf(fmaxf(mag, 0.10f), 8.0f);
             }
         }
         ecs_set_world_scale(w, st->drag_entity, new_scl[0], new_scl[1], new_scl[2]);

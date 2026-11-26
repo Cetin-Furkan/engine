@@ -2,8 +2,22 @@
 #include <math.h>
 #include <string.h>
 
-static constexpr float k_pi      = 3.14159265358979323846f;
-static constexpr float k_rad_deg = 57.2957795130823208768f;
+static constexpr float k_pi            = 3.14159265358979323846f;
+static constexpr float k_rad_deg       = 57.2957795130823208768f;
+static constexpr float k_min_scale_mag = 1.0e-4f;
+
+// Preserves negative signs for mirrored Blender/glTF hierarchies while preventing
+// singular zero/NaN axes from breaking cofactor normals or matrix inversion.
+static inline float sanitize_scale_component(float s) {
+    if (!isfinite(s)) {
+        return 1.0f;
+    }
+    float mag = fabsf(s);
+    if (mag < k_min_scale_mag) {
+        return signbit(s) ? -k_min_scale_mag : k_min_scale_mag;
+    }
+    return s;
+}
 
 void ecs_quat_identity(float out_q[4]) {
     out_q[0] = 0.0f;
@@ -180,64 +194,65 @@ void ecs_mat3x4_mul(const float a[12], const float b[12], float out_m[12]) {
 }
 
 void ecs_mat3x4_cofactor3(const float m[12], float out_nrm[9]) {
-    // Column vectors of linear 3x3
-    float c0x = m[0], c0y = m[4], c0z = m[8];
-    float c1x = m[1], c1y = m[5], c1z = m[9];
-    float c2x = m[2], c2y = m[6], c2z = m[10];
+    // Column vectors of linear 3x3 (double intermediates preserve exact sign at small scales)
+    double c0x = (double)m[0], c0y = (double)m[4], c0z = (double)m[8];
+    double c1x = (double)m[1], c1y = (double)m[5], c1z = (double)m[9];
+    double c2x = (double)m[2], c2y = (double)m[6], c2z = (double)m[10];
 
     // Cofactor columns = cross(c1, c2), cross(c2, c0), cross(c0, c1)
-    float n0x = c1y * c2z - c1z * c2y;
-    float n0y = c1z * c2x - c1x * c2z;
-    float n0z = c1x * c2y - c1y * c2x;
+    double n0x = c1y * c2z - c1z * c2y;
+    double n0y = c1z * c2x - c1x * c2z;
+    double n0z = c1x * c2y - c1y * c2x;
 
-    float n1x = c2y * c0z - c2z * c0y;
-    float n1y = c2z * c0x - c2x * c0z;
-    float n1z = c2x * c0y - c2y * c0x;
+    double n1x = c2y * c0z - c2z * c0y;
+    double n1y = c2z * c0x - c2x * c0z;
+    double n1z = c2x * c0y - c2y * c0x;
 
-    float n2x = c0y * c1z - c0z * c1y;
-    float n2y = c0z * c1x - c0x * c1z;
-    float n2z = c0x * c1y - c0y * c1x;
+    double n2x = c0y * c1z - c0z * c1y;
+    double n2y = c0z * c1x - c0x * c1z;
+    double n2z = c0x * c1y - c0y * c1x;
 
-    float det = c0x * n0x + c0y * n0y + c0z * n0z;
-    float sgn = det < 0.0f ? -1.0f : 1.0f;
+    double det = c0x * n0x + c0y * n0y + c0z * n0z;
+    double sgn = det < 0.0 ? -1.0 : 1.0;
 
-    out_nrm[0] = n0x * sgn; out_nrm[1] = n1x * sgn; out_nrm[2] = n2x * sgn;
-    out_nrm[3] = n0y * sgn; out_nrm[4] = n1y * sgn; out_nrm[5] = n2y * sgn;
-    out_nrm[6] = n0z * sgn; out_nrm[7] = n1z * sgn; out_nrm[8] = n2z * sgn;
+    out_nrm[0] = (float)(n0x * sgn); out_nrm[1] = (float)(n1x * sgn); out_nrm[2] = (float)(n2x * sgn);
+    out_nrm[3] = (float)(n0y * sgn); out_nrm[4] = (float)(n1y * sgn); out_nrm[5] = (float)(n2y * sgn);
+    out_nrm[6] = (float)(n0z * sgn); out_nrm[7] = (float)(n1z * sgn); out_nrm[8] = (float)(n2z * sgn);
 }
 
 bool ecs_mat3x4_invert(const float m[12], float out_inv[12]) {
-    float c0x = m[0], c0y = m[4], c0z = m[8];
-    float c1x = m[1], c1y = m[5], c1z = m[9];
-    float c2x = m[2], c2y = m[6], c2z = m[10];
+    double c0x = (double)m[0], c0y = (double)m[4], c0z = (double)m[8];
+    double c1x = (double)m[1], c1y = (double)m[5], c1z = (double)m[9];
+    double c2x = (double)m[2], c2y = (double)m[6], c2z = (double)m[10];
 
-    float r0x = c1y * c2z - c1z * c2y;
-    float r0y = c1z * c2x - c1x * c2z;
-    float r0z = c1x * c2y - c1y * c2x;
+    double r0x = c1y * c2z - c1z * c2y;
+    double r0y = c1z * c2x - c1x * c2z;
+    double r0z = c1x * c2y - c1y * c2x;
 
-    float det = c0x * r0x + c0y * r0y + c0z * r0z;
-    if (!isfinite(det) || fabsf(det) < 1.0e-10f) {
+    double det = c0x * r0x + c0y * r0y + c0z * r0z;
+    if (!isfinite(det) || fabs(det) < 1.0e-18) {
         return false;
     }
-    float inv_det = 1.0f / det;
+    double inv_det = 1.0 / det;
 
-    float r1x = c2y * c0z - c2z * c0y;
-    float r1y = c2z * c0x - c2x * c0z;
-    float r1z = c2x * c0y - c2y * c0x;
+    double r1x = c2y * c0z - c2z * c0y;
+    double r1y = c2z * c0x - c2x * c0z;
+    double r1z = c2x * c0y - c2y * c0x;
 
-    float r2x = c0y * c1z - c0z * c1y;
-    float r2y = c0z * c1x - c0x * c1z;
-    float r2z = c0x * c1y - c0y * c1x;
+    double r2x = c0y * c1z - c0z * c1y;
+    double r2y = c0z * c1x - c0x * c1z;
+    double r2z = c0x * c1y - c0y * c1x;
 
-    float inv[12];
-    inv[0]  = r0x * inv_det; inv[1]  = r0y * inv_det; inv[2]  = r0z * inv_det;
-    inv[4]  = r1x * inv_det; inv[5]  = r1y * inv_det; inv[6]  = r1z * inv_det;
-    inv[8]  = r2x * inv_det; inv[9]  = r2y * inv_det; inv[10] = r2z * inv_det;
+    double i0 = r0x * inv_det, i1 = r0y * inv_det, i2  = r0z * inv_det;
+    double i4 = r1x * inv_det, i5 = r1y * inv_det, i6  = r1z * inv_det;
+    double i8 = r2x * inv_det, i9 = r2y * inv_det, i10 = r2z * inv_det;
 
-    float tx = m[3], ty = m[7], tz = m[11];
-    inv[3]  = -(inv[0] * tx + inv[1] * ty + inv[2]  * tz);
-    inv[7]  = -(inv[4] * tx + inv[5] * ty + inv[6]  * tz);
-    inv[11] = -(inv[8] * tx + inv[9] * ty + inv[10] * tz);
+    double tx = (double)m[3], ty = (double)m[7], tz = (double)m[11];
+    float inv[12] = {
+        (float)i0, (float)i1, (float)i2,  (float)(-(i0 * tx + i1 * ty + i2  * tz)),
+        (float)i4, (float)i5, (float)i6,  (float)(-(i4 * tx + i5 * ty + i6  * tz)),
+        (float)i8, (float)i9, (float)i10, (float)(-(i8 * tx + i9 * ty + i10 * tz)),
+    };
     memcpy(out_inv, inv, sizeof inv);
     return true;
 }
@@ -256,31 +271,35 @@ void ecs_mat3x4_decompose(const float m[12], float out_pos[3], float out_rot[4],
     out_pos[1] = m[7];
     out_pos[2] = m[11];
 
-    float sx = sqrtf(m[0] * m[0] + m[4] * m[4] + m[8]  * m[8]);
-    float sy = sqrtf(m[1] * m[1] + m[5] * m[5] + m[9]  * m[9]);
-    float sz = sqrtf(m[2] * m[2] + m[6] * m[6] + m[10] * m[10]);
+    double m0 = (double)m[0], m1 = (double)m[1], m2  = (double)m[2];
+    double m4 = (double)m[4], m5 = (double)m[5], m6  = (double)m[6];
+    double m8 = (double)m[8], m9 = (double)m[9], m10 = (double)m[10];
 
-    // Check handedness (negative determinant -> flip sx)
-    float cx = m[5] * m[10] - m[9] * m[6];
-    float cy = m[9] * m[2]  - m[1] * m[10];
-    float cz = m[1] * m[6]  - m[5] * m[2];
-    float det = m[0] * cx + m[4] * cy + m[8] * cz;
-    if (det < 0.0f) {
+    double sx = sqrt(m0 * m0 + m4 * m4 + m8  * m8);
+    double sy = sqrt(m1 * m1 + m5 * m5 + m9  * m9);
+    double sz = sqrt(m2 * m2 + m6 * m6 + m10 * m10);
+
+    // Check handedness in double precision (negative determinant -> flip sx)
+    double cx = m5 * m10 - m9 * m6;
+    double cy = m9 * m2  - m1 * m10;
+    double cz = m1 * m6  - m5 * m2;
+    double det = m0 * cx + m4 * cy + m8 * cz;
+    if (det < 0.0) {
         sx = -sx;
     }
 
-    out_scale[0] = sx;
-    out_scale[1] = sy;
-    out_scale[2] = sz;
+    out_scale[0] = (float)sx;
+    out_scale[1] = (float)sy;
+    out_scale[2] = (float)sz;
 
-    float isx = fabsf(sx) > 1.0e-7f ? (1.0f / sx) : 0.0f;
-    float isy = fabsf(sy) > 1.0e-7f ? (1.0f / sy) : 0.0f;
-    float isz = fabsf(sz) > 1.0e-7f ? (1.0f / sz) : 0.0f;
+    double isx = fabs(sx) > 1.0e-9 ? (1.0 / sx) : 0.0;
+    double isy = fabs(sy) > 1.0e-9 ? (1.0 / sy) : 0.0;
+    double isz = fabs(sz) > 1.0e-9 ? (1.0 / sz) : 0.0;
 
     float r[9] = {
-        m[0] * isx, m[1] * isy, m[2]  * isz,
-        m[4] * isx, m[5] * isy, m[6]  * isz,
-        m[8] * isx, m[9] * isy, m[10] * isz,
+        (float)(m0 * isx), (float)(m1 * isy), (float)(m2  * isz),
+        (float)(m4 * isx), (float)(m5 * isy), (float)(m6  * isz),
+        (float)(m8 * isx), (float)(m9 * isy), (float)(m10 * isz),
     };
     ecs_mat3_to_quat(r, out_rot);
 }
@@ -309,9 +328,9 @@ void ecs_set_local_trs(EcsWorld *w, EcsEntity e, const float pos[3],
         w->qw[d] = q[3];
     }
     if (scale != nullptr) {
-        w->sx[d] = fmaxf(scale[0], 0.05f);
-        w->sy[d] = fmaxf(scale[1], 0.05f);
-        w->sz[d] = fmaxf(scale[2], 0.05f);
+        w->sx[d] = sanitize_scale_component(scale[0]);
+        w->sy[d] = sanitize_scale_component(scale[1]);
+        w->sz[d] = sanitize_scale_component(scale[2]);
     }
     w->dirty[d] |= (uint8_t)(ECS_DIRTY_LOCAL | ECS_DIRTY_WORLD);
 }
@@ -349,9 +368,9 @@ void ecs_set_local_scale(EcsWorld *w, EcsEntity e, float sx, float sy, float sz)
     if (d == ECS_INVALID_DENSE) {
         return;
     }
-    w->sx[d] = fmaxf(sx, 0.05f);
-    w->sy[d] = fmaxf(sy, 0.05f);
-    w->sz[d] = fmaxf(sz, 0.05f);
+    w->sx[d] = sanitize_scale_component(sx);
+    w->sy[d] = sanitize_scale_component(sy);
+    w->sz[d] = sanitize_scale_component(sz);
     w->dirty[d] |= (uint8_t)(ECS_DIRTY_LOCAL | ECS_DIRTY_WORLD);
 }
 
@@ -400,9 +419,9 @@ void ecs_set_world_trs(EcsWorld *w, EcsEntity e, const float pos[3],
     };
     ecs_quat_norm(target_rot);
     float target_scl[3] = {
-        scale != nullptr ? fmaxf(scale[0], 0.05f) : w->world_scl[d][0],
-        scale != nullptr ? fmaxf(scale[1], 0.05f) : w->world_scl[d][1],
-        scale != nullptr ? fmaxf(scale[2], 0.05f) : w->world_scl[d][2],
+        scale != nullptr ? sanitize_scale_component(scale[0]) : w->world_scl[d][0],
+        scale != nullptr ? sanitize_scale_component(scale[1]) : w->world_scl[d][1],
+        scale != nullptr ? sanitize_scale_component(scale[2]) : w->world_scl[d][2],
     };
 
     float target_m[12];
@@ -515,10 +534,68 @@ static void unlink_from_parent(EcsWorld *w, EcsEntity child, uint32_t cd) {
     w->next_sibling[cd] = ECS_NULL_ENTITY;
 }
 
+static uint32_t entity_live_depth(const EcsWorld *w, EcsEntity e) {
+    uint32_t depth = 0u;
+    EcsEntity cur = e;
+    while (cur != ECS_NULL_ENTITY && depth <= ECS_MAX_DEPTH) {
+        uint32_t d = ecs_dense_index(w, cur);
+        if (d == ECS_INVALID_DENSE) {
+            break;
+        }
+        EcsEntity p = w->parent[d];
+        if (p == ECS_NULL_ENTITY) {
+            break;
+        }
+        depth++;
+        cur = p;
+    }
+    return depth;
+}
+
+static uint32_t entity_subtree_height(const EcsWorld *w, EcsEntity root) {
+    uint32_t rd = ecs_dense_index(w, root);
+    if (rd == ECS_INVALID_DENSE || w->first_child[rd] == ECS_NULL_ENTITY) {
+        return 0u;
+    }
+    uint32_t q_dense[ECS_MAX_ENTITIES];
+    uint16_t q_rel[ECS_MAX_ENTITIES];
+    uint32_t head = 0u;
+    uint32_t tail = 0u;
+    uint32_t max_h = 0u;
+    q_dense[tail] = rd;
+    q_rel[tail]   = 0u;
+    tail++;
+
+    while (head < tail) {
+        uint32_t pd = q_dense[head];
+        uint16_t h  = q_rel[head];
+        head++;
+        EcsEntity ch = w->first_child[pd];
+        while (ch != ECS_NULL_ENTITY && tail < ECS_MAX_ENTITIES) {
+            uint32_t chd = ecs_dense_index(w, ch);
+            if (chd == ECS_INVALID_DENSE) {
+                break;
+            }
+            uint16_t ch_h = (uint16_t)(h + 1u);
+            if ((uint32_t)ch_h > max_h) {
+                max_h = (uint32_t)ch_h;
+            }
+            q_dense[tail] = chd;
+            q_rel[tail]   = ch_h;
+            tail++;
+            ch = w->next_sibling[chd];
+        }
+    }
+    return max_h;
+}
+
 bool ecs_set_parent(EcsWorld *w, EcsEntity child, EcsEntity new_parent, bool keep_world_pose) {
     uint32_t cd = ecs_dense_index(w, child);
     if (cd == ECS_INVALID_DENSE) {
         return false;
+    }
+    if (w->parent[cd] == new_parent) {
+        return true;
     }
     if (new_parent != ECS_NULL_ENTITY) {
         if (!ecs_alive(w, new_parent) || child == new_parent) {
@@ -529,12 +606,12 @@ bool ecs_set_parent(EcsWorld *w, EcsEntity child, EcsEntity new_parent, bool kee
             return false;
         }
         uint32_t npd = ecs_dense_index(w, new_parent);
-        if (w->depth[npd] + 1u >= ECS_MAX_DEPTH) {
+        uint32_t parent_depth = w->topo_dirty ? entity_live_depth(w, new_parent)
+                                              : (uint32_t)w->depth[npd];
+        uint32_t child_height = entity_subtree_height(w, child);
+        if (parent_depth + 1u + child_height >= ECS_MAX_DEPTH) {
             return false;
         }
-    }
-    if (w->parent[cd] == new_parent) {
-        return true;
     }
 
     float saved_world_m[12] = {0};
@@ -578,9 +655,9 @@ bool ecs_set_parent(EcsWorld *w, EcsEntity child, EcsEntity new_parent, bool kee
         ecs_mat3x4_decompose(new_local_m, lp, lq, ls);
         w->lx[cd] = lp[0]; w->ly[cd] = lp[1]; w->lz[cd] = lp[2];
         w->qx[cd] = lq[0]; w->qy[cd] = lq[1]; w->qz[cd] = lq[2]; w->qw[cd] = lq[3];
-        w->sx[cd] = fmaxf(ls[0], 0.05f);
-        w->sy[cd] = fmaxf(ls[1], 0.05f);
-        w->sz[cd] = fmaxf(ls[2], 0.05f);
+        w->sx[cd] = sanitize_scale_component(ls[0]);
+        w->sy[cd] = sanitize_scale_component(ls[1]);
+        w->sz[cd] = sanitize_scale_component(ls[2]);
     }
 
     w->dirty[cd] |= (uint8_t)(ECS_DIRTY_LOCAL | ECS_DIRTY_WORLD);
@@ -595,7 +672,10 @@ EcsEntity ecs_get_parent(const EcsWorld *w, EcsEntity e) {
 
 uint32_t ecs_get_depth(const EcsWorld *w, EcsEntity e) {
     uint32_t d = ecs_dense_index(w, e);
-    return d != ECS_INVALID_DENSE ? (uint32_t)w->depth[d] : 0u;
+    if (d == ECS_INVALID_DENSE) {
+        return 0u;
+    }
+    return w->topo_dirty ? entity_live_depth(w, e) : (uint32_t)w->depth[d];
 }
 
 uint32_t ecs_count_children(const EcsWorld *w, EcsEntity e) {
@@ -648,26 +728,28 @@ static void rebuild_topology_buckets(EcsWorld *w) {
 static void update_world_bounds(EcsWorld *w, uint32_t d) {
     const float *m   = w->world_m[d];
     const float *ext = w->local_ext[d];
-    // Arvo exact OBB -> world AABB transform in 9 FMAs
+    float wc[3];
+    ecs_mat3x4_transform_point(m, w->local_center[d], wc);
+    // Arvo exact OBB -> world AABB transform in 9 FMAs around transformed local center
     float wx = fabsf(m[0]) * ext[0] + fabsf(m[1]) * ext[1] + fabsf(m[2])  * ext[2];
     float wy = fabsf(m[4]) * ext[0] + fabsf(m[5]) * ext[1] + fabsf(m[6])  * ext[2];
     float wz = fabsf(m[8]) * ext[0] + fabsf(m[9]) * ext[1] + fabsf(m[10]) * ext[2];
 
-    w->world_aabb_min[d][0] = m[3]  - wx;
-    w->world_aabb_min[d][1] = m[7]  - wy;
-    w->world_aabb_min[d][2] = m[11] - wz;
-    w->world_aabb_max[d][0] = m[3]  + wx;
-    w->world_aabb_max[d][1] = m[7]  + wy;
-    w->world_aabb_max[d][2] = m[11] + wz;
+    w->world_aabb_min[d][0] = wc[0] - wx;
+    w->world_aabb_min[d][1] = wc[1] - wy;
+    w->world_aabb_min[d][2] = wc[2] - wz;
+    w->world_aabb_max[d][0] = wc[0] + wx;
+    w->world_aabb_max[d][1] = wc[1] + wy;
+    w->world_aabb_max[d][2] = wc[2] + wz;
 
     float c0 = sqrtf(m[0] * m[0] + m[4] * m[4] + m[8]  * m[8]);
     float c1 = sqrtf(m[1] * m[1] + m[5] * m[5] + m[9]  * m[9]);
     float c2 = sqrtf(m[2] * m[2] + m[6] * m[6] + m[10] * m[10]);
     float ms = fmaxf(c0, fmaxf(c1, c2));
-    w->bound_scale[d]     = ms > 1.0e-5f ? ms : 1.0f;
-    w->world_sphere[d][0] = m[3];
-    w->world_sphere[d][1] = m[7];
-    w->world_sphere[d][2] = m[11];
+    w->bound_scale[d]     = (isfinite(ms) && ms > 1.0e-7f) ? ms : 1.0e-7f;
+    w->world_sphere[d][0] = wc[0];
+    w->world_sphere[d][1] = wc[1];
+    w->world_sphere[d][2] = wc[2];
     w->world_sphere[d][3] = w->local_rad[d] * w->bound_scale[d];
 }
 

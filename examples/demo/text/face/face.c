@@ -9,6 +9,7 @@
 
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -52,7 +53,7 @@ static hb_buffer_t *s_buf = nullptr;
 static FaceSlot s_face[TEXT_FACE_COUNT];
 static uint32_t s_epoch[TEXT_FACE_COUNT];
 static SdfSlot s_sdf[k_sdf_slots];
-static uint8_t s_slab[k_sdf_bytes];
+static uint8_t *s_slab = nullptr;
 static uint32_t s_slab_used = 0;
 static bool s_sdf_warned = false;
 static bool s_ready = false;
@@ -443,6 +444,8 @@ void text_face_shutdown(void) {
         FT_Done_FreeType(s_lib);
         s_lib = nullptr;
     }
+    free(s_slab);
+    s_slab = nullptr;
     memset(s_sdf, 0, sizeof s_sdf);
     memset(s_epoch, 0, sizeof s_epoch);
     s_slab_used = 0;
@@ -520,6 +523,12 @@ static bool copy_bitmap(const FT_Bitmap *bitmap, uint32_t *offset, uint16_t *wid
     uint32_t w = bitmap->width;
     uint32_t h = bitmap->rows;
     uint32_t bytes = w * h;
+    if (s_slab == nullptr) {
+        s_slab = (uint8_t *)malloc(k_sdf_bytes);
+        if (s_slab == nullptr) {
+            return false;
+        }
+    }
     if (bytes > k_sdf_bytes - s_slab_used) {
         if (!s_sdf_warned) {
             fprintf(stderr, "[Text Error] SDF cache is full\n");
@@ -554,7 +563,7 @@ bool text_face_glyph(uint32_t face, uint32_t glyph, TextSdf *out) {
     }
     SdfSlot *cached = sdf_find(face, glyph, false);
     if (cached != nullptr) {
-        out->bytes = cached->width == 0 ? nullptr : s_slab + cached->offset;
+        out->bytes = (cached->width == 0 || s_slab == nullptr) ? nullptr : s_slab + cached->offset;
         out->width = cached->width;
         out->rows = cached->rows;
         out->left = cached->left;

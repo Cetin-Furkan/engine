@@ -13,8 +13,12 @@ void scene_begin_frame(uint32_t width, uint32_t height, const SceneViewParams *v
         g_scene.cur_work_items   = 0u;
         g_scene.cur_blend_items  = 0u;
         g_scene.cur_deform_slots = 0u;
+        g_scene.cur_skin_slots   = 0u;
+        g_scene.cur_skin_bones   = 0u;
         g_scene.blend_entry_cnt  = 0u;
         g_scene.any_two_sided    = false;
+        g_scene.any_alpha_mask   = false;
+        g_scene.any_skinned      = false;
         return;
     }
     g_scene.frame_slot       = (uint32_t)(g_scene.frame_counter % K_SCENE_CULL_RING_SLOTS);
@@ -22,9 +26,18 @@ void scene_begin_frame(uint32_t width, uint32_t height, const SceneViewParams *v
     g_scene.cur_work_items   = 0u;
     g_scene.cur_blend_items  = 0u;
     g_scene.cur_deform_slots = 0u;
+    g_scene.cur_skin_slots   = 0u;
+    g_scene.cur_skin_bones   = 0u;
     g_scene.blend_entry_cnt  = 0u;
     g_scene.any_two_sided    = false;
+    g_scene.any_alpha_mask   = false;
+    g_scene.any_skinned      = false;
     g_scene.cur_view         = *view;
+    if (g_scene.gpu_ready && g_scene.cull_buf.map != nullptr) {
+        SceneCullSlot *cslot = scene_cull_slot_cpu(g_scene.frame_slot);
+        cslot->skin_palette.total_bones = 0u;
+        cslot->skin_palette.slot_count  = 0u;
+    }
 }
 
 static float mat3x4_spectral_bound(const float m[12]) {
@@ -283,6 +296,7 @@ static void submit_gi_proxy_impl(uint32_t proxy_kind, const float c_world[3],
     }
     LightingProxy proxy = {0};
     lighting_proxy_fill_quat(&proxy, proxy_kind, c_world, p_ext, rot_q, rgh, alb, emi);
+    proxy.flags |= K_LIGHTING_PROXY_FLAG_SCENE;
     lighting_submit_proxy(&proxy);
 }
 
@@ -313,7 +327,7 @@ static void submit_instance_impl(uint32_t mesh_id, const float world_m[12],
                                  float squash, float roughness, float depth_bias,
                                  uint32_t mat_index, uint32_t pbr_mat_id,
                                  uint32_t flags, uint32_t entity_id,
-                                 uint32_t deform_slot) {
+                                 uint32_t deform_slot, uint32_t skin_slot) {
     if (!g_scene.ready || world_m == nullptr || mesh_id >= g_scene.mesh_count ||
         !g_scene.meshes[mesh_id].used || g_scene.meshes[mesh_id].meshlet_count == 0u ||
         g_scene.cur_instances >= K_SCENE_MAX_INSTANCES) {
@@ -322,6 +336,10 @@ static void submit_instance_impl(uint32_t mesh_id, const float world_m[12],
     if (deform_slot > g_scene.cur_deform_slots || deform_slot > K_SCENE_MAX_DEFORM_SLOTS) {
         deform_slot = 0u;
     }
+    if (skin_slot > g_scene.cur_skin_slots || skin_slot > K_SCENE_MAX_SKIN_SLOTS) {
+        skin_slot = 0u;
+    }
+    const uint32_t packed_slots = (deform_slot & 0xFFu) | ((skin_slot & 0xFFu) << 8u);
     SceneMeshRecord *rec = &g_scene.meshes[mesh_id];
     const bool is_blend = (flags & SCENE_INST_FLAG_ALPHA_BLEND) != 0u;
     if (!is_blend && g_scene.cur_work_items + rec->meshlet_count > K_SCENE_MAX_DRAWS) {
@@ -343,6 +361,12 @@ static void submit_instance_impl(uint32_t mesh_id, const float world_m[12],
     if (!is_blend && (flags & SCENE_INST_FLAG_TWO_SIDED) != 0u) {
         g_scene.any_two_sided = true;
     }
+    if (!is_blend && (flags & SCENE_INST_FLAG_ALPHA_MASK) != 0u) {
+        g_scene.any_alpha_mask = true;
+    }
+    if (!is_blend && (flags & SCENE_INST_FLAG_SKINNED) != 0u) {
+        g_scene.any_skinned = true;
+    }
 
     const float bound_scale = mat3x4_spectral_bound(world_m);
     SceneCullSlot *slot = scene_cull_slot_cpu(g_scene.frame_slot);
@@ -359,7 +383,7 @@ static void submit_instance_impl(uint32_t mesh_id, const float world_m[12],
         .flags         = flags,
         .entity_id     = entity_id,
         .pbr_mat_id    = pbr_mat_id,
-        .deform_slot   = deform_slot,
+        .deform_slot   = packed_slots,
     };
     memcpy(inst.world_m, world_m, sizeof inst.world_m);
     slot->instances[inst_idx] = inst;
@@ -453,42 +477,69 @@ uint32_t scene_submit_deform_field(const SceneDeformNode *nodes,
     return idx + 1u;
 }
 
-void scene_submit_skin_palette(const float bone_matrices[][12], uint32_t bone_count,
-                               float max_joint_pad) {
+uint32_t scene_submit_skin_palette(const float bone_matrices[][12], uint32_t bone_count,
+                                   float max_joint_pad) {
     if (!g_scene.ready || !g_scene.gpu_ready || g_scene.cull_buf.map == nullptr ||
-        bone_matrices == nullptr || bone_count == 0u) {
-        return;
+        bone_matrices == nullptr || bone_count == 0u ||
+        g_scene.cur_skin_slots >= K_SCENE_MAX_SKIN_SLOTS) {
+        return 0u;
     }
-    const uint32_t cnt = bone_count > K_SCENE_MAX_SKIN_BONES ? K_SCENE_MAX_SKIN_BONES : bone_count;
+    uint32_t cnt = bone_count > K_SCENE_MAX_SKIN_BONES ? K_SCENE_MAX_SKIN_BONES : bone_count;
+    if (g_scene.cur_skin_bones >= K_SCENE_SKIN_POOL_BONES) {
+        return 0u;
+    }
+    const uint32_t avail = K_SCENE_SKIN_POOL_BONES - g_scene.cur_skin_bones;
+    if (cnt > avail) {
+        cnt = avail;
+    }
+    const uint32_t sidx = g_scene.cur_skin_slots++;
+    const uint32_t boff = g_scene.cur_skin_bones;
+    g_scene.cur_skin_bones += cnt;
+
     SceneCullSlot    *cslot = scene_cull_slot_cpu(g_scene.frame_slot);
     SceneSkinPalette *pal   = &cslot->skin_palette;
-    pal->bone_count    = cnt;
-    pal->max_joint_pad = fmaxf(max_joint_pad, 0.0f);
+    pal->slots[sidx] = (SceneSkinRange){
+        .bone_offset   = boff,
+        .bone_count    = cnt,
+        .max_joint_pad = fmaxf(max_joint_pad, 0.0f),
+        .pad0          = 0u,
+    };
+    pal->slot_count  = g_scene.cur_skin_slots;
+    pal->total_bones = g_scene.cur_skin_bones;
     for (uint32_t b = 0u; b < cnt; ++b) {
-        memcpy(pal->bones[b].r0, &bone_matrices[b][0], 4u * sizeof(float));
-        memcpy(pal->bones[b].r1, &bone_matrices[b][4], 4u * sizeof(float));
-        memcpy(pal->bones[b].r2, &bone_matrices[b][8], 4u * sizeof(float));
+        memcpy(pal->bones[boff + b].r0, &bone_matrices[b][0], 4u * sizeof(float));
+        memcpy(pal->bones[boff + b].r1, &bone_matrices[b][4], 4u * sizeof(float));
+        memcpy(pal->bones[boff + b].r2, &bone_matrices[b][8], 4u * sizeof(float));
     }
+    return sidx + 1u;
 }
 
 void scene_submit_instance(uint32_t mesh_id, const float world_m[12],
                            float squash, float roughness, float depth_bias,
                            uint32_t mat_index, uint32_t flags, uint32_t entity_id) {
     submit_instance_impl(mesh_id, world_m, squash, roughness, depth_bias,
-                         mat_index, 0u, flags, entity_id, 0u);
+                         mat_index, 0u, flags, entity_id, 0u, 0u);
 }
 
 void scene_submit_instance_pbr(uint32_t mesh_id, const float world_m[12],
                                uint32_t pbr_mat_id, uint32_t flags, uint32_t entity_id) {
     submit_instance_impl(mesh_id, world_m, 0.0f, 0.0f, 0.0f,
-                         0u, pbr_mat_id, flags | SCENE_INST_FLAG_PBR, entity_id, 0u);
+                         0u, pbr_mat_id, flags | SCENE_INST_FLAG_PBR, entity_id, 0u, 0u);
 }
 
 void scene_submit_instance_pbr_deform(uint32_t mesh_id, const float world_m[12],
                                       uint32_t pbr_mat_id, uint32_t flags,
                                       uint32_t entity_id, uint32_t deform_slot) {
     submit_instance_impl(mesh_id, world_m, 0.0f, 0.0f, 0.0f,
-                         0u, pbr_mat_id, flags | SCENE_INST_FLAG_PBR, entity_id, deform_slot);
+                         0u, pbr_mat_id, flags | SCENE_INST_FLAG_PBR, entity_id, deform_slot, 0u);
+}
+
+void scene_submit_instance_pbr_skinned(uint32_t mesh_id, const float world_m[12],
+                                       uint32_t pbr_mat_id, uint32_t flags,
+                                       uint32_t entity_id, uint32_t deform_slot,
+                                       uint32_t skin_slot) {
+    submit_instance_impl(mesh_id, world_m, 0.0f, 0.0f, 0.0f,
+                         0u, pbr_mat_id, flags | SCENE_INST_FLAG_PBR, entity_id, deform_slot, skin_slot);
 }
 
 static void cmd_push_sampled_image(VkCommandBuffer cmd, VkPipelineBindPoint bind_point,
@@ -527,6 +578,11 @@ static void cmd_push_resolve_descriptors(VkCommandBuffer cmd, VkPipelineLayout l
     lighting_get_ibl_descriptors(&env_view, &env_sampler, &env_layout,
                                  &lut_view, &lut_sampler, &lut_layout);
 
+    VkImageView   gi_view    = VK_NULL_HANDLE;
+    VkSampler     gi_sampler = VK_NULL_HANDLE;
+    VkImageLayout gi_layout  = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    lighting_get_gi_descriptor(&gi_view, &gi_sampler, &gi_layout);
+
     VkDescriptorImageInfo vis_info = {
         .sampler     = VK_NULL_HANDLE,
         .imageView   = vis_view,
@@ -549,7 +605,12 @@ static void cmd_push_resolve_descriptors(VkCommandBuffer cmd, VkPipelineLayout l
         .imageView   = lut_view,
         .imageLayout = lut_layout,
     };
-    VkWriteDescriptorSet writes[4] = {
+    VkDescriptorImageInfo gi_info = {
+        .sampler     = gi_sampler,
+        .imageView   = gi_view,
+        .imageLayout = gi_layout,
+    };
+    VkWriteDescriptorSet writes[5] = {
         {
             .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet          = VK_NULL_HANDLE,
@@ -586,8 +647,17 @@ static void cmd_push_resolve_descriptors(VkCommandBuffer cmd, VkPipelineLayout l
             .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             .pImageInfo      = &lut_info,
         },
+        {
+            .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet          = VK_NULL_HANDLE,
+            .dstBinding      = 4u,
+            .dstArrayElement = 0u,
+            .descriptorCount = 1u,
+            .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo      = &gi_info,
+        },
     };
-    vulkan_cmd_push_descriptors(g_scene.vk, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0u, 4u, writes);
+    vulkan_cmd_push_descriptors(g_scene.vk, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0u, 5u, writes);
 }
 
 static void bind_bindless_set(VkCommandBuffer cmd, VkPipelineLayout layout) {
@@ -800,7 +870,7 @@ void scene_prepare_draw(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
         if (g_scene.hiz_policy == SCENE_HIZ_ON) {
             want_hiz = true;
         } else if (g_scene.hiz_policy == SCENE_HIZ_AUTO) {
-            want_hiz = (g_scene.cur_work_items >= hiz_auto_min);
+            want_hiz = (g_scene.cur_work_items >= hiz_auto_min) || g_scene.any_skinned;
         }
     }
 
@@ -1110,6 +1180,8 @@ void scene_draw_shadow(VkCommandBuffer cmd, const float light_clip_vp[16]) {
     if (!vulkan_gfx_bind(g_scene.vk, cmd, &g_scene.shadow_gfx)) {
         return;
     }
+    // Backface-cull solid shadow casters (cuts shadow rasterization by ~50% with zero acne!)
+    vkCmdSetCullMode(cmd, g_scene.any_two_sided ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT);
     SceneShadowPush push = {
         .meshlets_bda  = g_scene.geom_slab.address + K_SCENE_SLAB_OFF_MESHLETS,
         .vertices_bda  = g_scene.geom_slab.address + K_SCENE_SLAB_OFF_VERTICES,
@@ -1118,7 +1190,70 @@ void scene_draw_shadow(VkCommandBuffer cmd, const float light_clip_vp[16]) {
     };
     memcpy(push.light_vp, light_clip_vp, sizeof push.light_vp);
     vulkan_cmd_push(cmd, g_scene.shadow_layout, VK_SHADER_STAGE_VERTEX_BIT, sizeof push, &push);
-    vkCmdDraw(cmd, K_SCENE_MESHLET_MAX_TRIS * 3u, g_scene.cur_work_items, 0u, 0u);
+
+    // Per-cascade orthographic frustum culling over active instances: skips off-cascade casters!
+    const float sx = sqrtf(light_clip_vp[0]*light_clip_vp[0] + light_clip_vp[1]*light_clip_vp[1] + light_clip_vp[2]*light_clip_vp[2]);
+    const float sy = sqrtf(light_clip_vp[4]*light_clip_vp[4] + light_clip_vp[5]*light_clip_vp[5] + light_clip_vp[6]*light_clip_vp[6]);
+    const float sz = sqrtf(light_clip_vp[8]*light_clip_vp[8] + light_clip_vp[9]*light_clip_vp[9] + light_clip_vp[10]*light_clip_vp[10]);
+
+    const SceneCullSlot *cslot = scene_cull_slot_cpu(g_scene.frame_slot);
+    uint32_t work_cursor  = 0u;
+    uint32_t run_start    = 0u;
+    uint32_t run_count    = 0u;
+    uint32_t run_max_tris = 0u;
+
+    for (uint32_t i = 0u; i < g_scene.cur_instances; ++i) {
+        const SceneInstance *inst = &cslot->instances[i];
+        if ((inst->flags & SCENE_INST_FLAG_ALPHA_BLEND) != 0u) {
+            continue;
+        }
+        const uint32_t ml_n = inst->meshlet_count;
+        const uint32_t mt   = (inst->mesh_id < g_scene.mesh_count && g_scene.meshes[inst->mesh_id].max_ml_tris > 0u)
+                            ? g_scene.meshes[inst->mesh_id].max_ml_tris
+                            : K_SCENE_MESHLET_MAX_TRIS;
+        const float cx = g_scene.inst_bounds[i][0];
+        const float cy = g_scene.inst_bounds[i][1];
+        const float cz = g_scene.inst_bounds[i][2];
+        float skin_pad = 0.0f;
+        if ((inst->flags & SCENE_INST_FLAG_SKINNED) != 0u) {
+            uint32_t sk_slot = (inst->deform_slot >> 8u) & 0xFFu;
+            if (sk_slot == 0u) sk_slot = 1u;
+            if (sk_slot <= g_scene.cur_skin_slots && sk_slot <= K_SCENE_MAX_SKIN_SLOTS) {
+                skin_pad = cslot->skin_palette.slots[sk_slot - 1u].max_joint_pad * inst->bound_scale + 4.0f;
+            } else {
+                skin_pad = 18.0f;
+            }
+        }
+        const float r  = g_scene.inst_bounds[i][3] + skin_pad;
+
+        const float lx = light_clip_vp[0]*cx + light_clip_vp[1]*cy + light_clip_vp[2]*cz + light_clip_vp[3];
+        const float ly = light_clip_vp[4]*cx + light_clip_vp[5]*cy + light_clip_vp[6]*cz + light_clip_vp[7];
+        const float lz = light_clip_vp[8]*cx + light_clip_vp[9]*cy + light_clip_vp[10]*cz + light_clip_vp[11];
+        const bool visible = (fabsf(lx) <= 1.0f + r * sx) &&
+                             (fabsf(ly) <= 1.0f + r * sy) &&
+                             (lz + r * sz >= 0.0f && lz - r * sz <= 1.0f);
+
+        if (visible) {
+            // Split batch if vertex count differs materially so low-tri streaming chunks
+            // never launch 372 wasted vertex slots per meshlet!
+            if (run_count > 0u && mt != run_max_tris) {
+                vkCmdDraw(cmd, run_max_tris * 3u, run_count, 0u, run_start);
+                run_count = 0u;
+            }
+            if (run_count == 0u) {
+                run_start    = work_cursor;
+                run_max_tris = mt;
+            }
+            run_count += ml_n;
+        } else if (run_count > 0u) {
+            vkCmdDraw(cmd, run_max_tris * 3u, run_count, 0u, run_start);
+            run_count = 0u;
+        }
+        work_cursor += ml_n;
+    }
+    if (run_count > 0u) {
+        vkCmdDraw(cmd, run_max_tris * 3u, run_count, 0u, run_start);
+    }
 }
 
 static void draw_translucent_pass(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
@@ -1147,37 +1282,54 @@ static void draw_translucent_pass(VkCommandBuffer cmd, uint32_t width, uint32_t 
     vkCmdDraw(cmd, K_SCENE_MESHLET_MAX_TRIS * 3u, g_scene.cur_blend_items, 0u, 0u);
 }
 
-void scene_draw(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
+void scene_draw_opaque(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
     if (!g_scene.ready || !g_scene.prepared_this_frame || cmd == VK_NULL_HANDLE ||
-        width == 0u || height == 0u || (g_scene.cur_work_items == 0u && g_scene.cur_blend_items == 0u)) {
+        width == 0u || height == 0u || g_scene.cur_work_items == 0u) {
         return;
     }
 
-    if (g_scene.cur_work_items > 0u) {
-        if (g_scene.visbuf_enabled && g_scene.vis_color.view != VK_NULL_HANDLE) {
-            if (vulkan_gfx_bind(g_scene.vk, cmd, &g_scene.resolve_gfx)) {
-                SceneDrawPush push = {
-                    .meshlets_bda   = g_scene.geom_slab.address + K_SCENE_SLAB_OFF_MESHLETS,
-                    .vertices_bda   = g_scene.geom_slab.address + K_SCENE_SLAB_OFF_VERTICES,
-                    .triangles_bda  = g_scene.geom_slab.address + K_SCENE_SLAB_OFF_TRIANGLES,
-                    .cull_slot_bda  = scene_cull_slot_bda(g_scene.frame_slot),
-                    .pbr_mats_bda   = texture_materials_bda(),
-                    .width          = width,
-                    .height         = height,
-                    .phase_cmd_mode = 0u,
-                    .draw_flags     = g_scene.any_two_sided ? 1u : 0u,
-                    .view           = g_scene.cur_view,
-                };
-                cmd_push_resolve_descriptors(cmd, g_scene.resolve_layout, g_scene.vis_color.view);
-                bind_bindless_set(cmd, g_scene.resolve_layout);
-                vulkan_cmd_push(cmd, g_scene.resolve_layout,
-                                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                                sizeof push, &push);
-                vkCmdDraw(cmd, 3u, 1u, 0u, 0u);
-                g_scene.screen_last_pt = g_scene.cur_signal_point;
+    if (g_scene.visbuf_enabled && g_scene.vis_color.view != VK_NULL_HANDLE) {
+        if (vulkan_gfx_bind(g_scene.vk, cmd, &g_scene.resolve_gfx)) {
+            SceneDrawPush push = {
+                .meshlets_bda   = g_scene.geom_slab.address + K_SCENE_SLAB_OFF_MESHLETS,
+                .vertices_bda   = g_scene.geom_slab.address + K_SCENE_SLAB_OFF_VERTICES,
+                .triangles_bda  = g_scene.geom_slab.address + K_SCENE_SLAB_OFF_TRIANGLES,
+                .cull_slot_bda  = scene_cull_slot_bda(g_scene.frame_slot),
+                .pbr_mats_bda   = texture_materials_bda(),
+                .width          = width,
+                .height         = height,
+                .phase_cmd_mode = 0u,
+                .draw_flags     = g_scene.any_two_sided ? 1u : 0u,
+                .view           = g_scene.cur_view,
+            };
+            cmd_push_resolve_descriptors(cmd, g_scene.resolve_layout, g_scene.vis_color.view);
+            bind_bindless_set(cmd, g_scene.resolve_layout);
+            vulkan_cmd_push(cmd, g_scene.resolve_layout,
+                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                            sizeof push, &push);
+            vkCmdDraw(cmd, 3u, 1u, 0u, 0u);
+            g_scene.screen_last_pt = g_scene.cur_signal_point;
+        }
+    } else {
+        // Fast MSAA Depth Pre-Pass (0 fragment work) when all opaque draws are solid single-sided:
+        // primes exact Reverse-Z depth so Intel Xe Hardware Early-Z discards 100% of overdraw
+        // during the heavy PBR+SSS+CSM+GI pass via dynamic depthWrite=FALSE, depthCompare=EQUAL!
+        bool did_zpre = false;
+        if (!g_scene.any_alpha_mask && !g_scene.any_two_sided &&
+            vulkan_gfx_bind(g_scene.vk, cmd, &g_scene.zpre_gfx)) {
+            vkCmdSetCullMode(cmd, VK_CULL_MODE_BACK_BIT);
+            emit_indirect_draws(cmd, g_scene.draw_layout, 0u, width, height);
+            if (g_scene.used_hiz_this_frame) {
+                emit_indirect_draws(cmd, g_scene.draw_layout, 1u, width, height);
             }
-        } else if (vulkan_gfx_bind(g_scene.vk, cmd, &g_scene.meshlet_gfx)) {
+            did_zpre = true;
+        }
+        if (vulkan_gfx_bind(g_scene.vk, cmd, &g_scene.meshlet_gfx)) {
             vkCmdSetCullMode(cmd, g_scene.any_two_sided ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT);
+            if (did_zpre) {
+                vkCmdSetDepthWriteEnable(cmd, VK_FALSE);
+                vkCmdSetDepthCompareOp(cmd, VK_COMPARE_OP_EQUAL);
+            }
             lighting_bind_shadow(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_scene.meshlet_layout);
             bind_bindless_set(cmd, g_scene.meshlet_layout);
             emit_indirect_draws(cmd, g_scene.meshlet_layout, 0u, width, height);
@@ -1186,7 +1338,13 @@ void scene_draw(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
             }
         }
     }
+}
 
+void scene_draw_translucent(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
+    if (!g_scene.ready || !g_scene.prepared_this_frame || cmd == VK_NULL_HANDLE ||
+        width == 0u || height == 0u || g_scene.cur_blend_items == 0u) {
+        return;
+    }
     draw_translucent_pass(cmd, width, height);
 }
 

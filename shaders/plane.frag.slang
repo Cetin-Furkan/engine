@@ -18,6 +18,9 @@ Sampler2D g_ibl_env;
 [[vk::binding(3, 0)]]
 Sampler2D g_ibl_brdf_lut;
 
+[[vk::binding(4, 0)]]
+Sampler2D g_gi_tex;
+
 struct ScreenPush {
     uint     width;
     uint     height;
@@ -183,12 +186,16 @@ float4 main(float4 frag : SV_Position) : SV_Target0 {
         return float4(max(sky_hdr, float3(0.0)), 1.0);
     }
 
-    // Only evaluate physical atmospheric scattering where horizon fog actually mixes (> 0.001)
+    // Sample pre-baked octahedral sky env mip0 for horizon fog (1 texture tap vs full Rayleigh+Mie!)
     float3 sky_hdr = float3(0.0);
-    if (sky_mix > 0.001) {
-        sky_hdr = (debug_view != 0u)
-            ? float3(0.018, 0.022, 0.032)
-            : lighting_eval_physical_sky(rd, sun_dir, turbidity, false);
+    if (sky_mix > 0.002) {
+        if (debug_view != 0u) {
+            sky_hdr = float3(0.018, 0.022, 0.032);
+        } else if (has_ext && ext->ibl_ready != 0u && ext->ibl_mip_count > 0u) {
+            sky_hdr = g_ibl_env.SampleLevel(lighting_oct_env_encode(rd), 0.0).rgb;
+        } else {
+            sky_hdr = lighting_eval_physical_sky(rd, sun_dir, turbidity, false);
+        }
     }
 
     // World-space derivative anti-aliased multi-scale architectural grid
@@ -220,14 +227,13 @@ float4 main(float4 frag : SV_Position) : SV_Target0 {
                   ? lighting_sample_shadow_csm_bda(pc.view.materials, g_shadow_map, wp, wnrm, frag.xy, cascade_idx)
                   : 1.0;
 
-    // Live 2026 SSILVB contact AO & Split HRC colored indirect bounce pools
+    // Live 2026 SSILVB contact AO & Split HRC colored indirect bounce pools (1-tap hardware GI fetch!)
     float  ao       = 1.0;
-    float3 bent_n   = vnrm;
     float3 ind_rgb  = float3(0.0);
     bool   have_gi  = false;
     float3 vp_floor = view_of(wp, pc.view.q, pc.view.cam);
     if (gi_on && pc.view.materials != 0ull) {
-        have_gi = lighting_sample_gi(pc.view.materials, frag.xy, vp_floor.z, vnrm, ao, bent_n, ind_rgb);
+        have_gi = lighting_sample_gi_tex(pc.view.materials, g_gi_tex, frag.xy, ao, ind_rgb);
     }
 
     // Cook-Torrance floor BRDF (matte architectural studio surface, roughness = 0.56)

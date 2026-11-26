@@ -19,7 +19,9 @@ enum : uint32_t {
     K_SCENE_MAX_INSTANCES     = 512u,
     K_SCENE_MAX_DEFORM_SLOTS  = 16u,
     K_SCENE_DEFORM_MAX_NODES  = 24u,
-    K_SCENE_MAX_SKIN_BONES    = 16u,
+    K_SCENE_MAX_SKIN_BONES    = 128u,
+    K_SCENE_SKIN_POOL_BONES   = 256u,
+    K_SCENE_MAX_SKIN_SLOTS    = 8u,
     K_SCENE_INVALID_MESH      = 0xFFFFFFFFu,
 };
 
@@ -140,32 +142,47 @@ typedef struct SceneSkinBone {
 
 static_assert(sizeof(SceneSkinBone) == 48u, "SceneSkinBone must be 48 bytes");
 
-// 832-byte (64B-aligned) GPU bone palette uploaded per frame into SceneCullSlot.
+// 16-byte bone palette range header for multi-skeleton frames (up to 8 skeletons, 128 bones each).
+typedef struct SceneSkinRange {
+    uint32_t bone_offset;
+    uint32_t bone_count;
+    float    max_joint_pad;
+    uint32_t pad0;
+} SceneSkinRange;
+
+static_assert(sizeof(SceneSkinRange) == 16u, "SceneSkinRange must be 16 bytes");
+
+// 12480-byte (64B-aligned) unified GPU bone palette pool uploaded per frame into SceneCullSlot.
 typedef struct SceneSkinPalette {
-    alignas(64) uint32_t bone_count;
-    float                max_joint_pad;
+    alignas(64) uint32_t total_bones;
+    uint32_t             slot_count;
     uint32_t             pad[14];
-    SceneSkinBone        bones[K_SCENE_MAX_SKIN_BONES];
+    SceneSkinRange       slots[K_SCENE_MAX_SKIN_SLOTS];
+    SceneSkinBone        bones[K_SCENE_SKIN_POOL_BONES];
 } SceneSkinPalette;
 
-static_assert(sizeof(SceneSkinPalette) == 832u, "SceneSkinPalette must be 832 bytes");
+static_assert(sizeof(SceneSkinPalette) == 12480u, "SceneSkinPalette must be 12480 bytes");
 
-// Pack 3-bone smooth linear-blend skinning indices + weights into ScenePackedVertex.pad0 (0 extra bytes).
+// Pack 3-bone smooth linear-blend skinning indices (0..127) + weights into ScenePackedVertex.pad0 (0 extra bytes).
+// Bit layout: bit 31 = enabled | b0:7 [0..6] | b1:7 [7..13] | b2:7 [14..20] | w0:5 [21..25] | w1:5 [26..30]
 static inline uint32_t scene_pack_skin3(uint32_t b0, uint32_t b1, uint32_t b2,
                                         float w0, float w1) {
     if (w0 < 0.0f) w0 = 0.0f; else if (w0 > 1.0f) w0 = 1.0f;
     if (w1 < 0.0f) w1 = 0.0f; else if (w1 > 1.0f - w0) w1 = 1.0f - w0;
-    uint32_t q0 = (uint32_t)(w0 * 255.0f + 0.5f);
-    uint32_t q1 = (uint32_t)(w1 * 255.0f + 0.5f);
-    if (q0 + q1 > 255u) {
-        q1 = 255u - q0;
+    uint32_t q0 = (uint32_t)(w0 * 31.0f + 0.5f);
+    uint32_t q1 = (uint32_t)(w1 * 31.0f + 0.5f);
+    if (q0 > 31u) {
+        q0 = 31u;
+    }
+    if (q0 + q1 > 31u) {
+        q1 = 31u - q0;
     }
     return 0x80000000u |
-           (b0 & 0xFu) |
-           ((b1 & 0xFu) << 4u) |
-           ((b2 & 0xFu) << 8u) |
-           ((q0 & 0xFFu) << 12u) |
-           ((q1 & 0xFFu) << 20u);
+           (b0 & 0x7Fu) |
+           ((b1 & 0x7Fu) << 7u) |
+           ((b2 & 0x7Fu) << 14u) |
+           ((q0 & 0x1Fu) << 21u) |
+           ((q1 & 0x1Fu) << 26u);
 }
 
 // Legacy unindexed corner (compatible byte-for-byte with ObjCorner and MeshVertex).
@@ -289,6 +306,11 @@ SceneBarycentrics2D scene_eval_barycentrics_2d(const float clip0[4], const float
 [[nodiscard]] int scene_build_meshlets_pbr(const ScenePbrCorner *corners, uint32_t corner_count,
                                            bool has_uv, bool has_tangent,
                                            SceneMeshletBuild *out_build);
+[[nodiscard]] int scene_build_meshlets_skinned_pbr(const ScenePbrCorner *corners,
+                                                   const uint32_t *skin_packed,
+                                                   uint32_t corner_count,
+                                                   bool has_uv, bool has_tangent,
+                                                   SceneMeshletBuild *out_build);
 [[nodiscard]] int scene_build_meshlets_indexed_skinned_pbr(
     const ScenePbrCorner *verts, const uint32_t *skin_packed, uint32_t vert_count,
     const uint32_t *indices, uint32_t index_count,
@@ -308,6 +330,10 @@ void scene_shutdown(VulkanContext *vk);
                                            float default_roughness);
 [[nodiscard]] uint32_t scene_register_mesh_pbr(const ScenePbrCorner *corners, uint32_t corner_count,
                                                bool has_uv, bool has_tangent);
+[[nodiscard]] uint32_t scene_register_mesh_skinned_pbr(const ScenePbrCorner *corners,
+                                                       const uint32_t *skin_packed,
+                                                       uint32_t corner_count,
+                                                       bool has_uv, bool has_tangent);
 [[nodiscard]] uint32_t scene_register_mesh_prebaked(const SceneMeshlet *meshlets, uint32_t ml_cnt,
                                                     const ScenePackedVertex *verts, uint32_t vx_cnt,
                                                     const uint32_t *tris, uint32_t tr_cnt);
@@ -339,15 +365,20 @@ void scene_submit_instance_pbr(uint32_t mesh_id, const float world_m[12],
 [[nodiscard]] uint32_t scene_submit_deform_field(const SceneDeformNode *nodes,
                                                  uint32_t node_count,
                                                  float debug_heat);
-void scene_submit_skin_palette(const float bone_matrices[][12], uint32_t bone_count,
-                               float max_joint_pad);
+[[nodiscard]] uint32_t scene_submit_skin_palette(const float bone_matrices[][12], uint32_t bone_count,
+                                                 float max_joint_pad);
 void scene_submit_instance_pbr_deform(uint32_t mesh_id, const float world_m[12],
                                       uint32_t pbr_mat_id, uint32_t flags,
                                       uint32_t entity_id, uint32_t deform_slot);
+void scene_submit_instance_pbr_skinned(uint32_t mesh_id, const float world_m[12],
+                                       uint32_t pbr_mat_id, uint32_t flags,
+                                       uint32_t entity_id, uint32_t deform_slot,
+                                       uint32_t skin_slot);
 
 void scene_prepare_draw(VkCommandBuffer cmd, uint32_t width, uint32_t height);
 void scene_draw_shadow(VkCommandBuffer cmd, const float light_clip_vp[16]);
-void scene_draw(VkCommandBuffer cmd, uint32_t width, uint32_t height);
+void scene_draw_opaque(VkCommandBuffer cmd, uint32_t width, uint32_t height);
+void scene_draw_translucent(VkCommandBuffer cmd, uint32_t width, uint32_t height);
 
 bool scene_visbuf_active(void);
 bool scene_toggle_visbuf(void);

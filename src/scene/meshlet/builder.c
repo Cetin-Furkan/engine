@@ -119,9 +119,9 @@ void scene_meshlet_build_free(SceneMeshletBuild *build) {
     *build = (SceneMeshletBuild){0};
 }
 
-int scene_build_meshlets_pbr(const ScenePbrCorner *corners, uint32_t corner_count,
-                             bool has_uv, bool has_tangent,
-                             SceneMeshletBuild *out_build) {
+static int build_meshlets_pbr_impl(const ScenePbrCorner *corners, const uint32_t *skin_packed,
+                                   uint32_t corner_count, bool has_uv, bool has_tangent,
+                                   SceneMeshletBuild *out_build) {
     if (out_build == nullptr) {
         return -1;
     }
@@ -136,13 +136,18 @@ int scene_build_meshlets_pbr(const ScenePbrCorner *corners, uint32_t corner_coun
     while (hash_cap < corner_count * 2u && hash_cap < (1u << 26u)) {
         hash_cap <<= 1u;
     }
-    HashEntry      *htab    = calloc(hash_cap, sizeof(*htab));
-    ScenePbrCorner *uniq_v  = malloc((size_t)corner_count * sizeof(*uniq_v));
-    uint32_t       *tri_idx = malloc((size_t)tri_total * 3u * sizeof(*tri_idx));
-    TriMeta        *tris    = malloc((size_t)tri_total * sizeof(*tris));
-    if (htab == nullptr || uniq_v == nullptr || tri_idx == nullptr || tris == nullptr) {
+    HashEntry      *htab      = calloc(hash_cap, sizeof(*htab));
+    ScenePbrCorner *uniq_v    = malloc((size_t)corner_count * sizeof(*uniq_v));
+    uint32_t       *uniq_skin = skin_packed != nullptr
+                                    ? malloc((size_t)corner_count * sizeof(*uniq_skin))
+                                    : nullptr;
+    uint32_t       *tri_idx   = malloc((size_t)tri_total * 3u * sizeof(*tri_idx));
+    TriMeta        *tris      = malloc((size_t)tri_total * sizeof(*tris));
+    if (htab == nullptr || uniq_v == nullptr || tri_idx == nullptr || tris == nullptr ||
+        (skin_packed != nullptr && uniq_skin == nullptr)) {
         free(htab);
         free(uniq_v);
+        free(uniq_skin);
         free(tri_idx);
         free(tris);
         return -1;
@@ -152,11 +157,18 @@ int scene_build_meshlets_pbr(const ScenePbrCorner *corners, uint32_t corner_coun
     uint32_t mask = hash_cap - 1u;
     for (uint32_t i = 0u; i < tri_total * 3u; ++i) {
         const ScenePbrCorner *c = &corners[i];
-        uint32_t slot = (uint32_t)hash_pbr_corner_bits(c) & mask;
+        const uint32_t sk = skin_packed != nullptr ? skin_packed[i] : 0u;
+        uint64_t h = hash_pbr_corner_bits(c);
+        if (skin_packed != nullptr) {
+            h ^= (uint64_t)sk;
+            h *= 1099511628211ull;
+        }
+        uint32_t slot = (uint32_t)h & mask;
         uint32_t found = UINT32_MAX;
         while (htab[slot].occupied) {
             uint32_t cand = htab[slot].vert_idx;
-            if (pbr_corners_equal(&uniq_v[cand], c)) {
+            if (pbr_corners_equal(&uniq_v[cand], c) &&
+                (uniq_skin == nullptr || uniq_skin[cand] == sk)) {
                 found = cand;
                 break;
             }
@@ -165,6 +177,9 @@ int scene_build_meshlets_pbr(const ScenePbrCorner *corners, uint32_t corner_coun
         if (found == UINT32_MAX) {
             found = uniq_count++;
             uniq_v[found] = *c;
+            if (uniq_skin != nullptr) {
+                uniq_skin[found] = sk;
+            }
             htab[slot].vert_idx = found;
             htab[slot].occupied = true;
         }
@@ -237,6 +252,7 @@ int scene_build_meshlets_pbr(const ScenePbrCorner *corners, uint32_t corner_coun
         free(v_stamp);
         free(v_local);
         free(uniq_v);
+        free(uniq_skin);
         free(tris);
         return -1;
     }
@@ -374,8 +390,13 @@ int scene_build_meshlets_pbr(const ScenePbrCorner *corners, uint32_t corner_coun
 
         float dequant_pos[K_SCENE_MESHLET_MAX_VERTS][3];
         float bcenter[3] = { 0.0f, 0.0f, 0.0f };
+        uint32_t bone_votes[K_SCENE_MAX_SKIN_BONES];
+        if (uniq_skin != nullptr) {
+            memset(bone_votes, 0, sizeof bone_votes);
+        }
         for (uint32_t i = 0u; i < lv_count; ++i) {
-            const ScenePbrCorner *cv = &uniq_v[local_gverts[i]];
+            const uint32_t gv = local_gverts[i];
+            const ScenePbrCorner *cv = &uniq_v[gv];
             float p_in[3] = { cv->x, cv->y, cv->z };
             uint16_t q_p[3] = {0};
             int16_t  oct_n[2] = {0};
@@ -398,6 +419,19 @@ int scene_build_meshlets_pbr(const ScenePbrCorner *corners, uint32_t corner_coun
                 scene_oct_encode_snorm16(1.0f, 0.0f, 0.0f, oct_t);
             }
 
+            const uint32_t sk_word = uniq_skin != nullptr ? uniq_skin[gv] : 0u;
+            if (uniq_skin != nullptr && (sk_word & 0x80000000u) != 0u) {
+                const uint32_t b0 =  sk_word         & 0x7Fu;
+                const uint32_t b1 = (sk_word >>  7u) & 0x7Fu;
+                const uint32_t b2 = (sk_word >> 14u) & 0x7Fu;
+                const uint32_t q0 = (sk_word >> 21u) & 0x1Fu;
+                const uint32_t q1 = (sk_word >> 26u) & 0x1Fu;
+                const uint32_t q2 = (q0 + q1 < 31u) ? (31u - q0 - q1) : 0u;
+                bone_votes[b0] += q0;
+                bone_votes[b1] += q1;
+                bone_votes[b2] += q2;
+            }
+
             ScenePackedVertex *pv = &out_vx[total_vx + i];
             pv->px        = q_p[0];
             pv->py        = q_p[1];
@@ -410,12 +444,23 @@ int scene_build_meshlets_pbr(const ScenePbrCorner *corners, uint32_t corner_coun
             pv->u         = cv->u;
             pv->v         = cv->v;
             pv->rgba8     = scene_pack_rgba8(cv->r, cv->g, cv->b, cv->a);
-            pv->pad0      = 0u;
+            pv->pad0      = sk_word;
 
             scene_dequantize_pos16(q_p, ml->origin, ml->scale, dequant_pos[i]);
             bcenter[0] += dequant_pos[i][0];
             bcenter[1] += dequant_pos[i][1];
             bcenter[2] += dequant_pos[i][2];
+        }
+        if (uniq_skin != nullptr) {
+            uint32_t best_b = 0u;
+            uint32_t best_v = 0u;
+            for (uint32_t b = 0u; b < K_SCENE_MAX_SKIN_BONES; ++b) {
+                if (bone_votes[b] > best_v) {
+                    best_v = bone_votes[b];
+                    best_b = b;
+                }
+            }
+            ml->flags = best_b & 0x7Fu;
         }
         float inv_lv = 1.0f / (float)lv_count;
         ml->center[0] = 0.5f * ((vmin[0] + vmax[0]) * 0.5f + bcenter[0] * inv_lv);
@@ -502,6 +547,7 @@ int scene_build_meshlets_pbr(const ScenePbrCorner *corners, uint32_t corner_coun
     free(v_stamp);
     free(v_local);
     free(uniq_v);
+    free(uniq_skin);
     free(tris);
 
     out_build->meshlets       = out_ml;
@@ -511,6 +557,20 @@ int scene_build_meshlets_pbr(const ScenePbrCorner *corners, uint32_t corner_coun
     out_build->triangles      = out_tr;
     out_build->triangle_count = total_tr;
     return 0;
+}
+
+int scene_build_meshlets_pbr(const ScenePbrCorner *corners, uint32_t corner_count,
+                             bool has_uv, bool has_tangent,
+                             SceneMeshletBuild *out_build) {
+    return build_meshlets_pbr_impl(corners, nullptr, corner_count, has_uv, has_tangent, out_build);
+}
+
+int scene_build_meshlets_skinned_pbr(const ScenePbrCorner *corners,
+                                     const uint32_t *skin_packed,
+                                     uint32_t corner_count,
+                                     bool has_uv, bool has_tangent,
+                                     SceneMeshletBuild *out_build) {
+    return build_meshlets_pbr_impl(corners, skin_packed, corner_count, has_uv, has_tangent, out_build);
 }
 
 int scene_build_meshlets(const SceneCorner *corners, uint32_t corner_count,

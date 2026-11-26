@@ -44,7 +44,7 @@ static constexpr float k_lod2_step      = 1.25f;
 static constexpr float k_plinth_top_z   = 52.0f;
 static constexpr float k_deg_rad        = 0.01745329251994329577f;
 
-static constexpr char k_recipe_sig[] = "ENGINE_V2_HPACK_V2_SEAMLESS_SDF_HUMAN_125U_SKIN11_R2";
+static constexpr char k_recipe_sig[] = "ENGINE_V2_HPACK_V2_SEAMLESS_SDF_HUMAN_125U_SKIN128_R3";
 
 typedef enum HumanIoState : uint8_t {
     HIO_IDLE     = 0u,
@@ -90,6 +90,7 @@ typedef struct HumanStreamState {
     float            last_chest_rot[4];
     float            bone_skin_m[HBONE_COUNT][12];
     float            root_world_m[12];
+    uint32_t         cur_skin_slot;
     bool             have_root_m;
 
     SceneStreamCache cache;
@@ -1326,7 +1327,7 @@ void human_stream_begin_frame(uint32_t width, uint32_t height, const SceneViewPa
         return;
     }
     update_gpu_skin_palette();
-    scene_submit_skin_palette(s_hs.bone_skin_m, HBONE_COUNT, 14.0f);
+    s_hs.cur_skin_slot = scene_submit_skin_palette(s_hs.bone_skin_m, HBONE_COUNT, 14.0f);
 
     typedef struct RankedPatch {
         uint32_t pid;
@@ -1428,7 +1429,8 @@ void human_stream_submit_body(uint32_t pbr_mat_id, uint32_t root_entity_id) {
         const uint32_t ent_id = (p_idx < SOFT_PART_COUNT && s_hs.part_ents[p_idx] != ECS_NULL_ENTITY)
                                     ? s_hs.part_ents[p_idx]
                                     : root_entity_id;
-        scene_submit_instance_pbr_deform(mid, s_hs.root_world_m, pbr_mat_id, flags, ent_id, d_slot);
+        scene_submit_instance_pbr_skinned(mid, s_hs.root_world_m, pbr_mat_id, flags,
+                                          ent_id, d_slot, s_hs.cur_skin_slot);
     }
 }
 

@@ -146,6 +146,13 @@ void plane_draw(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
     if (!vulkan_gfx_bind(s_vk, cmd, &s_gfx)) {
         return;
     }
+    // In 3D/Hybrid mode, plane runs AFTER opaque 3D meshes at z=0.0 (Reverse-Z clear value)
+    // with depthCompare=EQUAL so hardware Early-Z skips 100% of pixels covered by opaque objects!
+    const bool is_3d = (policy_mode() != MODE_2D);
+    vkCmdSetDepthTestEnable(cmd, is_3d ? VK_TRUE : VK_FALSE);
+    vkCmdSetDepthWriteEnable(cmd, VK_FALSE);
+    vkCmdSetDepthCompareOp(cmd, is_3d ? VK_COMPARE_OP_EQUAL : VK_COMPARE_OP_ALWAYS);
+
     ViewPush view;
     view_push_fill(&view, 0u);
     PlaneGrid grid = plane_grid_for(width, height, view.zoom);
@@ -159,7 +166,7 @@ void plane_draw(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
         .origin_y   = plane_grid_wrap(view.cam_y, grid.coarse),
         .zoom       = view.zoom,
         .coarse     = grid.coarse,
-        .is_3d      = (policy_mode() != MODE_2D) ? 1u : 0u,
+        .is_3d      = is_3d ? 1u : 0u,
         .pad0       = 0u,
         .view       = view,
     };

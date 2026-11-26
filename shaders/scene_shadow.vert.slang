@@ -35,11 +35,13 @@ float4 main(uint vert_id : SV_VulkanVertexID, uint vulkan_inst_id : SV_VulkanIns
     SceneInstance    inst = ((SceneInstance *)(pc.cull_slot_bda + k_slot_off_instances))[inst_id];
 
     float3 local_p = scene_dequantize_pos(pv, ml);
+    uint def_slot  = inst.deform_slot & 0xFFu;
+    uint skin_slot = (inst.deform_slot >> 8u) & 0xFFu;
     if ((inst.flags & k_scene_flag_skinned) != 0u) {
-        local_p = scene_skin_point_only(pc.cull_slot_bda, pv.pad0, local_p);
+        local_p = scene_skin_point_only(pc.cull_slot_bda, skin_slot, pv.pad0, local_p);
     }
-    if (inst.deform_slot != 0u) {
-        local_p = scene_deform_point_only(pc.cull_slot_bda, inst.deform_slot, local_p);
+    if (def_slot != 0u) {
+        local_p = scene_deform_point_only(pc.cull_slot_bda, def_slot, local_p);
     }
     float3 world_p = scene_transform_point_squash(local_p, inst);
 

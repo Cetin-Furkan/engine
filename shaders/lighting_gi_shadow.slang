@@ -1,4 +1,31 @@
-// Joint 2x2 Bilateral SSILVB + Split HRC GI Upsampler & Hardware PCF Shadow Samplers.
+// Joint 2x2 Bilateral SSILVB + Split HRC GI Upsampler, Hardware-Tiled 1-Tap GI Sampler & Hardware PCF Shadows.
+
+// Ultra-fast 1-tap hardware-tiled bilinear RGBA16F GI + VBAO lookup (replaces 4 BDA gathers + 8 oct decodes!)
+bool lighting_sample_gi_tex(
+    uint64_t   env_bda,
+    Sampler2D  gi_tex,
+    float2     sv_pos_xy,
+    out float  out_ao,
+    out float3 out_indirect_rgb)
+{
+    out_ao           = 1.0;
+    out_indirect_rgb = float3(0.0);
+    if (env_bda == 0ull) {
+        return false;
+    }
+    LightingFrameHeader *hdr = (LightingFrameHeader *)(env_bda + k_lighting_header_offset);
+    if (hdr->magic != k_lighting_magic || hdr->gi_enabled == 0u ||
+        (hdr->scene_flags & k_lighting_flag_has_gi_tex) == 0u) {
+        return false;
+    }
+    float2 inv_wh = float2(1.0 / max(float(hdr->full_width),  1.0),
+                           1.0 / max(float(hdr->full_height), 1.0));
+    float2 uv = clamp(sv_pos_xy * inv_wh, float2(0.0), float2(1.0));
+    float4 s  = gi_tex.SampleLevel(uv, 0.0);
+    out_indirect_rgb = max(s.rgb, float3(0.0));
+    out_ao           = saturate(s.a);
+    return true;
+}
 
 bool lighting_sample_gi(
     uint64_t   env_bda,
@@ -184,6 +211,50 @@ float lighting_sample_shadow_1tap_bda(
     return shadow_map.SampleCmpLevelZero(suv.xy, suv.z);
 }
 
+// Precomputed 5-tap (UMA / far cascade) and 9-tap (Discrete hero cascade) unit Vogel disks
+// rotated per-pixel via a single sincos(phi0) -> zero loop trig!
+static const float2 k_vogel5[5] = {
+    float2( 0.31622777,  0.00000000),
+    float2(-0.40406716,  0.37001614),
+    float2( 0.06143716, -0.70444322),
+    float2( 0.56655537,  0.61588156),
+    float2(-0.92973026, -0.18766643),
+};
+
+static const float2 k_vogel9[9] = {
+    float2( 0.23570226,  0.00000000),
+    float2(-0.30117393,  0.27579332),
+    float2( 0.04579248, -0.52506008),
+    float2( 0.42228456,  0.45905051),
+    float2(-0.69297885, -0.13987807),
+    float2( 0.59472692, -0.49103067),
+    float2(-0.14505337,  0.82406694),
+    float2(-0.55675769, -0.71091288),
+    float2( 0.96091938,  0.14515810),
+};
+
+float lighting_sample_pcf5_quad(
+    Sampler2DShadow shadow_map,
+    float3          suv,
+    float4          uv_bounds,
+    float           filter_r,
+    float           phi0)
+{
+    float s, c;
+    sincos(phi0, s, c);
+    float2 rx = float2(c, -s) * filter_r;
+    float2 ry = float2(s,  c) * filter_r;
+    float vis = 0.0;
+    [unroll]
+    for (int i = 0; i < 5; ++i) {
+        float2 p   = k_vogel5[i];
+        float2 off = float2(dot(rx, p), dot(ry, p));
+        float2 tc  = clamp(suv.xy + off, uv_bounds.xy, uv_bounds.zw);
+        vis += shadow_map.SampleCmpLevelZero(tc, suv.z);
+    }
+    return vis * 0.2;
+}
+
 // 9-tap IGN-rotated Vogel-disk Hardware PCF over a single clamped atlas quadrant
 float lighting_sample_pcf_quad(
     Sampler2DShadow shadow_map,
@@ -192,13 +263,16 @@ float lighting_sample_pcf_quad(
     float           filter_r,
     float           phi0)
 {
+    float s, c;
+    sincos(phi0, s, c);
+    float2 rx = float2(c, -s) * filter_r;
+    float2 ry = float2(s,  c) * filter_r;
     float vis = 0.0;
     [unroll]
     for (int i = 0; i < 9; ++i) {
-        float  r     = sqrt((float(i) + 0.5) * (1.0 / 9.0)) * filter_r;
-        float  theta = float(i) * 2.3999632297 + phi0;
-        float2 off   = float2(cos(theta), sin(theta)) * r;
-        float2 tc    = clamp(suv.xy + off, uv_bounds.xy, uv_bounds.zw);
+        float2 p   = k_vogel9[i];
+        float2 off = float2(dot(rx, p), dot(ry, p));
+        float2 tc  = clamp(suv.xy + off, uv_bounds.xy, uv_bounds.zw);
         vis += shadow_map.SampleCmpLevelZero(tc, suv.z);
     }
     return vis * (1.0 / 9.0);
@@ -247,7 +321,13 @@ float lighting_sample_shadow_csm_bda(
                                 min(suv.y - uvb.y, uvb.w - suv.y));
             if (edge_d > 0.0 && suv.z > 0.0001 && suv.z < 0.9999) {
                 out_cascade_idx = c;
-                float vis0 = lighting_sample_pcf_quad(shadow_map, suv, uvb, filter_r, phi0);
+                // 5-tap IGN Vogel PCF on UMA (2048^2) & distant cascades (20 HW PCF samples/px!),
+                // full 9-tap IGN Vogel PCF on Discrete 4096^2 hero cascade 0.
+                float inv_sr     = sb->inv_shadow_res;
+                bool  use_hi_pcf = (c == 0u && inv_sr < 0.0004);
+                float vis0 = use_hi_pcf
+                    ? lighting_sample_pcf_quad(shadow_map, suv, uvb, filter_r, phi0)
+                    : lighting_sample_pcf5_quad(shadow_map, suv, uvb, filter_r, phi0);
                 float q_span = max(uvb.z - uvb.x, 0.01);
                 float blend_band = q_span * clamp(ext->csm_blend_frac, 0.04, 0.25);
 
@@ -266,7 +346,7 @@ float lighting_sample_shadow_csm_bda(
                         float4 uvb1    = ext->csm_uv_bounds[c1];
                         if (suv1.x > uvb1.x && suv1.x < uvb1.z && suv1.y > uvb1.y && suv1.y < uvb1.w &&
                             suv1.z > 0.0001 && suv1.z < 0.9999) {
-                            float vis1 = lighting_sample_pcf_quad(shadow_map, suv1, uvb1, filter_r, phi0);
+                            float vis1 = lighting_sample_pcf5_quad(shadow_map, suv1, uvb1, filter_r, phi0);
                             float t_bl = smoothstep(0.0, blend_band, edge_d);
                             return lerp(vis1, vis0, t_bl);
                         }

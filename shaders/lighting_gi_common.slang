@@ -29,6 +29,63 @@ struct LightingComputePush {
     uint     flags;
 };
 
+struct LightingHizMipInfo {
+    uint offset_floats;
+    uint width;
+    uint height;
+    uint pad;
+};
+
+struct LightingHizHeader {
+    uint   full_width;
+    uint   full_height;
+    uint   mip_count;
+    uint   valid;
+    float  prev_qx, prev_qy, prev_qz, prev_qw;
+    float  prev_cam_x, prev_cam_y, prev_cam_z, prev_zoom;
+    uint   pad0, pad1, pad2, pad3;
+    LightingHizMipInfo mips[12];
+};
+
+uint proxy_flags(LightingProxyGpu p) {
+    return (p.alb_b_flags >> 16u) & 0xFFFFu;
+}
+
+float lighting_hiz_depth_to_view_z(float d_ndc, float persp) {
+    if (persp > 1.0e-7) {
+        float w_clip = k_persp_w_near / max(d_ndc, 1.0e-6);
+        return (1.0 - w_clip) / persp;
+    }
+    return (d_ndc - 0.5) * 8192.0;
+}
+
+bool lighting_world_to_curr_uv_z(LightingFrameHeader hdr, float persp, float3 world_pos,
+                                 out float2 out_uv, out float out_vz, out float out_z_ndc) {
+    float4 q   = float4(hdr.qx, hdr.qy, hdr.qz, hdr.qw);
+    float3 cam = float3(hdr.cam_x, hdr.cam_y, hdr.cam_z);
+    float3 vp  = view_of(world_pos, q, cam);
+    out_vz = vp.z;
+    float z = max(hdr.zoom, 1.0e-5);
+    if (persp > 1.0e-7) {
+        float w_clip = 1.0 - vp.z * persp;
+        if (w_clip <= k_persp_w_near) {
+            out_uv    = float2(-1.0);
+            out_z_ndc = 0.0;
+            return false;
+        }
+        out_z_ndc = k_persp_w_near / w_clip;
+        float px  = float(hdr.full_width)  * 0.5 + (vp.x / w_clip) * z;
+        float py  = float(hdr.full_height) * 0.5 - (vp.y / w_clip) * z;
+        out_uv    = float2(px / max(float(hdr.full_width), 1.0), py / max(float(hdr.full_height), 1.0));
+    } else {
+        out_z_ndc = 0.5 + vp.z / 8192.0;
+        float px  = float(hdr.full_width)  * 0.5 + vp.x * z;
+        float py  = float(hdr.full_height) * 0.5 - vp.y * z;
+        out_uv    = float2(px / max(float(hdr.full_width), 1.0), py / max(float(hdr.full_height), 1.0));
+    }
+    return all(out_uv >= float2(0.0)) && all(out_uv <= float2(1.0));
+}
+
 float3 proxy_albedo(LightingProxyGpu p) {
     return lighting_proxy_albedo(p);
 }

@@ -4,15 +4,17 @@
 
 #include "lighting_gi_common.slang"
 
+[[vk::binding(0, 0)]]
+RWTexture2D<float4> g_gi_out;
+
 [[vk::push_constant]] LightingComputePush pc;
 
 groupshared LightingFrameHeader s_hdr;
 groupshared LightingShadowBlock s_sb;
-// 12x12 padded halo tile for seam-free 5x5 cross-bilateral filtering across all workgroup borders
+// 12x12 padded halo tile for seam-free 13-tap 5x5 diamond cross-bilateral filtering across all workgroup borders
 groupshared float  s_halo_vz[144];
 groupshared float3 s_halo_nrm[144];
 groupshared float  s_halo_ao[144];
-groupshared float3 s_halo_bent[144];
 groupshared float3 s_halo_irr[144];
 
 float fast_atan2_gpu(float y, float x) {
@@ -100,36 +102,41 @@ float3 sample_hrc_c0_irradiance(
     float3 irr_accum = float3(0.0);
     float  w_accum   = 0.0;
 
-    // 3x3 smooth cubic B-spline tent over the coarse 80x43 C0 probe grid eliminates
-    // 16x16 sparse probe polka-dots on curved/specular-adjacent surfaces even on frame 1.
+    // 5-tap Gaussian plus-tent over the coarse 80x43 C0 probe grid (20 rays vs 36) eliminates
+    // 16x16 sparse probe polka-dots on curved surfaces at nearly half the bandwidth/ALU cost.
+    static const int2 k_hrc5[5] = {
+        int2( 0,  0),
+        int2(-1,  0),
+        int2( 1,  0),
+        int2( 0, -1),
+        int2( 0,  1),
+    };
     [unroll]
-    for (int dy = -1; dy <= 1; ++dy) {
-        float wy = max(1.0 - abs(float(dy) - df.y) * 0.65, 0.05);
-        [unroll]
-        for (int dx = -1; dx <= 1; ++dx) {
-            float wx    = max(1.0 - abs(float(dx) - df.x) * 0.65, 0.05);
-            int2  p     = clamp(center + int2(dx, dy), int2(0), maxc);
-            float wb    = wx * wy;
-            uint  pbase = hdr.hrc_offset_rays[0] + (uint(p.y) * cw + uint(p.x)) * 4u;
+    for (int tap = 0; tap < 5; ++tap) {
+        int2  d_off = k_hrc5[tap];
+        float wx    = max(1.0 - abs(float(d_off.x) - df.x) * 0.65, 0.08);
+        float wy    = max(1.0 - abs(float(d_off.y) - df.y) * 0.65, 0.08);
+        int2  p     = clamp(center + d_off, int2(0), maxc);
+        float wb    = wx * wy * (tap == 0 ? 1.35 : 0.85);
+        uint  pbase = hdr.hrc_offset_rays[0] + (uint(p.y) * cw + uint(p.x)) * 4u;
 
-            [unroll]
-            for (uint m = 0u; m < 4u; ++m) {
-                float3 w_dir = hrc_c0_dir_jit(m, uint2(p), hdr.frame_index, ground_probe);
-                float  cos_w = clamp(dot(world_nrm, w_dir) * 0.75 + 0.35, 0.0, 1.0);
-                if (cos_w <= 1.0e-4) {
-                    continue;
-                }
-                LightingHrcRayGpu r = hrc_buf[pbase + m];
-                float3 bounce_rad   = lighting_unpack_rgb9e5_gpu(r.rad_rgb9e5);
-                // Soft firefly rolloff keeps single sparse C0 emissive hits smooth
-                float  lum          = dot(bounce_rad, float3(0.2126, 0.7152, 0.0722));
-                if (lum > 3.0) {
-                    bounce_rad *= (3.0 + (lum - 3.0) / (1.0 + (lum - 3.0) * 0.5)) / lum;
-                }
-                float  w_total      = wb * cos_w;
-                irr_accum += bounce_rad * w_total;
-                w_accum   += w_total;
+        [unroll]
+        for (uint m = 0u; m < 4u; ++m) {
+            float3 w_dir = hrc_c0_dir_jit(m, uint2(p), hdr.frame_index, ground_probe);
+            float  cos_w = clamp(dot(world_nrm, w_dir) * 0.75 + 0.35, 0.0, 1.0);
+            if (cos_w <= 1.0e-4) {
+                continue;
             }
+            LightingHrcRayGpu r = hrc_buf[pbase + m];
+            float3 bounce_rad   = lighting_unpack_rgb9e5_gpu(r.rad_rgb9e5);
+            // Soft firefly rolloff keeps single sparse C0 emissive hits smooth
+            float  lum          = dot(bounce_rad, float3(0.2126, 0.7152, 0.0722));
+            if (lum > 3.0) {
+                bounce_rad *= (3.0 + (lum - 3.0) / (1.0 + (lum - 3.0) * 0.5)) / lum;
+            }
+            float  w_total      = wb * cos_w;
+            irr_accum += bounce_rad * w_total;
+            w_accum   += w_total;
         }
     }
 
@@ -154,12 +161,10 @@ void run_seamless_denoise_pass(LightingFrameHeader hdr, float persp, uint3 tid, 
         s_halo_vz[slot] = tex.view_z;
         if (tex.view_z > -1.0e19) {
             s_halo_nrm[slot]  = lighting_unpack_oct_snorm8_gpu(tex.packed_nrm_bent & 0xFFFFu);
-            s_halo_bent[slot] = lighting_unpack_oct_snorm8_gpu((tex.packed_nrm_bent >> 16u) & 0xFFFFu);
             s_halo_irr[slot]  = lighting_unpack_rgb9e5_gpu(tex.irr_rgb9e5);
             s_halo_ao[slot]   = float(tex.ao_conf_u16 & 0xFFFFu) * (1.0 / 65535.0);
         } else {
             s_halo_nrm[slot]  = float3(0.0, 0.0, 1.0);
-            s_halo_bent[slot] = float3(0.0, 0.0, 1.0);
             s_halo_irr[slot]  = float3(0.0);
             s_halo_ao[slot]   = 1.0;
         }
@@ -170,16 +175,42 @@ void run_seamless_denoise_pass(LightingFrameHeader hdr, float persp, uint3 tid, 
         return;
     }
 
-    uint out_linear = tid.y * hdr.gi_width + tid.x;
-    uint cslot      = (gtid.y + 2u) * 12u + (gtid.x + 2u);
-    float center_vz = s_halo_vz[cslot];
+    bool need_bda_dst = (hdr.terrain_dir_bda != 0ull) || ((hdr.scene_flags & k_lighting_flag_has_gi_tex) == 0u);
+    uint out_linear   = tid.y * hdr.gi_width + tid.x;
+    uint cslot        = (gtid.y + 2u) * 12u + (gtid.x + 2u);
+    float center_vz   = s_halo_vz[cslot];
     if (center_vz <= -1.0e19) {
-        LightingGiTexel sky_out;
-        sky_out.view_z          = -1.0e20;
-        sky_out.packed_nrm_bent = 0u;
-        sky_out.irr_rgb9e5      = 0u;
-        sky_out.ao_conf_u16     = 65535u;
-        dst_grid[out_linear]    = sky_out;
+        if (need_bda_dst) {
+            LightingGiTexel sky_out;
+            sky_out.view_z          = -1.0e20;
+            sky_out.packed_nrm_bent = 0u;
+            sky_out.irr_rgb9e5      = 0u;
+            sky_out.ao_conf_u16     = 65535u;
+            dst_grid[out_linear]    = sky_out;
+        }
+
+        // 1-texel silhouette halo dilation into hardware-tiled RGBA16F GI texture so
+        // bilinear fetches on object silhouettes never bleed black sky radiance!
+        float3 d_irr = float3(0.0);
+        float  d_ao  = 0.0;
+        float  d_cnt = 0.0;
+        static const int2 k_d4[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+        [unroll]
+        for (int k = 0; k < 4; ++k) {
+            uint ns = uint(int(gtid.y) + 2 + k_d4[k].y) * 12u + uint(int(gtid.x) + 2 + k_d4[k].x);
+            if (s_halo_vz[ns] > -1.0e19) {
+                d_irr += s_halo_irr[ns];
+                d_ao  += s_halo_ao[ns];
+                d_cnt += 1.0;
+            }
+        }
+        if (d_cnt > 0.0) {
+            float inv_c  = 1.0 / d_cnt;
+            float ao_dil = clamp(lerp(1.0, d_ao * inv_c, hdr.ao_strength), 0.0, 1.0);
+            g_gi_out[tid.xy] = float4((d_irr * inv_c) * hdr.gi_intensity, ao_dil);
+        } else {
+            g_gi_out[tid.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        }
         return;
     }
 
@@ -189,54 +220,57 @@ void run_seamless_denoise_pass(LightingFrameHeader hdr, float persp, uint3 tid, 
     float  inv_sig_z  = 1.0 / max(px_world * 15.0, 10.0);
     float  sw_sum     = 1.0;
     float  ao_filt    = s_halo_ao[cslot];
-    float3 bent_filt  = s_halo_bent[cslot];
     float3 irr_filt   = s_halo_irr[cslot];
 
-    static const float k_w1d[5] = { 0.32, 0.72, 1.00, 0.72, 0.32 };
+    // 13-tap 5x5 diamond cross-bilateral kernel (same 5x5 radius, 48% fewer taps & higher EU occupancy)
+    static const int2  k_d12[12] = {
+        int2(-1,  0), int2( 1,  0), int2( 0, -1), int2( 0,  1),
+        int2(-1, -1), int2( 1, -1), int2(-1,  1), int2( 1,  1),
+        int2(-2,  0), int2( 2,  0), int2( 0, -2), int2( 0,  2),
+    };
+    static const float k_w12[12] = {
+        0.72, 0.72, 0.72, 0.72,
+        0.52, 0.52, 0.52, 0.52,
+        0.32, 0.32, 0.32, 0.32,
+    };
 
     [unroll]
-    for (int ky = -2; ky <= 2; ++ky) {
-        float kwy = k_w1d[ky + 2];
-        uint  row = uint(int(gtid.y) + 2 + ky) * 12u;
-        [unroll]
-        for (int kx = -2; kx <= 2; ++kx) {
-            if (kx == 0 && ky == 0) {
-                continue;
-            }
-            uint  nslot = row + uint(int(gtid.x) + 2 + kx);
-            float nvz   = s_halo_vz[nslot];
-            if (nvz <= -1.0e19) {
-                continue;
-            }
-            float  kw   = kwy * k_w1d[kx + 2];
-            float  dz_s = abs(nvz - center_vz) * inv_sig_z;
-            float  wz   = rcp(1.0 + dz_s * dz_s * 0.65);
-            float  nd   = saturate(dot(s_halo_nrm[nslot], center_nrm));
-            float  wn   = nd * nd * nd;
-            float  w    = kw * wz * wn;
-
-            sw_sum    += w;
-            ao_filt   += s_halo_ao[nslot]   * w;
-            bent_filt += s_halo_bent[nslot] * w;
-            irr_filt  += s_halo_irr[nslot]  * w;
+    for (int tap = 0; tap < 12; ++tap) {
+        int2  off   = k_d12[tap];
+        uint  nslot = uint(int(gtid.y) + 2 + off.y) * 12u + uint(int(gtid.x) + 2 + off.x);
+        float nvz   = s_halo_vz[nslot];
+        if (nvz <= -1.0e19) {
+            continue;
         }
+        float  dz_s = abs(nvz - center_vz) * inv_sig_z;
+        float  wz   = rcp(1.0 + dz_s * dz_s * 0.65);
+        float  nd   = saturate(dot(s_halo_nrm[nslot], center_nrm));
+        float  wn   = nd * nd * nd;
+        float  w    = k_w12[tap] * wz * wn;
+
+        sw_sum   += w;
+        ao_filt  += s_halo_ao[nslot]  * w;
+        irr_filt += s_halo_irr[nslot] * w;
     }
 
     float inv_sw = 1.0 / sw_sum;
     ao_filt      = clamp(ao_filt * inv_sw, 0.0, 1.0);
-    bent_filt    = dot(bent_filt, bent_filt) > 1.0e-5 ? normalize(bent_filt * inv_sw) : center_nrm;
     irr_filt     = max(irr_filt * inv_sw, float3(0.0));
 
-    uint nrm_u16  = lighting_pack_oct_snorm8_gpu(center_nrm);
-    uint bent_u16 = lighting_pack_oct_snorm8_gpu(bent_filt);
-    uint ao_u16   = uint(clamp(round(ao_filt * 65535.0), 0.0, 65535.0));
+    if (need_bda_dst) {
+        uint nrm_u16 = lighting_pack_oct_snorm8_gpu(center_nrm);
+        uint ao_u16  = uint(clamp(round(ao_filt * 65535.0), 0.0, 65535.0));
+        LightingGiTexel out_gi;
+        out_gi.view_z          = center_vz;
+        out_gi.packed_nrm_bent = nrm_u16 | (nrm_u16 << 16u);
+        out_gi.irr_rgb9e5      = lighting_pack_rgb9e5_gpu(irr_filt);
+        out_gi.ao_conf_u16     = ao_u16 | (65535u << 16u);
+        dst_grid[out_linear]   = out_gi;
+    }
 
-    LightingGiTexel out_gi;
-    out_gi.view_z          = center_vz;
-    out_gi.packed_nrm_bent = nrm_u16 | (bent_u16 << 16u);
-    out_gi.irr_rgb9e5      = lighting_pack_rgb9e5_gpu(irr_filt);
-    out_gi.ao_conf_u16     = ao_u16 | (65535u << 16u);
-    dst_grid[out_linear]   = out_gi;
+    // Hardware-tiled RGBA16F GI output texture (pre-scaled for 1-tap bilinear fetch in SceneHDR!)
+    float ao_final = clamp(lerp(1.0, ao_filt, hdr.ao_strength), 0.0, 1.0);
+    g_gi_out[tid.xy] = float4(irr_filt * hdr.gi_intensity, ao_final);
 }
 
 [shader("compute")]

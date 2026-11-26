@@ -60,12 +60,14 @@ typedef struct GltfImage {
 
 typedef struct GltfPrimitive {
     ScenePbrCorner *corners;
+    uint32_t       *skin_packed; // Optional [corner_count] packed 3-bone skin words (scene_pack_skin3)
     uint32_t        corner_count;
     int32_t         material_index; // -1 => default material
     float           local_min[3];
     float           local_max[3];
     bool            has_uvs;
     bool            has_tangents;
+    bool            has_skin;
 } GltfPrimitive;
 
 typedef struct GltfMesh {
@@ -90,10 +92,47 @@ typedef struct GltfLight {
     float         outer_cone_rad; // Spot outer half-angle (rad)
 } GltfLight;
 
+typedef enum : uint8_t {
+    GLTF_ANIM_PATH_TRANSLATION = 0u,
+    GLTF_ANIM_PATH_ROTATION    = 1u,
+    GLTF_ANIM_PATH_SCALE       = 2u,
+} GltfAnimPath;
+
+typedef enum : uint8_t {
+    GLTF_ANIM_INTERP_LINEAR      = 0u,
+    GLTF_ANIM_INTERP_STEP        = 1u,
+    GLTF_ANIM_INTERP_CUBICSPLINE = 2u,
+} GltfAnimInterp;
+
+typedef struct GltfAnimChannel {
+    int32_t        target_node;
+    GltfAnimPath   path;
+    GltfAnimInterp interp;
+    uint32_t       key_count;
+    float         *times;  // [key_count] seconds
+    float         *values; // [key_count * comps * (interp == CUBICSPLINE ? 3 : 1)]
+} GltfAnimChannel;
+
+typedef struct GltfAnimation {
+    char             name[64];
+    GltfAnimChannel *channels;
+    uint32_t         channel_count;
+    float            duration_s;
+} GltfAnimation;
+
+typedef struct GltfSkin {
+    char      name[64];
+    int32_t   skeleton_node; // -1 if unspecified
+    uint32_t *joints;        // [joint_count] node indices into GltfAsset.nodes[]
+    float    *inv_bind_mats; // [joint_count * 12] row-major 3x4 affine matrices
+    uint32_t  joint_count;
+} GltfSkin;
+
 typedef struct GltfNode {
     char     name[64];
     int32_t  parent_index;   // -1 for scene roots
     int32_t  mesh_index;     // -1 for Blender Empty / pivot / collection root
+    int32_t  skin_index;     // -1 if unskinned
     int32_t  light_index;    // -1 if no KHR_lights_punctual light attached
     float    translation[3]; // Local translation (glTF space)
     float    rotation[4];    // Local unit quaternion (x, y, z, w)
@@ -117,6 +156,10 @@ typedef struct GltfAsset {
     uint32_t       image_count;
     GltfLight     *lights;
     uint32_t       light_count;
+    GltfSkin      *skins;
+    uint32_t       skin_count;
+    GltfAnimation *animations;
+    uint32_t       animation_count;
     float          bounds_min[3]; // Whole-scene AABB in engine Z-up coordinates (1:1 meters)
     float          bounds_max[3];
 } GltfAsset;
@@ -144,6 +187,16 @@ void gltf_blend_set_wait_hook(GltfWaitPidfdFn fn, void *user);
 [[nodiscard]] int gltf_load_glb_memory(const uint8_t *bytes, size_t len,
                                        const char *base_dir, GltfAsset *out_asset);
 
+// Samples animation clip at `time_s` (looped mod duration_s when `loop` is true) and writes
+// animated local TRS values into the caller's per-node pose arrays (preserving untargeted nodes).
+bool gltf_sample_animation(const GltfAnimation *anim, float time_s, bool loop,
+                           uint32_t node_count,
+                           float (*io_trans)[3],
+                           float (*io_rot)[4],
+                           float (*io_scale)[3]);
+
+void gltf_skin_free(GltfSkin *skin);
+void gltf_animation_free(GltfAnimation *anim);
 void gltf_asset_free(GltfAsset *asset);
 
 #endif /* ENGINE_GLTF_H */

@@ -280,7 +280,57 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
     float3 near_rad  = float3(0.0);
     float  near_beta = 1.0;
 
-    if (hit_interval) {
+    // 4. Screen-Space Hi-Z Depth+Radiance Ray March on Cascades 0..1:
+    //    Catches arbitrary imported glTF/Blender meshes, skinned rigs, and deformed soft bodies
+    //    even beyond the 32-proxy SLM ceiling!
+    bool hit_ss_hiz = false;
+    if (c <= 1u && hdr.scene_hiz_bda != 0ull && hdr.terrain_dir_bda == 0ull) {
+        LightingHizHeader *hh = (LightingHizHeader *)hdr.scene_hiz_bda;
+        uint mcnt = hh->mip_count;
+        if (mcnt > 0u) {
+            uint mip_i = min(1u, mcnt - 1u);
+            LightingHizMipInfo hm = hh->mips[mip_i];
+            if (hm.width > 0u && hm.height > 0u) {
+                float *hiz_f = (float *)(hdr.scene_hiz_bda + 256ull);
+                float  dt_ss = (best_t - t_start) * 0.25;
+                float  ray_thk = max(hdr.thickness_world * (c == 0u ? 1.6 : 2.8), dt_ss * 1.15);
+                [unroll]
+                for (uint s = 1u; s <= 4u; ++s) {
+                    float  tc = t_start + dt_ss * (float(s) - 0.35);
+                    float3 wp = world_pos + rd * tc;
+                    float2 ruv;
+                    float  vz_ray, z_ray;
+                    if (!lighting_world_to_curr_uv_z(hdr, sb.persp, wp, ruv, vz_ray, z_ray)) {
+                        break;
+                    }
+                    uint hx = min(uint(ruv.x * float(hm.width)),  hm.width  - 1u);
+                    uint hy = min(uint(ruv.y * float(hm.height)), hm.height - 1u);
+                    float d_hiz = hiz_f[hm.offset_floats + hy * hm.width + hx];
+                    if (d_hiz > 1.0e-6 && z_ray <= d_hiz) {
+                        float vz_hiz = lighting_hiz_depth_to_view_z(d_hiz, sb.persp);
+                        float behind = vz_hiz - vz_ray;
+                        if (behind >= 0.0 && behind <= ray_thk) {
+                            uint gx_h = min(uint(ruv.x * float(hdr.gi_width)),  hdr.gi_width  - 1u);
+                            uint gy_h = min(uint(ruv.y * float(hdr.gi_height)), hdr.gi_height - 1u);
+                            LightingGbufTexelGpu htex = gbuf[gy_h * hdr.gi_width + gx_h];
+                            if (htex.view_z > -1.0e19) {
+                                float3 hvn = lighting_unpack_oct_snorm16_gpu(htex.oct_nrm_s16);
+                                float3 hwn = normalize(lighting_inv_view_rotate(q, hvn));
+                                if (dot(hwn, rd) < 0.25) {
+                                    near_rad   = lighting_unpack_rgb9e5_gpu(htex.direct_rgb9e5);
+                                    near_beta  = 0.0;
+                                    hit_ss_hiz = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!hit_ss_hiz && hit_interval) {
         float3 hit_wp = world_pos + rd * best_t;
         if (dot(best_wnrm, rd) > 0.0 && !hit_terrain) {
             best_wnrm = -best_wnrm;

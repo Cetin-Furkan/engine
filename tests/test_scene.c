@@ -356,11 +356,22 @@ static void test_grid_meshlets_and_hpack_streaming(void) {
     CHECK(build.meshlet_count >= 4u && build.meshlet_count <= 10u);
     CHECK(build.triangle_count == nu * nv * 2u);
     CHECK(build.meshlets[0].flags == 10u);
-    // Verify packed 3-bone skin word preserved in ScenePackedVertex.pad0 (bit 31 = enabled)
+    // Verify packed 128-bone 3-bone skin word preserved in ScenePackedVertex.pad0 (bit 31 = enabled)
     CHECK((build.vertices[0].pad0 & 0x80000000u) != 0u);
-    CHECK((build.vertices[0].pad0 & 0xFu) == 10u);
-    CHECK(((build.vertices[0].pad0 >> 4u) & 0xFu) == 0u);
-    CHECK(((build.vertices[0].pad0 >> 8u) & 0xFu) == 2u);
+    CHECK((build.vertices[0].pad0 & 0x7Fu) == 10u);
+    CHECK(((build.vertices[0].pad0 >> 7u) & 0x7Fu) == 0u);
+    CHECK(((build.vertices[0].pad0 >> 14u) & 0x7Fu) == 2u);
+    {
+        // Verify full 7-bit 128-bone range & weight round-trip
+        const uint32_t pk = scene_pack_skin3(127u, 64u, 99u, 0.60f, 0.25f);
+        CHECK((pk & 0x80000000u) != 0u);
+        CHECK((pk & 0x7Fu) == 127u);
+        CHECK(((pk >> 7u) & 0x7Fu) == 64u);
+        CHECK(((pk >> 14u) & 0x7Fu) == 99u);
+        const float rw0 = (float)((pk >> 21u) & 0x1Fu) / 31.0f;
+        const float rw1 = (float)((pk >> 26u) & 0x1Fu) / 31.0f;
+        CHECK(fabsf(rw0 - 0.60f) < 0.04f && fabsf(rw1 - 0.25f) < 0.04f);
+    }
 
     float center[3] = {0};
     float radius    = 0.0f;

@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 // Increment when export options change so stale cached GLBs regenerate automatically.
-static constexpr uint32_t k_blend_cache_schema_ver   = 2u;
+static constexpr uint32_t k_blend_cache_schema_ver   = 3u;
 static constexpr uint32_t k_blend_timeout_default_ms = 60000u;
 static constexpr uint32_t k_blend_timeout_min_ms     = 500u;
 static constexpr uint32_t k_blend_timeout_max_ms     = 300000u;
@@ -121,8 +121,8 @@ static const char k_blend_export_py[] =
     "    'export_vertex_color': 'MATERIAL',\n"
     "    'export_cameras': False,\n"
     "    'export_lights': True,\n"
-    "    'export_animations': False,\n"
-    "    'export_skins': False,\n"
+    "    'export_animations': True,\n"
+    "    'export_skins': True,\n"
     "    'export_morph': False,\n"
     "    'export_draco_mesh_compression_enable': False,\n"
     "    'export_meshopt_compression_enable': False,\n"

@@ -93,11 +93,19 @@ struct SceneSkinBone {
     float4 r2;
 };
 
+struct SceneSkinRange {
+    uint  bone_offset;
+    uint  bone_count;
+    float max_joint_pad;
+    uint  pad0;
+};
+
 struct SceneSkinPalette {
-    uint          bone_count;
-    float         max_joint_pad;
-    uint          pad[14];
-    SceneSkinBone bones[16];
+    uint           total_bones;
+    uint           slot_count;
+    uint           pad[14];
+    SceneSkinRange slots[8];
+    SceneSkinBone  bones[256];
 };
 
 struct SceneHizMipInfo {
@@ -253,8 +261,9 @@ float3 scene_deform_point_only(uint64_t cull_slot_bda, uint deform_slot, float3 
         return local_p;
     }
     SceneDeformSlot *slot = &((SceneDeformSlot *)(cull_slot_bda + k_slot_off_deform))[deform_slot - 1u];
-    uint n = min(slot->node_count, 24u);
-    if (n == 0u) {
+    uint  n     = min(slot->node_count, 24u);
+    float max_d = slot->max_disp;
+    if (n == 0u || max_d < 1.0e-4) {
         return local_p;
     }
     float  W = 1.0e-5;
@@ -262,11 +271,16 @@ float3 scene_deform_point_only(uint64_t cull_slot_bda, uint deform_slot, float3 
     for (uint i = 0u; i < n; ++i) {
         SceneDeformNode dn = slot->nodes[i];
         float3 r = local_p - dn.rest_pos;
-        float  w = exp(-dn.inv_r2 * dot(r, r));
+        float  e = dn.inv_r2 * dot(r, r);
+        if (e > 7.5) {
+            continue;
+        }
+        float w = exp(-e);
         W += w;
         U += w * dn.disp;
     }
-    return local_p + U / W;
+    float invW = 1.0 / W;
+    return local_p + U * invW;
 }
 
 void scene_deform_local(
@@ -284,8 +298,10 @@ void scene_deform_local(
         return;
     }
     SceneDeformSlot *slot = &((SceneDeformSlot *)(cull_slot_bda + k_slot_off_deform))[deform_slot - 1u];
-    uint n = min(slot->node_count, 24u);
-    if (n == 0u) {
+    uint  n     = min(slot->node_count, 24u);
+    float max_d = slot->max_disp;
+    float heat  = clamp(slot->debug_heat, 0.0, 1.0);
+    if (n == 0u || (max_d < 1.0e-4 && heat < 0.005)) {
         return;
     }
 
@@ -297,25 +313,35 @@ void scene_deform_local(
     float3 ju_y = float3(0.0);
     float3 ju_z = float3(0.0);
 
+    bool do_disp = (max_d >= 1.0e-4);
     for (uint i = 0u; i < n; ++i) {
         SceneDeformNode dn = slot->nodes[i];
-        float3 r  = local_p - dn.rest_pos;
-        float  w  = exp(-dn.inv_r2 * dot(r, r));
-        float3 gw = r * (-2.0 * dn.inv_r2 * w);
-        W    += w;
-        U    += w * dn.disp;
-        C    += w * dn.compliance;
-        gW   += gw;
-        ju_x += dn.disp.x * gw;
-        ju_y += dn.disp.y * gw;
-        ju_z += dn.disp.z * gw;
+        float3 r = local_p - dn.rest_pos;
+        float  e = dn.inv_r2 * dot(r, r);
+        if (e > 7.5) {
+            continue;
+        }
+        float w = exp(-e);
+        W += w;
+        C += w * dn.compliance;
+        if (do_disp) {
+            float3 gw = r * (-2.0 * dn.inv_r2 * w);
+            U    += w * dn.disp;
+            gW   += gw;
+            ju_x += dn.disp.x * gw;
+            ju_y += dn.disp.y * gw;
+            ju_z += dn.disp.z * gw;
+        }
     }
 
-    float  invW = 1.0 / W;
-    float3 u    = U * invW;
-    local_p += u;
+    float invW     = 1.0 / W;
     out_compliance = clamp(C * invW, 0.0, 1.0);
-    out_debug_heat = clamp(slot->debug_heat, 0.0, 1.0);
+    out_debug_heat = heat;
+    if (!do_disp) {
+        return;
+    }
+    float3 u = U * invW;
+    local_p += u;
 
     // Exact 3x3 deformation gradient F = I + du/dX via Shepard quotient rule
     float3 f0  = float3(1.0, 0.0, 0.0) + (ju_x - u.x * gW) * invW;
@@ -340,20 +366,27 @@ void scene_deform_local(
     }
 }
 
-float3 scene_skin_point_only(uint64_t cull_slot_bda, uint skin_packed, float3 local_p) {
+float3 scene_skin_point_only(uint64_t cull_slot_bda, uint skin_slot, uint skin_packed, float3 local_p) {
     if (cull_slot_bda == 0ull || (skin_packed & 0x80000000u) == 0u) {
         return local_p;
     }
     SceneSkinPalette *pal = (SceneSkinPalette *)(cull_slot_bda + k_slot_off_skin);
-    uint bcnt = min(pal->bone_count, 16u);
+    uint sidx = (skin_slot == 0u) ? 0u : (skin_slot - 1u);
+    uint scnt = min(pal->slot_count, 8u);
+    if (sidx >= scnt) {
+        return local_p;
+    }
+    SceneSkinRange sr = pal->slots[sidx];
+    uint bcnt = min(sr.bone_count, 128u);
     if (bcnt == 0u) {
         return local_p;
     }
-    uint  b0 = min( skin_packed         & 0xFu, bcnt - 1u);
-    uint  b1 = min((skin_packed >>  4u) & 0xFu, bcnt - 1u);
-    uint  b2 = min((skin_packed >>  8u) & 0xFu, bcnt - 1u);
-    float w0 = float((skin_packed >> 12u) & 0xFFu) * (1.0 / 255.0);
-    float w1 = float((skin_packed >> 20u) & 0xFFu) * (1.0 / 255.0);
+    uint  boff = min(sr.bone_offset, 255u);
+    uint  b0 = min(boff + min( skin_packed         & 0x7Fu, bcnt - 1u), 255u);
+    uint  b1 = min(boff + min((skin_packed >>  7u) & 0x7Fu, bcnt - 1u), 255u);
+    uint  b2 = min(boff + min((skin_packed >> 14u) & 0x7Fu, bcnt - 1u), 255u);
+    float w0 = float((skin_packed >> 21u) & 0x1Fu) * (1.0 / 31.0);
+    float w1 = float((skin_packed >> 26u) & 0x1Fu) * (1.0 / 31.0);
     float w2 = max(1.0 - w0 - w1, 0.0);
 
     SceneSkinBone m0 = pal->bones[b0];
@@ -368,6 +401,7 @@ float3 scene_skin_point_only(uint64_t cull_slot_bda, uint skin_packed, float3 lo
 
 void scene_skin_local(
     uint64_t     cull_slot_bda,
+    uint         skin_slot,
     uint         skin_packed,
     inout float3 local_p,
     inout float3 local_n,
@@ -377,15 +411,22 @@ void scene_skin_local(
         return;
     }
     SceneSkinPalette *pal = (SceneSkinPalette *)(cull_slot_bda + k_slot_off_skin);
-    uint bcnt = min(pal->bone_count, 16u);
+    uint sidx = (skin_slot == 0u) ? 0u : (skin_slot - 1u);
+    uint scnt = min(pal->slot_count, 8u);
+    if (sidx >= scnt) {
+        return;
+    }
+    SceneSkinRange sr = pal->slots[sidx];
+    uint bcnt = min(sr.bone_count, 128u);
     if (bcnt == 0u) {
         return;
     }
-    uint  b0 = min( skin_packed         & 0xFu, bcnt - 1u);
-    uint  b1 = min((skin_packed >>  4u) & 0xFu, bcnt - 1u);
-    uint  b2 = min((skin_packed >>  8u) & 0xFu, bcnt - 1u);
-    float w0 = float((skin_packed >> 12u) & 0xFFu) * (1.0 / 255.0);
-    float w1 = float((skin_packed >> 20u) & 0xFFu) * (1.0 / 255.0);
+    uint  boff = min(sr.bone_offset, 255u);
+    uint  b0 = min(boff + min( skin_packed         & 0x7Fu, bcnt - 1u), 255u);
+    uint  b1 = min(boff + min((skin_packed >>  7u) & 0x7Fu, bcnt - 1u), 255u);
+    uint  b2 = min(boff + min((skin_packed >> 14u) & 0x7Fu, bcnt - 1u), 255u);
+    float w0 = float((skin_packed >> 21u) & 0x1Fu) * (1.0 / 31.0);
+    float w1 = float((skin_packed >> 26u) & 0x1Fu) * (1.0 / 31.0);
     float w2 = max(1.0 - w0 - w1, 0.0);
 
     SceneSkinBone m0 = pal->bones[b0];
@@ -429,14 +470,16 @@ SceneVertXform scene_transform_vertex_pbr(
     float3 local_t = scene_oct_decode(pv.oct_tx, pv.oct_ty);
     float4 rgba    = scene_unpack_rgba8(pv.rgba8);
 
+    uint def_slot  = inst.deform_slot & 0xFFu;
+    uint skin_slot = (inst.deform_slot >> 8u) & 0xFFu;
     if ((inst.flags & k_scene_flag_skinned) != 0u) {
-        scene_skin_local(cull_slot_bda, pv.pad0, local_p, local_n, local_t);
+        scene_skin_local(cull_slot_bda, skin_slot, pv.pad0, local_p, local_n, local_t);
     }
 
     float comp = 0.0;
     float heat = 0.0;
-    if (inst.deform_slot != 0u) {
-        scene_deform_local(cull_slot_bda, inst.deform_slot, local_p, local_n, local_t, comp, heat);
+    if (def_slot != 0u) {
+        scene_deform_local(cull_slot_bda, def_slot, local_p, local_n, local_t, comp, heat);
         if (heat > 0.005) {
             rgba.rgb = lerp(rgba.rgb, scene_compliance_heatmap(comp), heat);
         }
@@ -464,6 +507,31 @@ SceneVertXform scene_transform_vertex_pbr(
     r.emit       = material_emit(view.materials, inst.mat_index);
     r.roughness  = inst.roughness > 0.0 ? inst.roughness : rgba.a;
     return r;
+}
+
+// Position-only vertex transform for Depth Pre-Pass, Hi-Z, and VisBuf rasterization
+// (0-ULP bit-identical clip position to scene_transform_vertex_pbr, zero normal/tangent/Jacobian ALU)
+float4 scene_transform_pos_only(
+    ScenePackedVertex pv,
+    SceneMeshlet      ml,
+    SceneInstance     inst,
+    uint64_t          cull_slot_bda,
+    ViewPush          view,
+    uint              width,
+    uint              height)
+{
+    float3 local_p = scene_dequantize_pos(pv, ml);
+    uint def_slot  = inst.deform_slot & 0xFFu;
+    uint skin_slot = (inst.deform_slot >> 8u) & 0xFFu;
+    if ((inst.flags & k_scene_flag_skinned) != 0u) {
+        local_p = scene_skin_point_only(cull_slot_bda, skin_slot, pv.pad0, local_p);
+    }
+    if (def_slot != 0u) {
+        local_p = scene_deform_point_only(cull_slot_bda, def_slot, local_p);
+    }
+    float3 world_p = scene_transform_point_squash(local_p, inst);
+    float3 vpos    = view_of(world_p, view.q, view.cam);
+    return view_ndc_persp(vpos, view.zoom, view.persp, width, height, inst.depth_bias);
 }
 
 // 11:14:7 packing: ((inst_id + 1) : 11) | (meshlet_id : 14) | (prim_id : 7)

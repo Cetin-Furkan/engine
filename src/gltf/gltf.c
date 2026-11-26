@@ -132,6 +132,36 @@ static void parse_texture_info(const JsonVal *tex_obj,
     }
 }
 
+static uint32_t pack_gltf_skin4(const uint32_t j[4], const float w_in[4]) {
+    uint32_t bj[4] = { j[0], j[1], j[2], j[3] };
+    float    bw[4] = {
+        (isfinite(w_in[0]) && w_in[0] > 0.0f) ? w_in[0] : 0.0f,
+        (isfinite(w_in[1]) && w_in[1] > 0.0f) ? w_in[1] : 0.0f,
+        (isfinite(w_in[2]) && w_in[2] > 0.0f) ? w_in[2] : 0.0f,
+        (isfinite(w_in[3]) && w_in[3] > 0.0f) ? w_in[3] : 0.0f,
+    };
+    // Sort 4 influences descending by weight so top-3 carry maximum fidelity
+    for (int a = 0; a < 3; ++a) {
+        for (int b = a + 1; b < 4; ++b) {
+            if (bw[b] > bw[a]) {
+                float    tw = bw[a]; bw[a] = bw[b]; bw[b] = tw;
+                uint32_t tj = bj[a]; bj[a] = bj[b]; bj[b] = tj;
+            }
+        }
+    }
+    for (int k = 0; k < 3; ++k) {
+        if (bj[k] >= K_SCENE_MAX_SKIN_BONES) {
+            bj[k] = K_SCENE_MAX_SKIN_BONES - 1u;
+        }
+    }
+    const float sum3 = bw[0] + bw[1] + bw[2];
+    if (sum3 <= 1.0e-6f) {
+        return scene_pack_skin3(bj[0], bj[0], bj[0], 1.0f, 0.0f);
+    }
+    const float inv = 1.0f / sum3;
+    return scene_pack_skin3(bj[0], bj[1], bj[2], bw[0] * inv, bw[1] * inv);
+}
+
 static int parse_gltf_doc(const JsonVal *root, const uint8_t *glb_bin, size_t glb_bin_len,
                           const char *base_dir, GltfAsset *out) {
     if (root == nullptr || root->type != JSON_OBJECT || out == nullptr) {
@@ -469,6 +499,8 @@ static int parse_gltf_doc(const JsonVal *root, const uint8_t *glb_bin, size_t gl
             const int32_t tan_ai = json_as_i32(json_obj_get(attrs, "TANGENT"), -1);
             const int32_t uv_ai  = json_as_i32(json_obj_get(attrs, "TEXCOORD_0"), -1);
             const int32_t col_ai = json_as_i32(json_obj_get(attrs, "COLOR_0"), -1);
+            const int32_t jnt_ai = json_as_i32(json_obj_get(attrs, "JOINTS_0"), -1);
+            const int32_t wgt_ai = json_as_i32(json_obj_get(attrs, "WEIGHTS_0"), -1);
             const int32_t idx_ai = json_as_i32(json_obj_get(jp, "indices"), -1);
 
             float *nrm = (nrm_ai >= 0 && (uint32_t)nrm_ai < acc_count && accs[nrm_ai].num_comps == 3u)
@@ -480,6 +512,10 @@ static int parse_gltf_doc(const JsonVal *root, const uint8_t *glb_bin, size_t gl
             const uint32_t col_comps = (col_ai >= 0 && (uint32_t)col_ai < acc_count) ? accs[col_ai].num_comps : 0u;
             float *col = (col_comps == 3u || col_comps == 4u)
                 ? gltf_decode_accessor_f32(&accs[col_ai], bvs, bv_count, bufs, buf_count) : nullptr;
+            uint32_t *jnt = (jnt_ai >= 0 && (uint32_t)jnt_ai < acc_count && accs[jnt_ai].num_comps == 4u)
+                ? gltf_decode_accessor_u32(&accs[jnt_ai], bvs, bv_count, bufs, buf_count) : nullptr;
+            float *wgt = (wgt_ai >= 0 && (uint32_t)wgt_ai < acc_count && accs[wgt_ai].num_comps == 4u)
+                ? gltf_decode_accessor_f32(&accs[wgt_ai], bvs, bv_count, bufs, buf_count) : nullptr;
 
             uint32_t  icount  = vcount;
             uint32_t *raw_idx = nullptr;
@@ -497,13 +533,16 @@ static int parse_gltf_doc(const JsonVal *root, const uint8_t *glb_bin, size_t gl
                 tri_count = icount - 2u;
             }
             if (tri_count == 0u) {
-                free(pos); free(nrm); free(tan); free(uv); free(col); free(raw_idx);
+                free(pos); free(nrm); free(tan); free(uv); free(col); free(jnt); free(wgt); free(raw_idx);
                 continue;
             }
 
             ScenePbrCorner *corners = calloc((size_t)tri_count * 3u, sizeof(*corners));
-            if (corners == nullptr) {
-                free(pos); free(nrm); free(tan); free(uv); free(col); free(raw_idx);
+            const bool has_skin = (jnt != nullptr && wgt != nullptr);
+            uint32_t *skin_packed = has_skin ? calloc((size_t)tri_count * 3u, sizeof(*skin_packed)) : nullptr;
+            if (corners == nullptr || (has_skin && skin_packed == nullptr)) {
+                free(corners); free(skin_packed);
+                free(pos); free(nrm); free(tan); free(uv); free(col); free(jnt); free(wgt); free(raw_idx);
                 continue;
             }
 
@@ -585,6 +624,14 @@ static int parse_gltf_doc(const JsonVal *root, const uint8_t *glb_bin, size_t gl
                     } else {
                         c->r = 1.0f; c->g = 1.0f; c->b = 1.0f; c->a = 1.0f;
                     }
+                    if (skin_packed != nullptr) {
+                        if (v < accs[jnt_ai].count && v < accs[wgt_ai].count) {
+                            skin_packed[t * 3u + (uint32_t)k] =
+                                pack_gltf_skin4(&jnt[v * 4u], &wgt[v * 4u]);
+                        } else {
+                            skin_packed[t * 3u + (uint32_t)k] = scene_pack_skin3(0u, 0u, 0u, 1.0f, 0.0f);
+                        }
+                    }
                 }
             }
 
@@ -597,17 +644,19 @@ static int parse_gltf_doc(const JsonVal *root, const uint8_t *glb_bin, size_t gl
 
             out->prims[p_idx] = (GltfPrimitive){
                 .corners        = corners,
+                .skin_packed    = skin_packed,
                 .corner_count   = tri_count * 3u,
                 .material_index = json_as_i32(json_obj_get(jp, "material"), -1),
                 .local_min      = { lmin[0], lmin[1], lmin[2] },
                 .local_max      = { lmax[0], lmax[1], lmax[2] },
                 .has_uvs        = has_uvs,
                 .has_tangents   = has_tangents,
+                .has_skin       = has_skin,
             };
             p_idx++;
             gm->prim_count++;
 
-            free(pos); free(nrm); free(tan); free(uv); free(col); free(raw_idx);
+            free(pos); free(nrm); free(tan); free(uv); free(col); free(jnt); free(wgt); free(raw_idx);
         }
     }
     out->prim_count = p_idx;
@@ -672,6 +721,7 @@ static int parse_gltf_doc(const JsonVal *root, const uint8_t *glb_bin, size_t gl
     for (uint32_t i = 0u; i < out->node_count; ++i) {
         out->nodes[i].parent_index = -1;
         out->nodes[i].mesh_index   = -1;
+        out->nodes[i].skin_index   = -1;
         out->nodes[i].light_index  = -1;
         out->nodes[i].rotation[3]  = 1.0f;
         out->nodes[i].scale[0] = out->nodes[i].scale[1] = out->nodes[i].scale[2] = 1.0f;
@@ -688,6 +738,7 @@ static int parse_gltf_doc(const JsonVal *root, const uint8_t *glb_bin, size_t gl
             snprintf(gn->name, sizeof gn->name, "Node_%u", ni);
         }
         gn->mesh_index = json_as_i32(json_obj_get(jn, "mesh"), -1);
+        gn->skin_index = json_as_i32(json_obj_get(jn, "skin"), -1);
         const JsonVal *n_khr_lt = json_obj_get(json_obj_get(jn, "extensions"), "KHR_lights_punctual");
         if (n_khr_lt != nullptr && n_khr_lt->type == JSON_OBJECT) {
             int32_t lidx = json_as_i32(json_obj_get(n_khr_lt, "light"), -1);
@@ -751,12 +802,204 @@ static int parse_gltf_doc(const JsonVal *root, const uint8_t *glb_bin, size_t gl
                 for (uint32_t i = 0u; i < out->node_count; ++i) {
                     if (active[i] == 0u) {
                         out->nodes[i].mesh_index  = -1;
+                        out->nodes[i].skin_index  = -1;
                         out->nodes[i].light_index = -1;
                     }
                 }
                 free(active);
             }
         }
+    }
+
+    // 9. Skeletal Skins (joints + inverseBindMatrices)
+    const JsonVal *j_skins = json_obj_get(root, "skins");
+    const uint32_t skin_count = (j_skins != nullptr && j_skins->type == JSON_ARRAY) ? j_skins->child_count : 0u;
+    if (skin_count > 0u) {
+        out->skins      = calloc(skin_count, sizeof(*out->skins));
+        out->skin_count = out->skins != nullptr ? skin_count : 0u;
+    }
+    uint32_t ski = 0u;
+    for (const JsonVal *js = j_skins != nullptr ? j_skins->first_child : nullptr;
+         js != nullptr && ski < out->skin_count; js = js->next_sibling, ++ski) {
+        GltfSkin *gs = &out->skins[ski];
+        const char *sname = json_as_str(json_obj_get(js, "name"), nullptr);
+        if (sname != nullptr && sname[0] != '\0') {
+            snprintf(gs->name, sizeof gs->name, "%s", sname);
+        } else {
+            snprintf(gs->name, sizeof gs->name, "Skin_%u", ski);
+        }
+        gs->skeleton_node = json_as_i32(json_obj_get(js, "skeleton"), -1);
+
+        const JsonVal *j_joints = json_obj_get(js, "joints");
+        const uint32_t jcnt = (j_joints != nullptr && j_joints->type == JSON_ARRAY) ? j_joints->child_count : 0u;
+        if (jcnt == 0u) {
+            continue;
+        }
+        gs->joints        = calloc(jcnt, sizeof(*gs->joints));
+        gs->inv_bind_mats = calloc((size_t)jcnt * 12u, sizeof(float));
+        if (gs->joints == nullptr || gs->inv_bind_mats == nullptr) {
+            free(gs->joints);
+            free(gs->inv_bind_mats);
+            gs->joints = nullptr;
+            gs->inv_bind_mats = nullptr;
+            continue;
+        }
+        gs->joint_count = jcnt;
+
+        uint32_t ji = 0u;
+        for (const JsonVal *jj = j_joints->first_child; jj != nullptr && ji < jcnt; jj = jj->next_sibling, ++ji) {
+            int32_t jnode = json_as_i32(jj, 0);
+            if (jnode < 0 || (uint32_t)jnode >= out->node_count) {
+                jnode = 0;
+            }
+            gs->joints[ji] = (uint32_t)jnode;
+            float *dst = &gs->inv_bind_mats[(size_t)ji * 12u];
+            dst[0] = 1.0f; dst[5] = 1.0f; dst[10] = 1.0f;
+        }
+
+        const int32_t ibm_ai = json_as_i32(json_obj_get(js, "inverseBindMatrices"), -1);
+        if (ibm_ai >= 0 && (uint32_t)ibm_ai < acc_count && accs[ibm_ai].num_comps == 16u) {
+            float *ibms = gltf_decode_accessor_f32(&accs[ibm_ai], bvs, bv_count, bufs, buf_count);
+            if (ibms != nullptr) {
+                const uint32_t avail = accs[ibm_ai].count < jcnt ? accs[ibm_ai].count : jcnt;
+                for (uint32_t j = 0u; j < avail; ++j) {
+                    const float *cm  = &ibms[(size_t)j * 16u];
+                    float       *dst = &gs->inv_bind_mats[(size_t)j * 12u];
+                    // Transpose glTF column-major 4x4 -> Engine row-major 3x4 affine
+                    dst[0] = cm[0]; dst[1] = cm[4]; dst[2]  = cm[8];  dst[3]  = cm[12];
+                    dst[4] = cm[1]; dst[5] = cm[5]; dst[6]  = cm[9];  dst[7]  = cm[13];
+                    dst[8] = cm[2]; dst[9] = cm[6]; dst[10] = cm[10]; dst[11] = cm[14];
+                }
+                free(ibms);
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < out->node_count; ++i) {
+        if (out->nodes[i].skin_index >= 0 && (uint32_t)out->nodes[i].skin_index >= out->skin_count) {
+            out->nodes[i].skin_index = -1;
+        }
+    }
+
+    // 10. Keyframe Animations (TRS channels: STEP, LINEAR, CUBICSPLINE)
+    const JsonVal *j_anims = json_obj_get(root, "animations");
+    const uint32_t anim_count = (j_anims != nullptr && j_anims->type == JSON_ARRAY) ? j_anims->child_count : 0u;
+    if (anim_count > 0u) {
+        out->animations      = calloc(anim_count, sizeof(*out->animations));
+        out->animation_count = out->animations != nullptr ? anim_count : 0u;
+    }
+    uint32_t ani = 0u;
+    for (const JsonVal *ja = j_anims != nullptr ? j_anims->first_child : nullptr;
+         ja != nullptr && ani < out->animation_count; ja = ja->next_sibling, ++ani) {
+        GltfAnimation *ga = &out->animations[ani];
+        const char *aname = json_as_str(json_obj_get(ja, "name"), nullptr);
+        if (aname != nullptr && aname[0] != '\0') {
+            snprintf(ga->name, sizeof ga->name, "%s", aname);
+        } else {
+            snprintf(ga->name, sizeof ga->name, "Anim_%u", ani);
+        }
+
+        const JsonVal *j_samps = json_obj_get(ja, "samplers");
+        const JsonVal *j_chans = json_obj_get(ja, "channels");
+        const uint32_t scnt = (j_samps != nullptr && j_samps->type == JSON_ARRAY) ? j_samps->child_count : 0u;
+        const uint32_t ccnt = (j_chans != nullptr && j_chans->type == JSON_ARRAY) ? j_chans->child_count : 0u;
+        if (scnt == 0u || ccnt == 0u) {
+            continue;
+        }
+
+        typedef struct AnimSampTmp {
+            int32_t        in_acc;
+            int32_t        out_acc;
+            GltfAnimInterp interp;
+        } AnimSampTmp;
+        AnimSampTmp *asamps = calloc(scnt, sizeof(*asamps));
+        ga->channels = calloc(ccnt, sizeof(*ga->channels));
+        if (asamps == nullptr || ga->channels == nullptr) {
+            free(asamps);
+            free(ga->channels);
+            ga->channels = nullptr;
+            continue;
+        }
+
+        uint32_t asi = 0u;
+        for (const JsonVal *js = j_samps->first_child; js != nullptr && asi < scnt; js = js->next_sibling, ++asi) {
+            const char *istr = json_as_str(json_obj_get(js, "interpolation"), "LINEAR");
+            GltfAnimInterp interp = GLTF_ANIM_INTERP_LINEAR;
+            if (strcmp(istr, "STEP") == 0) {
+                interp = GLTF_ANIM_INTERP_STEP;
+            } else if (strcmp(istr, "CUBICSPLINE") == 0) {
+                interp = GLTF_ANIM_INTERP_CUBICSPLINE;
+            }
+            asamps[asi] = (AnimSampTmp){
+                .in_acc  = json_as_i32(json_obj_get(js, "input"), -1),
+                .out_acc = json_as_i32(json_obj_get(js, "output"), -1),
+                .interp  = interp,
+            };
+        }
+
+        uint32_t out_c = 0u;
+        float max_dur  = 0.0f;
+        for (const JsonVal *jc = j_chans->first_child; jc != nullptr && out_c < ccnt; jc = jc->next_sibling) {
+            const int32_t  sidx   = json_as_i32(json_obj_get(jc, "sampler"), -1);
+            const JsonVal *target = json_obj_get(jc, "target");
+            const int32_t  tnode  = json_as_i32(json_obj_get(target, "node"), -1);
+            const char    *pstr   = json_as_str(json_obj_get(target, "path"), nullptr);
+            if (sidx < 0 || (uint32_t)sidx >= scnt || tnode < 0 || (uint32_t)tnode >= out->node_count ||
+                pstr == nullptr) {
+                continue;
+            }
+
+            GltfAnimPath path;
+            uint32_t     want_comps = 0u;
+            if (strcmp(pstr, "translation") == 0) {
+                path = GLTF_ANIM_PATH_TRANSLATION;
+                want_comps = 3u;
+            } else if (strcmp(pstr, "rotation") == 0) {
+                path = GLTF_ANIM_PATH_ROTATION;
+                want_comps = 4u;
+            } else if (strcmp(pstr, "scale") == 0) {
+                path = GLTF_ANIM_PATH_SCALE;
+                want_comps = 3u;
+            } else {
+                continue;
+            }
+
+            const AnimSampTmp *sp = &asamps[sidx];
+            if (sp->in_acc < 0 || (uint32_t)sp->in_acc >= acc_count ||
+                sp->out_acc < 0 || (uint32_t)sp->out_acc >= acc_count ||
+                accs[sp->in_acc].num_comps != 1u ||
+                accs[sp->out_acc].num_comps != want_comps) {
+                continue;
+            }
+
+            const uint32_t kcnt  = accs[sp->in_acc].count;
+            const uint32_t vmult = (sp->interp == GLTF_ANIM_INTERP_CUBICSPLINE) ? 3u : 1u;
+            if (kcnt == 0u || accs[sp->out_acc].count < kcnt * vmult) {
+                continue;
+            }
+
+            float *times  = gltf_decode_accessor_f32(&accs[sp->in_acc],  bvs, bv_count, bufs, buf_count);
+            float *values = gltf_decode_accessor_f32(&accs[sp->out_acc], bvs, bv_count, bufs, buf_count);
+            if (times == nullptr || values == nullptr) {
+                free(times);
+                free(values);
+                continue;
+            }
+
+            if (times[kcnt - 1u] > max_dur) {
+                max_dur = times[kcnt - 1u];
+            }
+            ga->channels[out_c++] = (GltfAnimChannel){
+                .target_node = tnode,
+                .path        = path,
+                .interp      = sp->interp,
+                .key_count   = kcnt,
+                .times       = times,
+                .values      = values,
+            };
+        }
+        ga->channel_count = out_c;
+        ga->duration_s    = max_dur;
+        free(asamps);
     }
 
     gltf_compute_scene_zup_bounds(out);
@@ -909,6 +1152,29 @@ int gltf_load_file(const char *path, GltfAsset *out_asset) {
     return 0;
 }
 
+void gltf_skin_free(GltfSkin *skin) {
+    if (skin == nullptr) {
+        return;
+    }
+    free(skin->joints);
+    free(skin->inv_bind_mats);
+    *skin = (GltfSkin){0};
+}
+
+void gltf_animation_free(GltfAnimation *anim) {
+    if (anim == nullptr) {
+        return;
+    }
+    if (anim->channels != nullptr) {
+        for (uint32_t c = 0u; c < anim->channel_count; ++c) {
+            free(anim->channels[c].times);
+            free(anim->channels[c].values);
+        }
+        free(anim->channels);
+    }
+    *anim = (GltfAnimation){0};
+}
+
 void gltf_asset_free(GltfAsset *asset) {
     if (asset == nullptr) {
         return;
@@ -916,6 +1182,7 @@ void gltf_asset_free(GltfAsset *asset) {
     if (asset->prims != nullptr) {
         for (uint32_t i = 0u; i < asset->prim_count; ++i) {
             free(asset->prims[i].corners);
+            free(asset->prims[i].skin_packed);
         }
         free(asset->prims);
     }
@@ -924,6 +1191,18 @@ void gltf_asset_free(GltfAsset *asset) {
             free(asset->images[i].encoded);
         }
         free(asset->images);
+    }
+    if (asset->skins != nullptr) {
+        for (uint32_t i = 0u; i < asset->skin_count; ++i) {
+            gltf_skin_free(&asset->skins[i]);
+        }
+        free(asset->skins);
+    }
+    if (asset->animations != nullptr) {
+        for (uint32_t i = 0u; i < asset->animation_count; ++i) {
+            gltf_animation_free(&asset->animations[i]);
+        }
+        free(asset->animations);
     }
     free(asset->nodes);
     free(asset->meshes);

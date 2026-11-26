@@ -587,12 +587,16 @@ void world_prepare_draw(RgGraph *g, VkCommandBuffer cmd, uint32_t width, uint32_
 void world_draw(VkCommandBuffer cmd, uint32_t width, uint32_t height, bool live) {
     camera_bind(live);
     table_sync_ecs(live);
-    ground_draw(cmd, width, height);
     if (policy_mode() != MODE_2D) {
+        // Draw opaque 3D geometry first (priming Reverse-Z depth), then Early-Z rejected
+        // background floor/sky at z=0.0, then sorted translucent PBR meshes on top.
         table_draw(cmd, width, height, live);
-        scene_draw(cmd, width, height);
+        scene_draw_opaque(cmd, width, height);
+        ground_draw(cmd, width, height);
+        scene_draw_translucent(cmd, width, height);
         face_draw_chain(cmd, width, height, live);
     } else {
+        ground_draw(cmd, width, height);
         table_draw_ops(cmd, width, height, live, face_ops());
         face_draw_chain(cmd, width, height, live);
     }

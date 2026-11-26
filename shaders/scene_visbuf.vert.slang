@@ -50,12 +50,10 @@ VisVSOut main(uint vert_id : SV_VulkanVertexID, uint vulkan_inst_id : SV_VulkanI
     ScenePackedVertex pv   = ((ScenePackedVertex *)pc.vertices_bda)[ml.vert_offset + local_v];
     SceneInstance     inst = ((SceneInstance *)(pc.cull_slot_bda + k_slot_off_instances))[inst_id];
 
-    SceneVertXform xf = scene_transform_vertex_pbr(pv, ml, inst, pc.cull_slot_bda, pc.view, pc.width, pc.height);
-
-    out.sv_pos       = xf.clip;
+    out.sv_pos       = scene_transform_pos_only(pv, ml, inst, pc.cull_slot_bda, pc.view, pc.width, pc.height);
     out.vis_id       = scene_visbuf_pack_id(inst_id, meshlet_id, prim_id);
-    out.v_uv         = xf.uv;
-    out.v_alpha      = xf.rgba.a;
+    out.v_uv         = float2(pv.u, pv.v);
+    out.v_alpha      = float((pv.rgba8 >> 24u) & 0xFFu) * (1.0 / 255.0);
     out.v_pbr_mat_id = inst.pbr_mat_id;
     out.v_inst_flags = inst.flags;
     return out;

@@ -62,6 +62,9 @@ float   *gltf_decode_accessor_f32(const GltfAccessor *acc,
 uint32_t *gltf_decode_accessor_indices(const GltfAccessor *acc,
                                        const GltfBufView *bvs, uint32_t bv_count,
                                        const GltfBufData *bufs, uint32_t buf_count);
+uint32_t *gltf_decode_accessor_u32(const GltfAccessor *acc,
+                                   const GltfBufView *bvs, uint32_t bv_count,
+                                   const GltfBufData *bufs, uint32_t buf_count);
 void     gltf_decompose_colmajor_mat4(const float cm[16],
                                       float out_t[3], float out_q[4], float out_s[3],
                                       bool *out_neg_det);

@@ -14,8 +14,8 @@ enum : uint32_t {
     K_SCENE_CULL_RING_SLOTS    = 4u,
     K_SCENE_MAX_DRAWS          = 16384u,
     K_SCENE_MAX_BLEND_DRAWS    = 4096u,
-    K_SCENE_HIZ_AUTO_UMA_MIN   = 128u,
-    K_SCENE_HIZ_AUTO_DGPU_MIN  = 64u,
+    K_SCENE_HIZ_AUTO_UMA_MIN   = 64u,
+    K_SCENE_HIZ_AUTO_DGPU_MIN  = 32u,
     K_SCENE_MAX_PENDING_UPLOADS = 128u,
     K_SCENE_RETIRE_CAP         = 8u,
 };
@@ -160,6 +160,7 @@ typedef struct SceneMeshRecord {
     uint32_t vert_count;
     uint32_t tri_offset;
     uint32_t tri_count;
+    uint32_t max_ml_tris;
     uint32_t cap_meshlets;
     uint32_t cap_verts;
     uint32_t cap_tris;
@@ -243,6 +244,7 @@ typedef struct SceneGpuState {
     VkPipelineLayout      meshlet_layout;
     VkPipelineLayout      shadow_layout;
     VulkanGfxLive         depth_only_gfx;
+    VulkanGfxLive         zpre_gfx;
     VulkanGfxLive         visbuf_gfx;
     VkPipelineLayout      resolve_layout;
     VulkanGfxLive         resolve_gfx;
@@ -256,9 +258,13 @@ typedef struct SceneGpuState {
     uint32_t              cur_work_items;
     uint32_t              cur_blend_items;
     uint32_t              cur_deform_slots;
+    uint32_t              cur_skin_slots;
+    uint32_t              cur_skin_bones;
     SceneBlendEntry       blend_entries[K_SCENE_MAX_INSTANCES];
     uint32_t              blend_entry_cnt;
     bool                  any_two_sided;
+    bool                  any_alpha_mask;
+    bool                  any_skinned;
     float                 inst_bounds[K_SCENE_MAX_INSTANCES][4];
     SceneViewParams       cur_view;
     bool                  prepared_this_frame;

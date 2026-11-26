@@ -123,19 +123,27 @@ void compute_meshlet_world_sphere(SceneMeshlet ml, SceneInstance inst,
     float  sxy = rsqrt(sz);
     float  pad = 0.0;
     float3 lc  = ml.center;
+    uint def_slot  = inst.deform_slot & 0xFFu;
+    uint skin_slot = (inst.deform_slot >> 8u) & 0xFFu;
     if ((inst.flags & k_scene_flag_skinned) != 0u && pc.cull_slot_bda != 0ull) {
         SceneSkinPalette *pal = (SceneSkinPalette *)(pc.cull_slot_bda + k_slot_off_skin);
-        uint bcnt = min(pal->bone_count, 16u);
-        if (bcnt > 0u) {
-            uint          b  = min(ml.flags & 0xFu, bcnt - 1u);
-            SceneSkinBone bm = pal->bones[b];
-            float4        c4 = float4(lc, 1.0);
-            lc   = float3(dot(bm.r0, c4), dot(bm.r1, c4), dot(bm.r2, c4));
-            pad += pal->max_joint_pad;
+        uint sidx = (skin_slot == 0u) ? 0u : (skin_slot - 1u);
+        uint scnt = min(pal->slot_count, 8u);
+        if (sidx < scnt) {
+            SceneSkinRange sr = pal->slots[sidx];
+            uint bcnt = min(sr.bone_count, 128u);
+            if (bcnt > 0u) {
+                uint          boff = min(sr.bone_offset, 255u);
+                uint          b    = min(boff + min(ml.flags & 0x7Fu, bcnt - 1u), 255u);
+                SceneSkinBone bm   = pal->bones[b];
+                float4        c4   = float4(lc, 1.0);
+                lc   = float3(dot(bm.r0, c4), dot(bm.r1, c4), dot(bm.r2, c4));
+                pad += sr.max_joint_pad;
+            }
         }
     }
-    if (inst.deform_slot != 0u && inst.deform_slot <= 16u && pc.cull_slot_bda != 0ull) {
-        SceneDeformSlot *ds = &((SceneDeformSlot *)(pc.cull_slot_bda + k_slot_off_deform))[inst.deform_slot - 1u];
+    if (def_slot != 0u && def_slot <= 16u && pc.cull_slot_bda != 0ull) {
+        SceneDeformSlot *ds = &((SceneDeformSlot *)(pc.cull_slot_bda + k_slot_off_deform))[def_slot - 1u];
         pad += ds->max_disp;
     }
     out_center = scene_transform_point_squash(lc, inst);
@@ -149,9 +157,11 @@ bool test_cone_backfacing(SceneMeshlet ml, SceneInstance inst, float4 q_cam,
         ml.cone_cutoff_s16 <= -32767) {
         return false;
     }
-    if (inst.deform_slot != 0u && inst.deform_slot <= 16u && pc.cull_slot_bda != 0ull) {
-        SceneDeformSlot *ds = &((SceneDeformSlot *)(pc.cull_slot_bda + k_slot_off_deform))[inst.deform_slot - 1u];
-        if (ds->max_disp > 0.35) {
+    uint def_slot = inst.deform_slot & 0xFFu;
+    if (def_slot != 0u && def_slot <= 16u && pc.cull_slot_bda != 0ull) {
+        SceneDeformSlot *ds = &((SceneDeformSlot *)(pc.cull_slot_bda + k_slot_off_deform))[def_slot - 1u];
+        float md = ds->max_disp;
+        if (md > 0.35) {
             return false;
         }
     }

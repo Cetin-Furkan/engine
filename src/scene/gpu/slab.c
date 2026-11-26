@@ -127,8 +127,12 @@ static void compute_mesh_proxy_meta(SceneMeshRecord *rec, const SceneMeshletBuil
     }
     float bmin[3] = {  1.0e30f,  1.0e30f,  1.0e30f };
     float bmax[3] = { -1.0e30f, -1.0e30f, -1.0e30f };
+    uint32_t max_tris = 1u;
     for (uint32_t i = 0u; i < b->meshlet_count; ++i) {
         const SceneMeshlet *ml = &b->meshlets[i];
+        if (ml->tri_count > max_tris) {
+            max_tris = ml->tri_count;
+        }
         for (int a = 0; a < 3; ++a) {
             float lo = ml->origin[a];
             float hi = ml->origin[a] + ml->scale[a];
@@ -136,6 +140,7 @@ static void compute_mesh_proxy_meta(SceneMeshRecord *rec, const SceneMeshletBuil
             if (hi > bmax[a]) bmax[a] = hi;
         }
     }
+    rec->max_ml_tris = max_tris > K_SCENE_MESHLET_MAX_TRIS ? K_SCENE_MESHLET_MAX_TRIS : max_tris;
     for (int a = 0; a < 3; ++a) {
         rec->local_center[a] = 0.5f * (bmin[a] + bmax[a]);
         rec->half_extents[a] = fmaxf(0.5f * (bmax[a] - bmin[a]), 1.0e-3f);
@@ -259,6 +264,28 @@ uint32_t scene_register_mesh_pbr(const ScenePbrCorner *corners, uint32_t corner_
     }
     SceneMeshletBuild build = {0};
     if (scene_build_meshlets_pbr(corners, corner_count, has_uv, has_tangent, &build) != 0) {
+        return K_SCENE_INVALID_MESH;
+    }
+    const uint32_t id = g_scene.mesh_count;
+    if (upload_mesh_build(id, &build) != 0) {
+        scene_meshlet_build_free(&build);
+        return K_SCENE_INVALID_MESH;
+    }
+    g_scene.mesh_count++;
+    scene_meshlet_build_free(&build);
+    return id;
+}
+
+uint32_t scene_register_mesh_skinned_pbr(const ScenePbrCorner *corners,
+                                         const uint32_t *skin_packed,
+                                         uint32_t corner_count,
+                                         bool has_uv, bool has_tangent) {
+    if (!g_scene.ready || g_scene.mesh_count >= K_SCENE_MAX_MESHES || !scene_ensure_gpu_ready()) {
+        return K_SCENE_INVALID_MESH;
+    }
+    SceneMeshletBuild build = {0};
+    if (scene_build_meshlets_skinned_pbr(corners, skin_packed, corner_count,
+                                         has_uv, has_tangent, &build) != 0) {
         return K_SCENE_INVALID_MESH;
     }
     const uint32_t id = g_scene.mesh_count;

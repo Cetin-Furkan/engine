@@ -221,6 +221,156 @@ static void test_synthetic_glb_extensions(void) {
     free(glb);
 }
 
+static void test_synthetic_glb_skin_and_animation(void) {
+    // 3 vertices, 2 bones (joint 0 = node 1, joint 1 = node 2), mesh node 0 with skin 0.
+    // Tests JOINTS_0 (U8 VEC4), WEIGHTS_0 (F32 VEC4), inverseBindMatrices (MAT4 col->row),
+    // LINEAR translation + LINEAR quaternion SLERP + STEP scale animations, and skinned meshlet build!
+    const float   pos[9]  = { 0.0f, 0.0f, 0.0f,  1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f };
+    const uint8_t jnts[12]= { 0u, 1u, 0u, 0u,   1u, 0u, 0u, 0u,   0u, 1u, 0u, 0u }; // 12 bytes
+    const float   wgts[12]= { 0.75f, 0.25f, 0.0f, 0.0f,
+                              0.80f, 0.20f, 0.0f, 0.0f,
+                              0.25f, 0.75f, 0.0f, 0.0f }; // 48 bytes
+    // 2 column-major MAT4 inverseBindMatrices:
+    // bone 0 = identity, bone 1 = translate(0, -1, 0) (col 3 = [0, -1, 0, 1])
+    const float ibms[32] = {
+        1,0,0,0, 0,1,0,0, 0,0,1,0, 0, 0,0,1,
+        1,0,0,0, 0,1,0,0, 0,0,1,0, 0,-1,0,1,
+    }; // 128 bytes
+    const float times[2] = { 0.0f, 2.0f }; // 8 bytes
+    const float tr_v[6]  = { 0.0f, 1.0f, 0.0f,  0.0f, 3.0f, 0.0f }; // 24 bytes
+    // Rotate 0 deg -> +90 deg around +Z: q0=(0,0,0,1), q1=(0,0,sin45,cos45)
+    const float s45 = 0.70710678f;
+    const float rt_v[8]  = { 0.0f, 0.0f, 0.0f, 1.0f,  0.0f, 0.0f, s45, s45 }; // 32 bytes
+    const float sc_v[6]  = { 1.0f, 1.0f, 1.0f,  2.0f, 2.0f, 2.0f }; // 24 bytes
+
+    // Offsets: pos=0(36), jnts=36(12), wgts=48(48), ibms=96(128), times=224(8), tr=232(24), rt=256(32), sc=288(24) => 312B
+    uint8_t bin[312];
+    memset(bin, 0, sizeof bin);
+    memcpy(bin +   0u, pos,   sizeof pos);
+    memcpy(bin +  36u, jnts,  sizeof jnts);
+    memcpy(bin +  48u, wgts,  sizeof wgts);
+    memcpy(bin +  96u, ibms,  sizeof ibms);
+    memcpy(bin + 224u, times, sizeof times);
+    memcpy(bin + 232u, tr_v,  sizeof tr_v);
+    memcpy(bin + 256u, rt_v,  sizeof rt_v);
+    memcpy(bin + 288u, sc_v,  sizeof sc_v);
+
+    const char *json =
+        "{"
+        "\"asset\":{\"version\":\"2.0\"},"
+        "\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}],"
+        "\"nodes\":["
+          "{\"name\":\"SkinnedMesh\",\"mesh\":0,\"skin\":0},"
+          "{\"name\":\"BoneRoot\",\"children\":[2]},"
+          "{\"name\":\"BoneTip\",\"translation\":[0,1,0]}"
+        "],"
+        "\"skins\":[{\"name\":\"TestRig\",\"joints\":[1,2],\"inverseBindMatrices\":3}],"
+        "\"meshes\":[{\"name\":\"RigTri\",\"primitives\":[{\"attributes\":{\"POSITION\":0,\"JOINTS_0\":1,\"WEIGHTS_0\":2}}]}],"
+        "\"animations\":[{"
+          "\"name\":\"WaveClip\","
+          "\"samplers\":["
+            "{\"input\":4,\"output\":5,\"interpolation\":\"LINEAR\"},"
+            "{\"input\":4,\"output\":6,\"interpolation\":\"LINEAR\"},"
+            "{\"input\":4,\"output\":7,\"interpolation\":\"STEP\"}"
+          "],"
+          "\"channels\":["
+            "{\"sampler\":0,\"target\":{\"node\":2,\"path\":\"translation\"}},"
+            "{\"sampler\":1,\"target\":{\"node\":2,\"path\":\"rotation\"}},"
+            "{\"sampler\":2,\"target\":{\"node\":1,\"path\":\"scale\"}}"
+          "]"
+        "}],"
+        "\"buffers\":[{\"byteLength\":312}],"
+        "\"bufferViews\":["
+          "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
+          "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":12},"
+          "{\"buffer\":0,\"byteOffset\":48,\"byteLength\":48},"
+          "{\"buffer\":0,\"byteOffset\":96,\"byteLength\":128},"
+          "{\"buffer\":0,\"byteOffset\":224,\"byteLength\":8},"
+          "{\"buffer\":0,\"byteOffset\":232,\"byteLength\":24},"
+          "{\"buffer\":0,\"byteOffset\":256,\"byteLength\":32},"
+          "{\"buffer\":0,\"byteOffset\":288,\"byteLength\":24}"
+        "],"
+        "\"accessors\":["
+          "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+          "{\"bufferView\":1,\"componentType\":5121,\"count\":3,\"type\":\"VEC4\"},"
+          "{\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},"
+          "{\"bufferView\":3,\"componentType\":5126,\"count\":2,\"type\":\"MAT4\"},"
+          "{\"bufferView\":4,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"},"
+          "{\"bufferView\":5,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"},"
+          "{\"bufferView\":6,\"componentType\":5126,\"count\":2,\"type\":\"VEC4\"},"
+          "{\"bufferView\":7,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}"
+        "]"
+        "}";
+
+    const size_t jraw  = strlen(json);
+    const size_t jpad  = (jraw + 3u) & ~3u;
+    const size_t total = 12u + 8u + jpad + 8u + sizeof bin;
+    uint8_t *glb = calloc(1u, total);
+    CHECK(glb != nullptr, "alloc rigged synthetic glb");
+    if (glb == nullptr) return;
+
+    write_u32_le(glb + 0u, 0x46546C67u);
+    write_u32_le(glb + 4u, 2u);
+    write_u32_le(glb + 8u, (uint32_t)total);
+    write_u32_le(glb + 12u, (uint32_t)jpad);
+    write_u32_le(glb + 16u, 0x4E4F534Au);
+    memcpy(glb + 20u, json, jraw);
+    for (size_t i = jraw; i < jpad; ++i) glb[20u + i] = ' ';
+    const size_t bpos = 20u + jpad;
+    write_u32_le(glb + bpos, (uint32_t)sizeof bin);
+    write_u32_le(glb + bpos + 4u, 0x004E4942u);
+    memcpy(glb + bpos + 8u, bin, sizeof bin);
+
+    GltfAsset asset = {0};
+    CHECK(gltf_load_glb_memory(glb, total, nullptr, &asset) == 0, "load rigged synthetic GLB");
+    CHECK(asset.skin_count == 1u && asset.nodes[0].skin_index == 0, "skin & node.skin parsed");
+    CHECK(asset.prim_count == 1u && asset.prims[0].has_skin && asset.prims[0].skin_packed != nullptr,
+          "primitive JOINTS_0 & WEIGHTS_0 packed");
+    if (asset.skin_count == 1u) {
+        const GltfSkin *sk = &asset.skins[0];
+        CHECK(sk->joint_count == 2u && sk->joints[0] == 1u && sk->joints[1] == 2u, "skin joints exact");
+        // Bone 1 invBindMat row 1 col 3 (index 7) must be -1.0f!
+        CHECK(fabsf(sk->inv_bind_mats[12 + 7] + 1.0f) < 1.0e-5f, "col-major inverseBindMatrix transposed");
+    }
+    if (asset.prim_count == 1u && asset.prims[0].has_skin) {
+        // Vertex 1 has weights (j=1: 0.80, j=0: 0.20) -> dominant bone 1 in low 7 bits!
+        const uint32_t pk1 = asset.prims[0].skin_packed[1];
+        CHECK((pk1 & 0x80000000u) != 0u && (pk1 & 0x7Fu) == 1u && ((pk1 >> 7u) & 0x7Fu) == 0u,
+              "top-3 bone sorting places highest-weight joint first");
+        SceneMeshletBuild build = {0};
+        CHECK(scene_build_meshlets_skinned_pbr(asset.prims[0].corners, asset.prims[0].skin_packed,
+                                               asset.prims[0].corner_count, false, false, &build) == 0,
+              "clusterize skinned glTF meshlet");
+        // Total weights across 3 verts: bone 1 = 0.25+0.80+0.75 = 1.80 > bone 0 = 1.20 -> dominant bone 1
+        CHECK(build.meshlet_count == 1u && build.meshlets[0].flags == 1u,
+              "skinned meshlet computes exact dominant bone for GPU culling");
+        scene_meshlet_build_free(&build);
+    }
+
+    CHECK(asset.animation_count == 1u, "1 animation clip parsed");
+    if (asset.animation_count == 1u) {
+        const GltfAnimation *anim = &asset.animations[0];
+        CHECK(anim->channel_count == 3u && fabsf(anim->duration_s - 2.0f) < 1.0e-4f,
+              "animation channels & duration exact");
+
+        float tr[3][3] = {{0}}, rt[3][4] = {{0,0,0,1},{0,0,0,1},{0,0,0,1}}, sc[3][3] = {{1,1,1},{1,1,1},{1,1,1}};
+        // Sample at midpoint t = 1.0s (u = 0.5):
+        // BoneTip trans = (0, 2, 0), rot = +45 deg around Z (z = sin(22.5 deg) = 0.382683), BoneRoot STEP scale = 1.0
+        CHECK(gltf_sample_animation(anim, 1.0f, true, 3u, tr, rt, sc), "sample midpoint animation");
+        CHECK(fabsf(tr[2][1] - 2.0f) < 1.0e-4f, "LINEAR translation midpoint exact");
+        CHECK(fabsf(rt[2][2] - sinf(0.39269908f)) < 1.0e-3f && fabsf(rt[2][3] - cosf(0.39269908f)) < 1.0e-3f,
+              "LINEAR quaternion SLERP midpoint exact (45 deg)");
+        CHECK(fabsf(sc[1][0] - 1.0f) < 1.0e-4f, "STEP interpolation holds previous keyframe");
+
+        // Sample looped wraparound t = 3.0s -> wraps mod 2.0s to t = 1.0s!
+        CHECK(gltf_sample_animation(anim, 3.0f, true, 3u, tr, rt, sc), "sample wrapped loop animation");
+        CHECK(fabsf(tr[2][1] - 2.0f) < 1.0e-4f, "looped animation wraps cleanly mod duration");
+    }
+
+    gltf_asset_free(&asset);
+    free(glb);
+}
+
 static bool has_blender_in_path(void) {
     pid_t pid = fork();
     if (pid < 0) return false;
@@ -319,6 +469,35 @@ static void test_real_blender_blend_roundtrip(void) {
         "lobj.location = (-1.5, -1.2, 2.2); lobj.parent = rig\n"
         "bpy.context.collection.objects.link(lobj)\n"
         "\n"
+        "# 4. Real 2-Bone Animated Blender Armature + Skinned Mesh\n"
+        "arm_d = bpy.data.armatures.new('TestArmData')\n"
+        "arm_o = bpy.data.objects.new('TestArm', arm_d)\n"
+        "arm_o.location = (-1.2, 0.0, 0.0); arm_o.parent = rig\n"
+        "bpy.context.collection.objects.link(arm_o)\n"
+        "bpy.context.view_layer.objects.active = arm_o\n"
+        "bpy.ops.object.mode_set(mode='EDIT')\n"
+        "eb0 = arm_d.edit_bones.new('BaseBone'); eb0.head = (0,0,0); eb0.tail = (0,0,0.6)\n"
+        "eb1 = arm_d.edit_bones.new('FlexBone'); eb1.head = (0,0,0.6); eb1.tail = (0,0,1.2); eb1.parent = eb0\n"
+        "bpy.ops.object.mode_set(mode='OBJECT')\n"
+        "bpy.ops.mesh.primitive_cylinder_add(vertices=8, radius=0.15, depth=1.2, location=(-1.2, 0, 0.6))\n"
+        "rcyl = bpy.context.active_object; rcyl.name = 'RiggedArm'\n"
+        "vg0 = rcyl.vertex_groups.new(name='BaseBone')\n"
+        "vg1 = rcyl.vertex_groups.new(name='FlexBone')\n"
+        "for v in rcyl.data.vertices:\n"
+        "    w1 = max(0.0, min(1.0, (v.co.z + 0.6) / 1.2))\n"
+        "    vg0.add([v.index], 1.0 - w1, 'REPLACE')\n"
+        "    vg1.add([v.index], w1, 'REPLACE')\n"
+        "amod = rcyl.modifiers.new('Armature', 'ARMATURE'); amod.object = arm_o\n"
+        "rcyl.parent = arm_o; rcyl.location = (0, 0, 0.6)\n"
+        "bpy.context.view_layer.objects.active = arm_o\n"
+        "bpy.ops.object.mode_set(mode='POSE')\n"
+        "pb = arm_o.pose.bones['FlexBone']; pb.rotation_mode = 'QUATERNION'\n"
+        "pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0); pb.keyframe_insert('rotation_quaternion', frame=1)\n"
+        "pb.rotation_quaternion = (math.cos(0.4), math.sin(0.4), 0.0, 0.0); pb.keyframe_insert('rotation_quaternion', frame=25)\n"
+        "pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0); pb.keyframe_insert('rotation_quaternion', frame=50)\n"
+        "bpy.ops.object.mode_set(mode='OBJECT')\n"
+        "bpy.context.scene.frame_start = 1; bpy.context.scene.frame_end = 50\n"
+        "\n"
         "bpy.ops.wm.save_as_mainfile(filepath='/tmp/engine_v2_blender_test.blend')\n";
 
     pid_t pid = fork();
@@ -345,6 +524,18 @@ static void test_real_blender_blend_roundtrip(void) {
     CHECK(asset.image_count >= 2u, "packed PNG albedo + normal textures exported");
     CHECK(asset.material_count >= 3u, "Principled BSDF materials exported");
     CHECK(asset.light_count >= 1u, "Blender Point light exported via KHR_lights_punctual");
+    CHECK(asset.skin_count >= 1u && asset.skins[0].joint_count >= 2u,
+          "Blender Armature skin & joints exported");
+    CHECK(asset.animation_count >= 1u && asset.animations[0].channel_count >= 1u &&
+          asset.animations[0].duration_s > 0.5f,
+          "Blender Pose animation keyframes exported");
+    bool saw_skinned_prim = false;
+    for (uint32_t p = 0u; p < asset.prim_count; ++p) {
+        if (asset.prims[p].has_skin && asset.prims[p].skin_packed != nullptr) {
+            saw_skinned_prim = true;
+        }
+    }
+    CHECK(saw_skinned_prim, "Blender Armature vertex group weights exported in JOINTS_0/WEIGHTS_0");
 
     // Verify hierarchy & specific Blender features!
     bool saw_rig = false, saw_ped = false, saw_orb = false, saw_mirrored = false;
@@ -503,6 +694,7 @@ int main(void) {
     printf("[Test] Running Strict ISO C23 glTF 2.0 + Native Blender (.blend) Suite...\n");
     test_yup_to_zup_and_tangents();
     test_synthetic_glb_extensions();
+    test_synthetic_glb_skin_and_animation();
     test_blend_pidfd_hook_and_timeout_isolation();
     test_real_blender_blend_roundtrip();
     if (s_failures != 0) {

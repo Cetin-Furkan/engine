@@ -13,7 +13,8 @@ static const uint     k_lighting_proxy_ellipsoid = 1u;
 static const uint     k_lighting_proxy_torus     = 2u;
 static const uint     k_lighting_proxy_cylinder  = 3u;
 static const uint     k_lighting_proxy_cone      = 4u;
-static const uint     k_lighting_proxy_flag_quat = 1u << 0u;
+static const uint     k_lighting_proxy_flag_quat  = 1u << 0u;
+static const uint     k_lighting_proxy_flag_scene = 1u << 1u;
 static const uint     k_lighting_light_point       = 0u;
 static const uint     k_lighting_light_spot        = 1u;
 static const uint     k_lighting_light_directional = 2u;
@@ -22,6 +23,7 @@ static const uint     k_lighting_flag_filt_in_gbuf = 1u << 1u;
 static const uint     k_lighting_flag_has_ibl      = 1u << 2u;
 static const uint     k_lighting_flag_has_csm      = 1u << 3u;
 static const uint     k_lighting_debug_shift       = 4u;
+static const uint     k_lighting_flag_has_gi_tex   = 1u << 8u;
 static const uint     k_lighting_debug_lit         = 0u;
 static const uint     k_lighting_debug_albedo      = 1u;
 static const uint     k_lighting_debug_normals     = 2u;
@@ -205,8 +207,9 @@ float3 lighting_unpack_rgb9e5_gpu(uint packed) {
     uint  rm    =  packed         & 0x1FFu;
     uint  gm    = (packed >>  9u) & 0x1FFu;
     uint  bm    = (packed >> 18u) & 0x1FFu;
-    int   e     = int((packed >> 27u) & 0x1Fu) - 15 - 9;
-    float scale = exp2(float(e));
+    // Bit-exact IEEE-754 2^(exp - 24) = 2^((exp + 103) - 127) in 1 ALU cycle (zero exp2 SFU stalls!)
+    uint  exp5  = (packed >> 27u) & 0x1Fu;
+    float scale = asfloat((exp5 + 103u) << 23u);
     return float3(float(rm), float(gm), float(bm)) * scale;
 }
 

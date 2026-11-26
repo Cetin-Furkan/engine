@@ -2,6 +2,7 @@
 #include "lighting/lighting.h"
 #include "texture/texture.h"
 #include <ctype.h>
+#include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -282,6 +283,13 @@ bool scene_ensure_gpu_ready(void) {
     };
     vulkan_gfx_arm(&g_scene.depth_only_gfx, &depth_only_cfg, VK_FORMAT_UNDEFINED, nullptr);
 
+    // Main-pass MSAA Depth Pre-Pass (0 fragment work, colorWriteMask=0) unlocks 100%
+    // Hardware Early-Z zero-overdraw shading on opaque MSAA PBR draws!
+    VulkanGfxPipe zpre_cfg = depth_only_cfg;
+    zpre_cfg.depth_format = g_scene.pass_depth_fmt;
+    zpre_cfg.samples      = g_scene.pass_samples;
+    vulkan_gfx_arm(&g_scene.zpre_gfx, &zpre_cfg, g_scene.pass_color_fmt, nullptr);
+
     VulkanGfxPipe visbuf_cfg = {
         .vert          = k_visbuf_vert_spv,
         .vert_bytes    = sizeof k_visbuf_vert_spv,
@@ -322,7 +330,7 @@ bool scene_ensure_gpu_ready(void) {
 
     // 4. Fullscreen R32_UINT Visibility Buffer Analytical Resolve Pipeline
     if (g_scene.can_hiz_push) {
-        VkDescriptorSetLayoutBinding res_binds[4] = {
+        VkDescriptorSetLayoutBinding res_binds[5] = {
             {
                 .binding         = 0u,
                 .descriptorType  = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -347,11 +355,17 @@ bool scene_ensure_gpu_ready(void) {
                 .descriptorCount = 1u,
                 .stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT,
             },
+            {
+                .binding         = 4u,
+                .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .descriptorCount = 1u,
+                .stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT,
+            },
         };
         VkDescriptorSetLayoutCreateInfo res_dsl_ci = {
             .sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
             .flags        = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
-            .bindingCount = 4u,
+            .bindingCount = 5u,
             .pBindings    = res_binds,
         };
         if (vkCreateDescriptorSetLayout(vk->device, &res_dsl_ci, nullptr, &g_scene.resolve_set_layout) != VK_SUCCESS) {
@@ -394,12 +408,14 @@ bool scene_ensure_gpu_ready(void) {
            hiz_mode_str,
            g_scene.visbuf_enabled ? "ON (R32_UINT)" : "OFF (Hardware MSAA Indirect)");
     fflush(stdout);
+    (void)malloc_trim(0u);
     return true;
 }
 
 void scene_shutdown(VulkanContext *vk) {
     VulkanContext *dev_vk = vk != nullptr ? vk : g_scene.vk;
     vulkan_gfx_disarm(dev_vk, &g_scene.depth_only_gfx);
+    vulkan_gfx_disarm(dev_vk, &g_scene.zpre_gfx);
     vulkan_gfx_disarm(dev_vk, &g_scene.visbuf_gfx);
     vulkan_gfx_disarm(dev_vk, &g_scene.resolve_gfx);
     vulkan_gfx_disarm(dev_vk, &g_scene.meshlet_gfx);

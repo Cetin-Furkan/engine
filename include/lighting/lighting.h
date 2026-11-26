@@ -44,6 +44,7 @@ enum : uint32_t {
     K_LIGHTING_FLAG_HAS_CSM      = 1u << 3,
     K_LIGHTING_DEBUG_SHIFT       = 4u,
     K_LIGHTING_DEBUG_MASK        = 0xFu << 4u,
+    K_LIGHTING_FLAG_HAS_GI_TEX   = 1u << 8,
 };
 
 typedef enum LightingDebugView : uint32_t {
@@ -162,7 +163,8 @@ enum : uint32_t {
 };
 
 enum : uint16_t {
-    K_LIGHTING_PROXY_FLAG_QUAT = 1u << 0, // trig_pitch/trig_yaw hold snorm16x4 unit quaternion (qx,qy,qz,qw)
+    K_LIGHTING_PROXY_FLAG_QUAT  = 1u << 0, // trig_pitch/trig_yaw hold snorm16x4 unit quaternion (qx,qy,qz,qw)
+    K_LIGHTING_PROXY_FLAG_SCENE = 1u << 1, // Scene meshlet proxy (Hi-Z depth owns exact shape when active)
 };
 
 enum : uint32_t {
@@ -431,12 +433,13 @@ void lighting_get_sun_angles(float *out_elev_rad, float *out_azim_rad);
 void lighting_adjust_sun_angles(float d_elev_deg, float d_azim_deg);
 void lighting_cycle_sky_preset(void);
 
-// Vulkan 1.4 4-Cascade Shadow Atlas + Octahedral IBL + BRDF LUT (Push Descriptor Set 0, bindings 1..3)
+// Vulkan 1.4 4-Cascade Shadow Atlas + Octahedral IBL + BRDF LUT + Hardware-Tiled GI Texture (Set 0, bindings 1..4)
 [[nodiscard]] VkDescriptorSetLayout lighting_shadow_set_layout(void);
 void lighting_bind_shadow(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkPipelineLayout layout);
 void lighting_shadow_get_descriptor(VkImageView *out_view, VkSampler *out_sampler, VkImageLayout *out_layout);
 void lighting_get_ibl_descriptors(VkImageView *out_env_view, VkSampler *out_env_sampler, VkImageLayout *out_env_layout,
                                   VkImageView *out_lut_view, VkSampler *out_lut_sampler, VkImageLayout *out_lut_layout);
+void lighting_get_gi_descriptor(VkImageView *out_view, VkSampler *out_sampler, VkImageLayout *out_layout);
 [[nodiscard]] bool lighting_shadow_begin_atlas(VkCommandBuffer cmd, uint32_t *out_cascade_count);
 bool lighting_shadow_bind_cascade(VkCommandBuffer cmd, uint32_t cascade_idx, float out_light_clip_vp[16]);
 void lighting_shadow_end(VkCommandBuffer cmd);

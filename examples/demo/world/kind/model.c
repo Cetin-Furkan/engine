@@ -11,6 +11,7 @@
 enum : uint32_t {
     k_model_node_cap = 384u,
     k_model_prim_cap = 512u,
+    k_model_rig_cap  = 8u,
 };
 
 typedef struct ModelPrimSlot {
@@ -18,6 +19,7 @@ typedef struct ModelPrimSlot {
     uint32_t pbr_mat_id;
     uint32_t inst_flags;
     uint32_t vertex_count;
+    bool     has_skin;
 } ModelPrimSlot;
 
 typedef struct ModelNodeRec {
@@ -27,12 +29,38 @@ typedef struct ModelNodeRec {
     uint32_t first_prim;
     uint32_t prim_count;
     uint32_t total_verts;
+    int32_t  rig_idx;
+    int32_t  skin_idx;
+    float    local_diag;
 } ModelNodeRec;
+
+typedef struct ModelAnimRig {
+    bool           used;
+    uint32_t       node_count;
+    EcsEntity     *node_ents;
+    float        (*bind_t)[3];
+    float        (*bind_r)[4];
+    float        (*bind_s)[3];
+    float        (*cur_t)[3];
+    float        (*cur_r)[4];
+    float        (*cur_s)[3];
+    GltfSkin      *skins;
+    uint32_t       skin_count;
+    GltfAnimation *anims;
+    uint32_t       anim_count;
+    uint32_t       cur_anim;
+    float          anim_time_s;
+    uint32_t       last_ms;
+    bool           has_time_anchor;
+    bool           playing;
+} ModelAnimRig;
 
 static ModelNodeRec  s_nodes[k_model_node_cap];
 static uint32_t      s_node_count = 0u;
 static ModelPrimSlot s_prims[k_model_prim_cap];
 static uint32_t      s_prim_count = 0u;
+static ModelAnimRig  s_rigs[k_model_rig_cap];
+static uint32_t      s_rig_count = 0u;
 static const WorldOps s_ops;
 
 static bool ray_aabb_hit(const CameraRay *ray, const EcsAabb *box, float *out_t) {
@@ -94,6 +122,27 @@ static bool model_hit(const WorldObj *o, const CameraRay *ray, float *t, Coord *
     return true;
 }
 
+static void rig_apply_pose(ModelAnimRig *rig, EcsWorld *ecs) {
+    if (rig == nullptr || !rig->used || ecs == nullptr ||
+        rig->anim_count == 0u || rig->node_count == 0u) {
+        return;
+    }
+    const uint32_t ncnt = rig->node_count;
+    memcpy(rig->cur_t, rig->bind_t, (size_t)ncnt * sizeof(rig->cur_t[0]));
+    memcpy(rig->cur_r, rig->bind_r, (size_t)ncnt * sizeof(rig->cur_r[0]));
+    memcpy(rig->cur_s, rig->bind_s, (size_t)ncnt * sizeof(rig->cur_s[0]));
+
+    const GltfAnimation *clip = &rig->anims[rig->cur_anim % rig->anim_count];
+    (void)gltf_sample_animation(clip, rig->anim_time_s, true, ncnt,
+                                rig->cur_t, rig->cur_r, rig->cur_s);
+    for (uint32_t i = 0u; i < ncnt; ++i) {
+        if (rig->node_ents[i] != ECS_NULL_ENTITY && ecs_alive(ecs, rig->node_ents[i])) {
+            ecs_set_local_trs(ecs, rig->node_ents[i], rig->cur_t[i], rig->cur_r[i], rig->cur_s[i]);
+        }
+    }
+    ecs_propagate_transforms(ecs);
+}
+
 static void model_prepare_scene(const WorldObj *o, bool live) {
     (void)live;
     if (o == nullptr || o->data == nullptr) {
@@ -103,17 +152,151 @@ static void model_prepare_scene(const WorldObj *o, bool live) {
     if (n->prim_count == 0u) {
         return;
     }
+    EcsWorld *ecs = world_ecs();
     float world_m[12];
-    if (!ecs_get_world_matrix(world_ecs(), o->entity, world_m)) {
+    if (!ecs_get_world_matrix(ecs, o->entity, world_m)) {
         return;
     }
+
+    uint32_t skin_slot = 0u;
+    if (n->rig_idx >= 0 && (uint32_t)n->rig_idx < s_rig_count && n->skin_idx >= 0) {
+        const ModelAnimRig *rig = &s_rigs[n->rig_idx];
+        if (rig->used && (uint32_t)n->skin_idx < rig->skin_count) {
+            const GltfSkin *sk = &rig->skins[n->skin_idx];
+            float inv_mesh[12];
+            if (sk->joint_count > 0u && sk->joints != nullptr && sk->inv_bind_mats != nullptr &&
+                ecs_mat3x4_invert(world_m, inv_mesh)) {
+                const uint32_t jcnt = sk->joint_count > K_SCENE_MAX_SKIN_BONES
+                                          ? K_SCENE_MAX_SKIN_BONES
+                                          : sk->joint_count;
+                float bone_m[K_SCENE_MAX_SKIN_BONES][12];
+                for (uint32_t j = 0u; j < jcnt; ++j) {
+                    const uint32_t jnode = sk->joints[j];
+                    float jworld[12];
+                    if (jnode < rig->node_count &&
+                        rig->node_ents[jnode] != ECS_NULL_ENTITY &&
+                        ecs_get_world_matrix(ecs, rig->node_ents[jnode], jworld)) {
+                        float rel[12];
+                        ecs_mat3x4_mul(inv_mesh, jworld, rel);
+                        ecs_mat3x4_mul(rel, &sk->inv_bind_mats[(size_t)j * 12u], bone_m[j]);
+                    } else {
+                        memset(bone_m[j], 0, sizeof bone_m[j]);
+                        bone_m[j][0] = 1.0f; bone_m[j][5] = 1.0f; bone_m[j][10] = 1.0f;
+                    }
+                }
+                const float jpad = fmaxf(n->local_diag * 0.55f, 0.25f);
+                skin_slot = scene_submit_skin_palette(bone_m, jcnt, jpad);
+            }
+        }
+    }
+
     for (uint32_t i = 0u; i < n->prim_count; ++i) {
         const ModelPrimSlot *ps = &s_prims[n->first_prim + i];
-        if (ps->scene_mesh_id != K_SCENE_INVALID_MESH) {
+        if (ps->scene_mesh_id == K_SCENE_INVALID_MESH) {
+            continue;
+        }
+        if (ps->has_skin && skin_slot != 0u) {
+            scene_submit_instance_pbr_skinned(ps->scene_mesh_id, world_m, ps->pbr_mat_id,
+                                              ps->inst_flags | SCENE_INST_FLAG_SKINNED,
+                                              o->entity, 0u, skin_slot);
+        } else {
             scene_submit_instance_pbr(ps->scene_mesh_id, world_m,
                                       ps->pbr_mat_id, ps->inst_flags, o->entity);
         }
     }
+}
+
+static bool model_advance(WorldObj *o, uint32_t time_ms) {
+    if (o == nullptr || o->data == nullptr) {
+        return false;
+    }
+    const ModelNodeRec *n = (const ModelNodeRec *)o->data;
+    if (!n->is_root || n->rig_idx < 0 || (uint32_t)n->rig_idx >= s_rig_count) {
+        return false;
+    }
+    ModelAnimRig *rig = &s_rigs[n->rig_idx];
+    if (!rig->used || !rig->playing || rig->anim_count == 0u) {
+        rig->has_time_anchor = false;
+        return false;
+    }
+    if (!rig->has_time_anchor) {
+        rig->last_ms         = time_ms;
+        rig->has_time_anchor = true;
+    } else {
+        const uint32_t dt_ms = time_ms - rig->last_ms;
+        rig->last_ms         = time_ms;
+        float dt_s = (float)dt_ms * 0.001f;
+        if (dt_s < 0.0f) dt_s = 0.0f;
+        if (dt_s > 0.1f) dt_s = 0.1f;
+        rig->anim_time_s += dt_s;
+        const GltfAnimation *clip = &rig->anims[rig->cur_anim % rig->anim_count];
+        if (clip->duration_s > 1.0e-5f) {
+            rig->anim_time_s = fmodf(rig->anim_time_s, clip->duration_s);
+        }
+    }
+    rig_apply_pose(rig, world_ecs());
+    return true;
+}
+
+static bool model_busy(const WorldObj *o) {
+    if (o == nullptr || o->data == nullptr) {
+        return false;
+    }
+    const ModelNodeRec *n = (const ModelNodeRec *)o->data;
+    if (!n->is_root || n->rig_idx < 0 || (uint32_t)n->rig_idx >= s_rig_count) {
+        return false;
+    }
+    const ModelAnimRig *rig = &s_rigs[n->rig_idx];
+    return rig->used && rig->playing && rig->anim_count > 0u;
+}
+
+static bool model_toggle_spin(WorldObj *o) {
+    if (o == nullptr || o->data == nullptr) {
+        return false;
+    }
+    const ModelNodeRec *n = (const ModelNodeRec *)o->data;
+    if (n->rig_idx < 0 || (uint32_t)n->rig_idx >= s_rig_count) {
+        return false;
+    }
+    ModelAnimRig *rig = &s_rigs[n->rig_idx];
+    if (!rig->used || rig->anim_count == 0u) {
+        return false;
+    }
+    rig->playing         = !rig->playing;
+    rig->has_time_anchor = false;
+    const GltfAnimation *clip = &rig->anims[rig->cur_anim % rig->anim_count];
+    printf("[Model] Animation '%s' %s (t=%.2fs / %.2fs)\n",
+           clip->name, rig->playing ? "PLAYING" : "PAUSED",
+           (double)rig->anim_time_s, (double)clip->duration_s);
+    fflush(stdout);
+    return true;
+}
+
+static bool model_respin(WorldObj *o) {
+    if (o == nullptr || o->data == nullptr) {
+        return false;
+    }
+    const ModelNodeRec *n = (const ModelNodeRec *)o->data;
+    if (n->rig_idx < 0 || (uint32_t)n->rig_idx >= s_rig_count) {
+        return false;
+    }
+    ModelAnimRig *rig = &s_rigs[n->rig_idx];
+    if (!rig->used || rig->anim_count == 0u) {
+        return false;
+    }
+    if (rig->anim_count > 1u) {
+        rig->cur_anim = (rig->cur_anim + 1u) % rig->anim_count;
+    }
+    rig->anim_time_s     = 0.0f;
+    rig->playing         = true;
+    rig->has_time_anchor = false;
+    rig_apply_pose(rig, world_ecs());
+    const GltfAnimation *clip = &rig->anims[rig->cur_anim % rig->anim_count];
+    printf("[Model] Animation clip %u/%u: '%s' (%.2fs, %u channels)\n",
+           rig->cur_anim + 1u, rig->anim_count, clip->name,
+           (double)clip->duration_s, clip->channel_count);
+    fflush(stdout);
+    return true;
 }
 
 static bool model_remove(WorldObj *o) {
@@ -146,12 +329,47 @@ static const char *model_name(const WorldObj *o) {
 static const WorldOps s_ops = {
     .hit           = model_hit,
     .prepare_scene = model_prepare_scene,
+    .advance       = model_advance,
+    .busy          = model_busy,
+    .toggle_spin   = model_toggle_spin,
+    .respin        = model_respin,
     .remove        = model_remove,
     .vertices      = model_vertices,
     .name          = model_name,
+    .fallback      = true,
 };
 
+static void rig_free_slot(ModelAnimRig *rig) {
+    if (rig == nullptr) {
+        return;
+    }
+    free(rig->node_ents);
+    free(rig->bind_t);
+    free(rig->bind_r);
+    free(rig->bind_s);
+    free(rig->cur_t);
+    free(rig->cur_r);
+    free(rig->cur_s);
+    if (rig->skins != nullptr) {
+        for (uint32_t i = 0u; i < rig->skin_count; ++i) {
+            gltf_skin_free(&rig->skins[i]);
+        }
+        free(rig->skins);
+    }
+    if (rig->anims != nullptr) {
+        for (uint32_t i = 0u; i < rig->anim_count; ++i) {
+            gltf_animation_free(&rig->anims[i]);
+        }
+        free(rig->anims);
+    }
+    *rig = (ModelAnimRig){0};
+}
+
 void model_kind_reset(void) {
+    for (uint32_t i = 0u; i < s_rig_count; ++i) {
+        rig_free_slot(&s_rigs[i]);
+    }
+    s_rig_count = 0u;
     memset(s_nodes, 0, sizeof s_nodes);
     memset(s_prims, 0, sizeof s_prims);
     s_node_count = 0u;
@@ -292,8 +510,14 @@ bool model_kind_spawn(const char *path, Coord at, float scale, bool auto_fit) {
     uint32_t total_tris = 0u;
     for (uint32_t p = 0u; p < asset.prim_count; ++p) {
         const GltfPrimitive *pr = &asset.prims[p];
-        prim_mesh_ids[p] = scene_register_mesh_pbr(pr->corners, pr->corner_count,
-                                                   pr->has_uvs, pr->has_tangents);
+        if (pr->has_skin && pr->skin_packed != nullptr) {
+            prim_mesh_ids[p] = scene_register_mesh_skinned_pbr(pr->corners, pr->skin_packed,
+                                                               pr->corner_count,
+                                                               pr->has_uvs, pr->has_tangents);
+        } else {
+            prim_mesh_ids[p] = scene_register_mesh_pbr(pr->corners, pr->corner_count,
+                                                       pr->has_uvs, pr->has_tangents);
+        }
         total_tris += pr->corner_count / 3u;
     }
 
@@ -320,9 +544,50 @@ bool model_kind_spawn(const char *path, Coord at, float scale, bool auto_fit) {
     int root_tbl_idx = -1;
     EcsEntity root_ent = ECS_NULL_ENTITY;
 
+    int32_t rig_idx = -1;
+    if ((asset.skin_count > 0u || asset.animation_count > 0u) &&
+        s_rig_count < k_model_rig_cap && node_ents != nullptr) {
+        ModelAnimRig *rig = &s_rigs[s_rig_count];
+        *rig = (ModelAnimRig){0};
+        rig->bind_t = calloc(asset.node_count, sizeof(*rig->bind_t));
+        rig->bind_r = calloc(asset.node_count, sizeof(*rig->bind_r));
+        rig->bind_s = calloc(asset.node_count, sizeof(*rig->bind_s));
+        rig->cur_t  = calloc(asset.node_count, sizeof(*rig->cur_t));
+        rig->cur_r  = calloc(asset.node_count, sizeof(*rig->cur_r));
+        rig->cur_s  = calloc(asset.node_count, sizeof(*rig->cur_s));
+        if (rig->bind_t != nullptr && rig->bind_r != nullptr && rig->bind_s != nullptr &&
+            rig->cur_t  != nullptr && rig->cur_r  != nullptr && rig->cur_s  != nullptr) {
+            for (uint32_t i = 0u; i < asset.node_count; ++i) {
+                memcpy(rig->bind_t[i], asset.nodes[i].translation, sizeof rig->bind_t[i]);
+                memcpy(rig->bind_r[i], asset.nodes[i].rotation,    sizeof rig->bind_r[i]);
+                memcpy(rig->bind_s[i], asset.nodes[i].scale,       sizeof rig->bind_s[i]);
+            }
+            rig->used       = true;
+            rig->node_count = asset.node_count;
+            rig->node_ents  = node_ents; // Rig takes ownership of node_ents
+            rig->skins      = asset.skins;
+            rig->skin_count = asset.skin_count;
+            rig->anims      = asset.animations;
+            rig->anim_count = asset.animation_count;
+            rig->playing    = (asset.animation_count > 0u);
+            asset.skins           = nullptr;
+            asset.skin_count      = 0u;
+            asset.animations      = nullptr;
+            asset.animation_count = 0u;
+            rig_idx = (int32_t)s_rig_count++;
+        } else {
+            rig_free_slot(rig);
+        }
+    }
+
     if (s_node_count < k_model_node_cap) {
         ModelNodeRec *rrec = &s_nodes[s_node_count++];
-        *rrec = (ModelNodeRec){ .used = true, .is_root = true };
+        *rrec = (ModelNodeRec){
+            .used     = true,
+            .is_root  = true,
+            .rig_idx  = rig_idx,
+            .skin_idx = -1,
+        };
         snprintf(rrec->name, sizeof rrec->name, "%s", path_basename(path));
         root_tbl_idx = table_add(&s_ops, rrec, (Coord){ root_pos[0], root_pos[1], root_pos[2] }, nullptr);
         if (root_tbl_idx >= 0) {
@@ -387,6 +652,8 @@ bool model_kind_spawn(const char *path, Coord at, float scale, bool auto_fit) {
             .is_root    = false,
             .first_prim = s_prim_count,
             .prim_count = 0u,
+            .rig_idx    = rig_idx,
+            .skin_idx   = gn->skin_index,
         };
         snprintf(nrec->name, sizeof nrec->name, "%s", gn->name);
 
@@ -410,6 +677,7 @@ bool model_kind_spawn(const char *path, Coord at, float scale, bool auto_fit) {
                     .pbr_mat_id    = mid,
                     .inst_flags    = mfl,
                     .vertex_count  = pr->corner_count,
+                    .has_skin      = pr->has_skin,
                 };
                 nrec->prim_count++;
                 nrec->total_verts += pr->corner_count;
@@ -418,6 +686,12 @@ bool model_kind_spawn(const char *path, Coord at, float scale, bool auto_fit) {
                     if (pr->local_max[a] > lmax[a]) lmax[a] = pr->local_max[a];
                 }
                 have_b = true;
+            }
+            if (have_b) {
+                const float ex = lmax[0] - lmin[0];
+                const float ey = lmax[1] - lmin[1];
+                const float ez = lmax[2] - lmin[2];
+                nrec->local_diag = sqrtf(ex * ex + ey * ey + ez * ez);
             }
         }
 
@@ -484,6 +758,16 @@ bool model_kind_spawn(const char *path, Coord at, float scale, bool auto_fit) {
         }
     }
     ecs_propagate_transforms(ecs);
+    uint32_t skin_cnt = 0u;
+    uint32_t anim_cnt = 0u;
+    if (rig_idx >= 0) {
+        ModelAnimRig *rig = &s_rigs[rig_idx];
+        skin_cnt = rig->skin_count;
+        anim_cnt = rig->anim_count;
+        if (rig->anim_count > 0u) {
+            rig_apply_pose(rig, ecs);
+        }
+    }
     table_sync_ecs(true);
     if (root_tbl_idx >= 0) {
         table_select_quiet(root_tbl_idx);
@@ -491,14 +775,22 @@ bool model_kind_spawn(const char *path, Coord at, float scale, bool auto_fit) {
 
     TextureBenchStats tstat = {0};
     texture_get_stats(&tstat);
-    printf("[Model] Loaded '%s'%s: %u nodes (%u hierarchy links), %u prims, %u tris, %u PBR mats, %u lights, %u bindless textures (scale=%.1f)\n",
+    printf("[Model] Loaded '%s'%s: %u nodes (%u hierarchy links), %u prims, %u tris, %u PBR mats, %u lights, %u skins, %u anims, %u bindless textures (scale=%.1f)\n",
            path,
            asset.from_blend ? " [Blender .blend -> cached GLB]" : "",
            spawned_nodes, hier_links, asset.prim_count, total_tris,
-           asset.material_count, spawned_lights, tstat.texture_count, (double)root_s);
+           asset.material_count, spawned_lights, skin_cnt, anim_cnt,
+           tstat.texture_count, (double)root_s);
+    if (anim_cnt > 0u) {
+        const ModelAnimRig *rig = &s_rigs[rig_idx];
+        printf("[Model] Playing animation 1/%u '%s' (%.2fs) | R = play/pause, F5 = next/restart clip\n",
+               anim_cnt, rig->anims[0].name, (double)rig->anims[0].duration_s);
+    }
     fflush(stdout);
 
-    free(node_ents);
+    if (rig_idx < 0) {
+        free(node_ents);
+    }
     free(prim_mesh_ids);
     free(tex_srgb);
     free(tex_lin);

@@ -88,6 +88,141 @@ static void select_profile_params(const VulkanContext *vk) {
     }
 }
 
+static void destroy_gi_image(VulkanContext *vk, VkImage *img, VkDeviceMemory *mem, VkImageView *view) {
+    if (vk == nullptr || vk->device == VK_NULL_HANDLE) {
+        return;
+    }
+    if (view != nullptr && *view != VK_NULL_HANDLE) {
+        vkDestroyImageView(vk->device, *view, nullptr);
+        *view = VK_NULL_HANDLE;
+    }
+    if (img != nullptr && *img != VK_NULL_HANDLE) {
+        vkDestroyImage(vk->device, *img, nullptr);
+        *img = VK_NULL_HANDLE;
+    }
+    if (mem != nullptr && *mem != VK_NULL_HANDLE) {
+        vkFreeMemory(vk->device, *mem, nullptr);
+        *mem = VK_NULL_HANDLE;
+    }
+}
+
+static bool lt_ensure_gi_sampler(VulkanContext *vk) {
+    if (g_lt.gi_sampler != VK_NULL_HANDLE) {
+        return true;
+    }
+    VkSamplerCreateInfo ci = {
+        .sType        = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter    = VK_FILTER_LINEAR,
+        .minFilter    = VK_FILTER_LINEAR,
+        .mipmapMode   = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .minLod       = 0.0f,
+        .maxLod       = 0.0f,
+    };
+    if (vkCreateSampler(vk->device, &ci, nullptr, &g_lt.gi_sampler) != VK_SUCCESS) {
+        g_lt.gi_sampler = VK_NULL_HANDLE;
+        return false;
+    }
+    return true;
+}
+
+static bool lt_create_rgba16f_2d(VulkanContext *vk, uint32_t w, uint32_t h,
+                                 VkImageUsageFlags usage, float priority,
+                                 VkImage *out_img, VkDeviceMemory *out_mem, VkImageView *out_view) {
+    VkImageCreateInfo img_ci = {
+        .sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType     = VK_IMAGE_TYPE_2D,
+        .format        = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .extent        = { .width = w, .height = h, .depth = 1u },
+        .mipLevels     = 1u,
+        .arrayLayers   = 1u,
+        .samples       = VK_SAMPLE_COUNT_1_BIT,
+        .tiling        = VK_IMAGE_TILING_OPTIMAL,
+        .usage         = usage,
+        .sharingMode   = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    if (vkCreateImage(vk->device, &img_ci, nullptr, out_img) != VK_SUCCESS) {
+        *out_img = VK_NULL_HANDLE;
+        return false;
+    }
+    VkImageMemoryRequirementsInfo2 req_in = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+        .image = *out_img,
+    };
+    VkMemoryRequirements2 req2 = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
+    vkGetImageMemoryRequirements2(vk->device, &req_in, &req2);
+
+    uint32_t mem_type = 0u;
+    if (vulkan_find_memory_type(vk, req2.memoryRequirements.memoryTypeBits,
+                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &mem_type) != VULKAN_SUCCESS) {
+        vkDestroyImage(vk->device, *out_img, nullptr);
+        *out_img = VK_NULL_HANDLE;
+        return false;
+    }
+    VkMemoryPriorityAllocateInfoEXT prio = {0};
+    VkMemoryAllocateInfo alloc_ci = {
+        .sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext           = vulkan_chain_memory_priority(vk, &prio, priority, nullptr),
+        .allocationSize  = req2.memoryRequirements.size,
+        .memoryTypeIndex = mem_type,
+    };
+    if (vkAllocateMemory(vk->device, &alloc_ci, nullptr, out_mem) != VK_SUCCESS) {
+        vkDestroyImage(vk->device, *out_img, nullptr);
+        *out_img = VK_NULL_HANDLE;
+        *out_mem = VK_NULL_HANDLE;
+        return false;
+    }
+    VkBindImageMemoryInfo bind_ci = {
+        .sType        = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
+        .image        = *out_img,
+        .memory       = *out_mem,
+        .memoryOffset = 0u,
+    };
+    if (vkBindImageMemory2(vk->device, 1u, &bind_ci) != VK_SUCCESS) {
+        destroy_gi_image(vk, out_img, out_mem, nullptr);
+        return false;
+    }
+    VkImageViewCreateInfo view_ci = {
+        .sType    = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image    = *out_img,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format   = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .subresourceRange = {
+            .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
+            .baseMipLevel   = 0u,
+            .levelCount     = 1u,
+            .baseArrayLayer = 0u,
+            .layerCount     = 1u,
+        },
+    };
+    if (vkCreateImageView(vk->device, &view_ci, nullptr, out_view) != VK_SUCCESS) {
+        destroy_gi_image(vk, out_img, out_mem, nullptr);
+        *out_view = VK_NULL_HANDLE;
+        return false;
+    }
+    return true;
+}
+
+static bool lt_ensure_gi_dummy(void) {
+    if (g_lt.gi_dummy_ready && g_lt.gi_dummy_view != VK_NULL_HANDLE && g_lt.gi_sampler != VK_NULL_HANDLE) {
+        return true;
+    }
+    if (g_lt.vk == nullptr || g_lt.vk->device == VK_NULL_HANDLE || !lt_ensure_gi_sampler(g_lt.vk)) {
+        return false;
+    }
+    if (!lt_create_rgba16f_2d(g_lt.vk, 1u, 1u,
+                              VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0.25f,
+                              &g_lt.gi_dummy_img, &g_lt.gi_dummy_mem, &g_lt.gi_dummy_view)) {
+        return false;
+    }
+    g_lt.gi_dummy_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    g_lt.gi_dummy_ready  = true;
+    return true;
+}
+
 void lt_reap_retired_slabs(VulkanContext *vk, bool force_all) {
     if (vk == nullptr || vk->device == VK_NULL_HANDLE) {
         return;
@@ -105,24 +240,36 @@ void lt_reap_retired_slabs(VulkanContext *vk, bool force_all) {
         if (force_all || g_lt.retired_gi[i].retire_point == 0u ||
             (have_done && done >= g_lt.retired_gi[i].retire_point)) {
             da_buffer_destroy(vk, &g_lt.retired_gi[i].buf);
+            destroy_gi_image(vk, &g_lt.retired_gi[i].img,
+                             &g_lt.retired_gi[i].mem, &g_lt.retired_gi[i].view);
             g_lt.retired_gi[i] = (RetiredGiSlab){0};
         }
     }
 }
 
-void lt_retire_slab(VulkanContext *vk, DaBuffer *buf, uint64_t last_point) {
-    if (vk == nullptr || buf == nullptr || buf->buffer == VK_NULL_HANDLE) {
+static void lt_retire_gi_resources(VulkanContext *vk, DaBuffer *buf,
+                                   VkImage *img, VkDeviceMemory *mem, VkImageView *view,
+                                   uint64_t last_point) {
+    const bool has_buf = (buf != nullptr && buf->buffer != VK_NULL_HANDLE);
+    const bool has_img = (img != nullptr && *img != VK_NULL_HANDLE);
+    if (vk == nullptr || (!has_buf && !has_img)) {
         return;
     }
     lt_reap_retired_slabs(vk, false);
     for (uint32_t i = 0u; i < K_LT_RETIRE_RING_CAP; ++i) {
         if (!g_lt.retired_gi[i].active) {
             g_lt.retired_gi[i] = (RetiredGiSlab){
-                .buf          = *buf,
+                .buf          = has_buf ? *buf : (DaBuffer){0},
+                .img          = has_img ? *img : VK_NULL_HANDLE,
+                .mem          = (mem != nullptr) ? *mem : VK_NULL_HANDLE,
+                .view         = (view != nullptr) ? *view : VK_NULL_HANDLE,
                 .retire_point = last_point,
                 .active       = true,
             };
-            *buf = (DaBuffer){0};
+            if (has_buf) *buf = (DaBuffer){0};
+            if (img  != nullptr) *img  = VK_NULL_HANDLE;
+            if (mem  != nullptr) *mem  = VK_NULL_HANDLE;
+            if (view != nullptr) *view = VK_NULL_HANDLE;
             return;
         }
     }
@@ -136,12 +283,24 @@ void lt_retire_slab(VulkanContext *vk, DaBuffer *buf, uint64_t last_point) {
         (void)vkWaitSemaphores(vk->device, &wi, 3000000000ull);
     }
     da_buffer_destroy(vk, &g_lt.retired_gi[0].buf);
+    destroy_gi_image(vk, &g_lt.retired_gi[0].img,
+                     &g_lt.retired_gi[0].mem, &g_lt.retired_gi[0].view);
     g_lt.retired_gi[0] = (RetiredGiSlab){
-        .buf          = *buf,
+        .buf          = has_buf ? *buf : (DaBuffer){0},
+        .img          = has_img ? *img : VK_NULL_HANDLE,
+        .mem          = (mem != nullptr) ? *mem : VK_NULL_HANDLE,
+        .view         = (view != nullptr) ? *view : VK_NULL_HANDLE,
         .retire_point = last_point,
         .active       = true,
     };
-    *buf = (DaBuffer){0};
+    if (has_buf) *buf = (DaBuffer){0};
+    if (img  != nullptr) *img  = VK_NULL_HANDLE;
+    if (mem  != nullptr) *mem  = VK_NULL_HANDLE;
+    if (view != nullptr) *view = VK_NULL_HANDLE;
+}
+
+void lt_retire_slab(VulkanContext *vk, DaBuffer *buf, uint64_t last_point) {
+    lt_retire_gi_resources(vk, buf, nullptr, nullptr, nullptr, last_point);
 }
 
 void lt_cmd_compute_barrier(VkCommandBuffer cmd, VkPipelineStageFlags2 dst_stage,
@@ -255,6 +414,37 @@ static bool ensure_compute_pipelines(void) {
             return false;
         }
     }
+    if (g_lt.ssilvb_dsl == VK_NULL_HANDLE) {
+        VkDescriptorSetLayoutBinding bind0 = {
+            .binding         = 0u,
+            .descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .descriptorCount = 1u,
+            .stageFlags      = VK_SHADER_STAGE_COMPUTE_BIT,
+        };
+        VkDescriptorSetLayoutCreateInfo dsl_ci = {
+            .sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .flags        = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
+            .bindingCount = 1u,
+            .pBindings    = &bind0,
+        };
+        if (vkCreateDescriptorSetLayout(g_lt.vk->device, &dsl_ci, nullptr, &g_lt.ssilvb_dsl) != VK_SUCCESS) {
+            g_lt.ssilvb_dsl = VK_NULL_HANDLE;
+            return false;
+        }
+    }
+    if (g_lt.ssilvb_layout == VK_NULL_HANDLE) {
+        VkPipelineLayoutCreateInfo info = {
+            .sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount         = 1u,
+            .pSetLayouts            = &g_lt.ssilvb_dsl,
+            .pushConstantRangeCount = 1u,
+            .pPushConstantRanges    = &range,
+        };
+        if (vkCreatePipelineLayout(g_lt.vk->device, &info, nullptr, &g_lt.ssilvb_layout) != VK_SUCCESS) {
+            g_lt.ssilvb_layout = VK_NULL_HANDLE;
+            return false;
+        }
+    }
 
     if (g_lt.pipe_gbuf == VK_NULL_HANDLE) {
         g_lt.pipe_gbuf = vulkan_compute_pipeline(g_lt.vk, k_gbuf_comp_spv, sizeof k_gbuf_comp_spv, g_lt.gbuf_layout);
@@ -263,7 +453,7 @@ static bool ensure_compute_pipelines(void) {
         g_lt.pipe_hrc = vulkan_compute_pipeline(g_lt.vk, k_hrc_comp_spv, sizeof k_hrc_comp_spv, g_lt.comp_layout);
     }
     if (g_lt.pipe_ssilvb == VK_NULL_HANDLE) {
-        g_lt.pipe_ssilvb = vulkan_compute_pipeline(g_lt.vk, k_ssilvb_comp_spv, sizeof k_ssilvb_comp_spv, g_lt.comp_layout);
+        g_lt.pipe_ssilvb = vulkan_compute_pipeline(g_lt.vk, k_ssilvb_comp_spv, sizeof k_ssilvb_comp_spv, g_lt.ssilvb_layout);
     }
 
     return g_lt.pipe_gbuf != VK_NULL_HANDLE &&
@@ -286,6 +476,7 @@ static bool ensure_gi_slab(uint32_t width, uint32_t height) {
                                                        hrc_offsets);
 
     if (g_lt.gi_slab.buffer != VK_NULL_HANDLE &&
+        g_lt.gi_tex_view != VK_NULL_HANDLE &&
         g_lt.full_w == width && g_lt.full_h == height &&
         g_lt.gi_w == target_gi_w && g_lt.gi_h == target_gi_h &&
         g_lt.hrc_w0 == target_hrc_w && g_lt.hrc_h0 == target_hrc_h) {
@@ -310,8 +501,11 @@ static bool ensure_gi_slab(uint32_t width, uint32_t height) {
     g_lt.off_gi[1] = cursor;
     cursor         = lt_align_up_size(cursor + gi_bytes,   256u);
 
-    if (g_lt.gi_slab.buffer != VK_NULL_HANDLE) {
-        lt_retire_slab(g_lt.vk, &g_lt.gi_slab, g_lt.gi_last_point);
+    if (g_lt.gi_slab.buffer != VK_NULL_HANDLE || g_lt.gi_tex_img != VK_NULL_HANDLE) {
+        lt_retire_gi_resources(g_lt.vk, &g_lt.gi_slab,
+                               &g_lt.gi_tex_img, &g_lt.gi_tex_mem, &g_lt.gi_tex_view,
+                               g_lt.gi_last_point);
+        g_lt.gi_tex_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
 
     const VkBufferUsageFlags gi_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -321,6 +515,14 @@ static bool ensure_gi_slab(uint32_t width, uint32_t height) {
         da_buffer_destroy(g_lt.vk, &g_lt.gi_slab);
         return false;
     }
+    if (!lt_ensure_gi_sampler(g_lt.vk) ||
+        !lt_create_rgba16f_2d(g_lt.vk, target_gi_w, target_gi_h,
+                              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0.75f,
+                              &g_lt.gi_tex_img, &g_lt.gi_tex_mem, &g_lt.gi_tex_view)) {
+        da_buffer_destroy(g_lt.vk, &g_lt.gi_slab);
+        return false;
+    }
+    g_lt.gi_tex_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 
     g_lt.full_w         = width;
     g_lt.full_h         = height;
@@ -388,8 +590,13 @@ void lighting_shutdown(VulkanContext *vk) {
         vulkan_pipe_release(ctx, g_lt.pipe_gbuf);
         vulkan_pipe_release(ctx, g_lt.pipe_hrc);
         vulkan_pipe_release(ctx, g_lt.pipe_ssilvb);
-        if (g_lt.gbuf_layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(ctx->device, g_lt.gbuf_layout, nullptr);
-        if (g_lt.comp_layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(ctx->device, g_lt.comp_layout, nullptr);
+        if (g_lt.gbuf_layout   != VK_NULL_HANDLE) vkDestroyPipelineLayout(ctx->device, g_lt.gbuf_layout, nullptr);
+        if (g_lt.comp_layout   != VK_NULL_HANDLE) vkDestroyPipelineLayout(ctx->device, g_lt.comp_layout, nullptr);
+        if (g_lt.ssilvb_layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(ctx->device, g_lt.ssilvb_layout, nullptr);
+        if (g_lt.ssilvb_dsl    != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(ctx->device, g_lt.ssilvb_dsl, nullptr);
+        destroy_gi_image(ctx, &g_lt.gi_tex_img,   &g_lt.gi_tex_mem,   &g_lt.gi_tex_view);
+        destroy_gi_image(ctx, &g_lt.gi_dummy_img, &g_lt.gi_dummy_mem, &g_lt.gi_dummy_view);
+        if (g_lt.gi_sampler != VK_NULL_HANDLE) vkDestroySampler(ctx->device, g_lt.gi_sampler, nullptr);
         lt_csm_shutdown(ctx);
         lt_ibl_shutdown(ctx);
         lt_light_cull_shutdown(ctx);
@@ -653,10 +860,21 @@ void lighting_get_ibl_descriptors(VkImageView *out_env_view, VkSampler *out_env_
     if (out_lut_layout != nullptr)  *out_lut_layout  = rl;
 }
 
+void lighting_get_gi_descriptor(VkImageView *out_view, VkSampler *out_sampler, VkImageLayout *out_layout) {
+    (void)lt_ensure_gi_dummy();
+    VkImageLayout rl = lt_read_layout();
+    VkImageView   v  = (g_lt.gi_frame_live && g_lt.gi_tex_view != VK_NULL_HANDLE && g_lt.gi_tex_layout == rl)
+                     ? g_lt.gi_tex_view
+                     : g_lt.gi_dummy_view;
+    if (out_view    != nullptr) *out_view    = v;
+    if (out_sampler != nullptr) *out_sampler = g_lt.gi_sampler;
+    if (out_layout  != nullptr) *out_layout  = rl;
+}
+
 void lighting_bind_shadow(VkCommandBuffer cmd, VkPipelineBindPoint bind_point,
                           VkPipelineLayout layout) {
     if (cmd == VK_NULL_HANDLE || layout == VK_NULL_HANDLE || g_lt.vk == nullptr ||
-        !lt_ensure_ibl_resources()) {
+        !lt_ensure_ibl_resources() || !lt_ensure_gi_dummy()) {
         return;
     }
     VkImageView sh_view = VK_NULL_HANDLE;
@@ -668,12 +886,21 @@ void lighting_bind_shadow(VkCommandBuffer cmd, VkPipelineBindPoint bind_point,
         return;
     }
     VkImageLayout rl = lt_read_layout();
-    VkDescriptorImageInfo infos[3] = {
+    // Compute passes (GI-GBuf) always bind the 1x1 dummy GI view so there is zero layout/SyncVal
+    // hazard with GI-SSILVB writing gi_tex_img later in the same frame!
+    VkImageView gi_view = (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS &&
+                           g_lt.gi_frame_live &&
+                           g_lt.gi_tex_view != VK_NULL_HANDLE &&
+                           g_lt.gi_tex_layout == rl)
+                        ? g_lt.gi_tex_view
+                        : g_lt.gi_dummy_view;
+    VkDescriptorImageInfo infos[4] = {
         { .sampler = g_lt.shadow_sampler,  .imageView = sh_view,          .imageLayout = rl },
         { .sampler = g_lt.ibl_env_sampler, .imageView = g_lt.ibl_env_view, .imageLayout = rl },
         { .sampler = g_lt.ibl_lut_sampler, .imageView = g_lt.ibl_lut_view, .imageLayout = rl },
+        { .sampler = g_lt.gi_sampler,      .imageView = gi_view,           .imageLayout = rl },
     };
-    VkWriteDescriptorSet writes[3] = {
+    VkWriteDescriptorSet writes[4] = {
         {
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1u,
             .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &infos[0],
@@ -686,8 +913,42 @@ void lighting_bind_shadow(VkCommandBuffer cmd, VkPipelineBindPoint bind_point,
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3u,
             .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &infos[2],
         },
+        {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4u,
+            .descriptorCount = 1u, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &infos[3],
+        },
     };
-    vulkan_cmd_push_descriptors(g_lt.vk, cmd, bind_point, layout, 0u, 3u, writes);
+    vulkan_cmd_push_descriptors(g_lt.vk, cmd, bind_point, layout, 0u, 4u, writes);
+}
+
+static void exec_gi_dummy_init(VkCommandBuffer cmd, void *user) {
+    (void)user;
+    if (cmd == VK_NULL_HANDLE || g_lt.vk == nullptr || g_lt.gi_dummy_img == VK_NULL_HANDLE) {
+        return;
+    }
+    VkImageLayout dst_clear = g_lt.vk->device_info.supports_unified_image_layouts
+                            ? VK_IMAGE_LAYOUT_GENERAL
+                            : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    lt_transition_image(cmd, g_lt.gi_dummy_img, VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u,
+                        g_lt.gi_dummy_layout, dst_clear,
+                        VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
+                        VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkClearColorValue cv = { .float32 = { 0.0f, 0.0f, 0.0f, 1.0f } };
+    VkImageSubresourceRange rng = {
+        .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
+        .baseMipLevel   = 0u,
+        .levelCount     = 1u,
+        .baseArrayLayer = 0u,
+        .layerCount     = 1u,
+    };
+    vkCmdClearColorImage(cmd, g_lt.gi_dummy_img, dst_clear, &cv, 1u, &rng);
+    VkImageLayout rl = lt_read_layout();
+    lt_transition_image(cmd, g_lt.gi_dummy_img, VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u,
+                        dst_clear, rl,
+                        VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    g_lt.gi_dummy_layout = rl;
 }
 
 static void exec_shadow_init_noop(VkCommandBuffer cmd, void *user) {
@@ -772,16 +1033,49 @@ static void exec_gi_hrc(VkCommandBuffer cmd, void *user) {
 static void exec_gi_ssilvb(VkCommandBuffer cmd, void *user) {
     const LightingGraphCtx *ctx = (const LightingGraphCtx *)user;
     LightingComputePush push = { .env_bda = ctx->env_bda };
+
+    // Transition hardware-tiled GI output image to GENERAL for storage write in denoise pass
+    lt_transition_image(cmd, g_lt.gi_tex_img, VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u,
+                        g_lt.gi_tex_layout, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_NONE,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    g_lt.gi_tex_layout = VK_IMAGE_LAYOUT_GENERAL;
+
+    VkDescriptorImageInfo out_info = {
+        .sampler     = VK_NULL_HANDLE,
+        .imageView   = g_lt.gi_tex_view,
+        .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+    };
+    VkWriteDescriptorSet out_write = {
+        .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstBinding      = 0u,
+        .descriptorCount = 1u,
+        .descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        .pImageInfo      = &out_info,
+    };
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_lt.pipe_ssilvb);
-    vulkan_cmd_push(cmd, g_lt.comp_layout, VK_SHADER_STAGE_COMPUTE_BIT, sizeof push, &push);
+    vulkan_cmd_push_descriptors(g_lt.vk, cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                g_lt.ssilvb_layout, 0u, 1u, &out_write);
+    vulkan_cmd_push(cmd, g_lt.ssilvb_layout, VK_SHADER_STAGE_COMPUTE_BIT, sizeof push, &push);
     vkCmdDispatch(cmd, (ctx->gi_w + 7u) / 8u, (ctx->gi_h + 7u) / 8u, 1u);
 
     lt_cmd_compute_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 
     push.flags = 1u;
-    vulkan_cmd_push(cmd, g_lt.comp_layout, VK_SHADER_STAGE_COMPUTE_BIT, sizeof push, &push);
+    vulkan_cmd_push(cmd, g_lt.ssilvb_layout, VK_SHADER_STAGE_COMPUTE_BIT, sizeof push, &push);
     vkCmdDispatch(cmd, (ctx->gi_w + 7u) / 8u, (ctx->gi_h + 7u) / 8u, 1u);
+
+    VkImageLayout rl = lt_read_layout();
+    lt_transition_image(cmd, g_lt.gi_tex_img, VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u,
+                        VK_IMAGE_LAYOUT_GENERAL, rl,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    g_lt.gi_tex_layout = rl;
 
     lt_cmd_compute_barrier(cmd,
                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -793,11 +1087,12 @@ void lighting_prepare(RgGraph *g, uint32_t width, uint32_t height) {
         return;
     }
 
-    // Only initialize a tiny 1x1 fallback shadow view when 3D rendering is active without a live
-    // CSM atlas (empty World 0 and 2D worlds allocate 0 bytes; terrain allocates 4 KiB vs 18+ MiB;
-    // 3D worlds with casters allocate the full 2048x2048/4096x4096 CSM atlas in lighting_shadow_begin_atlas).
+    // Initialize tiny 1x1 fallback shadow and GI views whenever lighting_prepare is active
+    // (including 2D worlds whose plane shader binds the shared lighting descriptor set; empty
+    // World 0 bypasses lighting_prepare completely and allocates 0 bytes). 3D worlds with shadow
+    // casters lazily allocate the full CSM atlas in lighting_shadow_begin_atlas.
     RgResHandle sh_res = RG_INVALID_RES;
-    if (width > 0u && height > 0u && g_lt.vk != nullptr) {
+    if (g_lt.vk != nullptr) {
         const bool unified = g_lt.vk->device_info.supports_unified_image_layouts;
         if (g_lt.shadow_ready && g_lt.shadow_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
             sh_res = rg_import_image(g, "ShadowMap", g_lt.shadow_img,
@@ -809,6 +1104,10 @@ void lighting_prepare(RgGraph *g, uint32_t width, uint32_t height) {
                    g_lt.shadow_dummy_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
             rg_add_pass(g, "ShadowFallbackInit", RG_PASS_SHADOW, nullptr, 0u,
                         exec_shadow_fallback_init, nullptr);
+        }
+        if (lt_ensure_gi_dummy() && g_lt.gi_dummy_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+            rg_add_pass(g, "GiFallbackInit", RG_PASS_GI, nullptr, 0u,
+                        exec_gi_dummy_init, nullptr);
         }
     }
 
@@ -860,6 +1159,9 @@ void lighting_prepare(RgGraph *g, uint32_t width, uint32_t height) {
     }
     if (run_gi) {
         scene_flags |= K_LIGHTING_FLAG_FILT_IN_GBUF;
+        if (g_lt.gi_tex_view != VK_NULL_HANDLE) {
+            scene_flags |= K_LIGHTING_FLAG_HAS_GI_TEX;
+        }
     }
     if (ibl_live) {
         scene_flags |= K_LIGHTING_FLAG_HAS_IBL;

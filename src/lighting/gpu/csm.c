@@ -56,7 +56,8 @@ bool lt_ensure_shadow_dsl(void) {
     //   binding 1 = 2x2 4-Cascade Shadow Atlas (Sampler2DShadow)
     //   binding 2 = Octahedral Pre-Filtered Specular IBL Mip-Chain (Sampler2D)
     //   binding 3 = Compute Split-Sum BRDF Integration LUT (Sampler2D)
-    VkDescriptorSetLayoutBinding binds[3] = {
+    //   binding 4 = Hardware-Tiled Filtered RGBA16F GI + VBAO Texture (Sampler2D)
+    VkDescriptorSetLayoutBinding binds[4] = {
         {
             .binding         = 1u,
             .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -75,11 +76,17 @@ bool lt_ensure_shadow_dsl(void) {
             .descriptorCount = 1u,
             .stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
         },
+        {
+            .binding         = 4u,
+            .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1u,
+            .stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
+        },
     };
     VkDescriptorSetLayoutCreateInfo dsl_ci = {
         .sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         .flags        = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
-        .bindingCount = 3u,
+        .bindingCount = 4u,
         .pBindings    = binds,
     };
     if (vkCreateDescriptorSetLayout(vk->device, &dsl_ci, nullptr, &g_lt.shadow_dsl) != VK_SUCCESS) {

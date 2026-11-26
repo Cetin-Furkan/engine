@@ -312,37 +312,51 @@ float *gltf_decode_accessor_f32(const GltfAccessor *acc,
     return out;
 }
 
-uint32_t *gltf_decode_accessor_indices(const GltfAccessor *acc,
-                                       const GltfBufView *bvs, uint32_t bv_count,
-                                       const GltfBufData *bufs, uint32_t buf_count) {
-    if (acc == nullptr || acc->count == 0u || acc->num_comps != 1u ||
+uint32_t *gltf_decode_accessor_u32(const GltfAccessor *acc,
+                                   const GltfBufView *bvs, uint32_t bv_count,
+                                   const GltfBufData *bufs, uint32_t buf_count) {
+    if (acc == nullptr || acc->count == 0u || acc->num_comps == 0u ||
         acc->buffer_view < 0 || (uint32_t)acc->buffer_view >= bv_count) {
         return nullptr;
     }
     const uint32_t csz = comp_size(acc->component_type);
-    if (csz == 0u) {
+    if (csz == 0u || acc->component_type == K_GLTF_COMP_F32) {
         return nullptr;
     }
     const GltfBufView *bv = &bvs[acc->buffer_view];
     if (bv->buffer >= buf_count || bufs[bv->buffer].bytes == nullptr) {
         return nullptr;
     }
-    uint32_t *out = calloc(acc->count, sizeof(uint32_t));
+    const size_t total = (size_t)acc->count * (size_t)acc->num_comps;
+    uint32_t *out = calloc(total, sizeof(uint32_t));
     if (out == nullptr) {
         return nullptr;
     }
     const uint8_t *base   = bufs[bv->buffer].bytes;
     const size_t   blen   = bufs[bv->buffer].len;
-    const size_t   stride = bv->byte_stride >= csz ? bv->byte_stride : csz;
+    const size_t   elem_b = (size_t)csz * (size_t)acc->num_comps;
+    const size_t   stride = bv->byte_stride >= elem_b ? bv->byte_stride : elem_b;
     const size_t   start  = bv->byte_offset + acc->byte_offset;
     for (uint32_t i = 0u; i < acc->count; ++i) {
         const size_t off = start + (size_t)i * stride;
-        if (off + csz > blen) {
+        if (off + elem_b > blen) {
             break;
         }
-        out[i] = read_comp_u32(base + off, acc->component_type);
+        for (uint32_t c = 0u; c < acc->num_comps; ++c) {
+            out[(size_t)i * acc->num_comps + c] =
+                read_comp_u32(base + off + (size_t)c * csz, acc->component_type);
+        }
     }
     return out;
+}
+
+uint32_t *gltf_decode_accessor_indices(const GltfAccessor *acc,
+                                       const GltfBufView *bvs, uint32_t bv_count,
+                                       const GltfBufData *bufs, uint32_t buf_count) {
+    if (acc == nullptr || acc->num_comps != 1u) {
+        return nullptr;
+    }
+    return gltf_decode_accessor_u32(acc, bvs, bv_count, bufs, buf_count);
 }
 
 void gltf_decompose_colmajor_mat4(const float cm[16],
@@ -481,4 +495,153 @@ void gltf_compute_scene_zup_bounds(GltfAsset *asset) {
 
     free(world_m);
     free(done);
+}
+
+static void quat_slerp_unit(const float q0_in[4], const float q1_in[4], float u, float out[4]) {
+    float q0[4] = { q0_in[0], q0_in[1], q0_in[2], q0_in[3] };
+    float q1[4] = { q1_in[0], q1_in[1], q1_in[2], q1_in[3] };
+    ecs_quat_norm(q0);
+    ecs_quat_norm(q1);
+
+    float dot = q0[0] * q1[0] + q0[1] * q1[1] + q0[2] * q1[2] + q0[3] * q1[3];
+    if (dot < 0.0f) {
+        dot = -dot;
+        q1[0] = -q1[0];
+        q1[1] = -q1[1];
+        q1[2] = -q1[2];
+        q1[3] = -q1[3];
+    }
+    if (dot > 0.9995f) {
+        for (int i = 0; i < 4; ++i) {
+            out[i] = q0[i] + u * (q1[i] - q0[i]);
+        }
+        ecs_quat_norm(out);
+        return;
+    }
+    if (dot > 1.0f) {
+        dot = 1.0f;
+    }
+    const float theta = acosf(dot);
+    const float inv_s = 1.0f / sinf(theta);
+    const float s0    = sinf((1.0f - u) * theta) * inv_s;
+    const float s1    = sinf(u * theta) * inv_s;
+    for (int i = 0; i < 4; ++i) {
+        out[i] = s0 * q0[i] + s1 * q1[i];
+    }
+    ecs_quat_norm(out);
+}
+
+bool gltf_sample_animation(const GltfAnimation *anim, float time_s, bool loop,
+                           uint32_t node_count,
+                           float (*io_trans)[3],
+                           float (*io_rot)[4],
+                           float (*io_scale)[3]) {
+    if (anim == nullptr || anim->channels == nullptr || anim->channel_count == 0u || node_count == 0u) {
+        return false;
+    }
+    float t_eval = isfinite(time_s) ? time_s : 0.0f;
+    if (loop && anim->duration_s > 1.0e-6f) {
+        t_eval = fmodf(t_eval, anim->duration_s);
+        if (t_eval < 0.0f) {
+            t_eval += anim->duration_s;
+        }
+    } else if (t_eval < 0.0f) {
+        t_eval = 0.0f;
+    }
+
+    bool wrote_any = false;
+    for (uint32_t c = 0u; c < anim->channel_count; ++c) {
+        const GltfAnimChannel *ch = &anim->channels[c];
+        if (ch->target_node < 0 || (uint32_t)ch->target_node >= node_count ||
+            ch->key_count == 0u || ch->times == nullptr || ch->values == nullptr) {
+            continue;
+        }
+        const uint32_t nidx  = (uint32_t)ch->target_node;
+        const uint32_t comps = (ch->path == GLTF_ANIM_PATH_ROTATION) ? 4u : 3u;
+        const bool     cubic = (ch->interp == GLTF_ANIM_INTERP_CUBICSPLINE);
+        const uint32_t vmult = cubic ? 3u : 1u;
+        const uint32_t voff  = cubic ? comps : 0u;
+
+        float res[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        if (ch->key_count == 1u || t_eval <= ch->times[0]) {
+            const float *src = &ch->values[voff];
+            for (uint32_t k = 0u; k < comps; ++k) {
+                res[k] = src[k];
+            }
+        } else if (t_eval >= ch->times[ch->key_count - 1u]) {
+            const float *src = &ch->values[(size_t)(ch->key_count - 1u) * comps * vmult + voff];
+            for (uint32_t k = 0u; k < comps; ++k) {
+                res[k] = src[k];
+            }
+        } else {
+            // Binary search for largest lo with times[lo] <= t_eval < times[lo + 1]
+            uint32_t lo = 0u;
+            uint32_t hi = ch->key_count - 1u;
+            while (lo + 1u < hi) {
+                const uint32_t mid = lo + ((hi - lo) >> 1u);
+                if (ch->times[mid] <= t_eval) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            const float t0 = ch->times[lo];
+            const float t1 = ch->times[lo + 1u];
+            const float dt = t1 - t0;
+            const float u  = dt > 1.0e-7f ? fminf(fmaxf((t_eval - t0) / dt, 0.0f), 1.0f) : 0.0f;
+
+            if (ch->interp == GLTF_ANIM_INTERP_STEP) {
+                const float *src = &ch->values[(size_t)lo * comps * vmult + voff];
+                for (uint32_t k = 0u; k < comps; ++k) {
+                    res[k] = src[k];
+                }
+            } else if (cubic) {
+                const float *k0 = &ch->values[(size_t)lo * comps * 3u];
+                const float *k1 = &ch->values[(size_t)(lo + 1u) * comps * 3u];
+                const float *v0 = k0 + comps;
+                const float *b0 = k0 + comps * 2u;
+                const float *a1 = k1;
+                const float *v1 = k1 + comps;
+                const float u2  = u * u;
+                const float u3  = u2 * u;
+                const float h00 =  2.0f * u3 - 3.0f * u2 + 1.0f;
+                const float h10 =         u3 - 2.0f * u2 + u;
+                const float h01 = -2.0f * u3 + 3.0f * u2;
+                const float h11 =         u3 -        u2;
+                for (uint32_t k = 0u; k < comps; ++k) {
+                    res[k] = h00 * v0[k] + h10 * dt * b0[k] + h01 * v1[k] + h11 * dt * a1[k];
+                }
+            } else {
+                const float *v0 = &ch->values[(size_t)lo * comps];
+                const float *v1 = &ch->values[(size_t)(lo + 1u) * comps];
+                if (ch->path == GLTF_ANIM_PATH_ROTATION) {
+                    quat_slerp_unit(v0, v1, u, res);
+                } else {
+                    for (uint32_t k = 0u; k < comps; ++k) {
+                        res[k] = v0[k] + u * (v1[k] - v0[k]);
+                    }
+                }
+            }
+        }
+
+        if (ch->path == GLTF_ANIM_PATH_TRANSLATION && io_trans != nullptr) {
+            io_trans[nidx][0] = res[0];
+            io_trans[nidx][1] = res[1];
+            io_trans[nidx][2] = res[2];
+            wrote_any = true;
+        } else if (ch->path == GLTF_ANIM_PATH_ROTATION && io_rot != nullptr) {
+            ecs_quat_norm(res);
+            io_rot[nidx][0] = res[0];
+            io_rot[nidx][1] = res[1];
+            io_rot[nidx][2] = res[2];
+            io_rot[nidx][3] = res[3];
+            wrote_any = true;
+        } else if (ch->path == GLTF_ANIM_PATH_SCALE && io_scale != nullptr) {
+            io_scale[nidx][0] = res[0];
+            io_scale[nidx][1] = res[1];
+            io_scale[nidx][2] = res[2];
+            wrote_any = true;
+        }
+    }
+    return wrote_any;
 }

@@ -24,9 +24,12 @@ typedef struct LightingComputePush {
 static_assert(sizeof(LightingComputePush) == 16u, "LightingComputePush must be 16 bytes");
 
 typedef struct RetiredGiSlab {
-    DaBuffer buf;
-    uint64_t retire_point;
-    bool     active;
+    DaBuffer       buf;
+    VkImage        img;
+    VkDeviceMemory mem;
+    VkImageView    view;
+    uint64_t       retire_point;
+    bool           active;
 } RetiredGiSlab;
 
 typedef struct LightingGraphCtx {
@@ -42,15 +45,28 @@ typedef struct LightingGraphCtx {
 typedef struct LightingGpuState {
     VulkanContext        *vk;
 
-    // Unified Set 0 Push Descriptor Layout (binding 1=ShadowAtlas, 2=IblEnv, 3=BrdfLut)
+    // Unified Set 0 Push Descriptor Layout (binding 1=ShadowAtlas, 2=IblEnv, 3=BrdfLut, 4=GiTex)
     VkDescriptorSetLayout shadow_dsl;
 
-    // GI compute pipelines
+    // GI compute pipelines & hardware-tiled RGBA16F GI output texture (1-tap bilinear in SceneHDR!)
+    VkDescriptorSetLayout ssilvb_dsl;
     VkPipelineLayout      gbuf_layout;
     VkPipelineLayout      comp_layout;
+    VkPipelineLayout      ssilvb_layout;
     VkPipeline            pipe_gbuf;
     VkPipeline            pipe_hrc;
     VkPipeline            pipe_ssilvb;
+
+    VkImage               gi_tex_img;
+    VkDeviceMemory        gi_tex_mem;
+    VkImageView           gi_tex_view;
+    VkImageLayout         gi_tex_layout;
+    VkImage               gi_dummy_img;
+    VkDeviceMemory        gi_dummy_mem;
+    VkImageView           gi_dummy_view;
+    VkImageLayout         gi_dummy_layout;
+    VkSampler             gi_sampler;
+    bool                  gi_dummy_ready;
 
     // 4-Cascade 2x2 Shadow Atlas (D32_SFLOAT, allocated lazily only when 3D casters render)
     // plus a tiny 1x1 D32_SFLOAT fallback view for worlds without CSM (e.g. terrain / empty 3D).

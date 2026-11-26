@@ -281,37 +281,33 @@ float3 lighting_eval_tiled_lights_ext(
     uint l_cnt = min(ext->light_count, 128u);
     float3 accum = float3(0.0);
 
-    uint tile_active = ext->tile_cull_active;
-    uint64_t tm_bda  = ext->tile_mask_bda;
-    uint t_cx        = ext->tile_count_x;
-    uint t_cy        = ext->tile_count_y;
+    uint  tile_active = ext->tile_cull_active;
+    uint64_t tm_bda   = ext->tile_mask_bda;
+    uint  t_cx        = ext->tile_count_x;
+    uint  t_cy        = ext->tile_count_y;
+    uint4 mask        = uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
     if (tile_active != 0u && tm_bda != 0ull && t_cx > 0u && t_cy > 0u) {
         uint tx = min(uint(max(sv_pos_xy.x, 0.0)) >> 4u, t_cx - 1u);
         uint ty = min(uint(max(sv_pos_xy.y, 0.0)) >> 4u, t_cy - 1u);
-        uint4 mask = ((uint4 *)tm_bda)[ty * t_cx + tx];
-
-        [unroll]
-        for (uint w = 0u; w < 4u; ++w) {
-            uint bits = (w == 0u) ? mask.x : ((w == 1u) ? mask.y : ((w == 2u) ? mask.z : mask.w));
-            uint base = w << 5u;
-            while (bits != 0u) {
-                uint bit = firstbitlow(bits);
-                bits &= bits - 1u;
-                uint idx = base + bit;
-                if (idx < l_cnt) {
-                    accum += lighting_eval_analytic_light_ext(
-                        lights[idx], world_pos, N, T, B, V, ndv, diff_alb, f0, rgh, spec_occ,
-                        clearcoat, coat_rgh, aniso, sss_color, sss_str);
-                }
-            }
-        }
-        return accum;
+        mask = ((uint4 *)tm_bda)[ty * t_cx + tx];
     }
 
-    for (uint i = 0u; i < l_cnt; ++i) {
-        accum += lighting_eval_analytic_light_ext(
-            lights[i], world_pos, N, T, B, V, ndv, diff_alb, f0, rgh, spec_occ,
-            clearcoat, coat_rgh, aniso, sss_color, sss_str);
+    // Single non-unrolled loop over active 32-light words prevents 5x BRDF code bloat & GRF spills!
+    uint word_cnt = (l_cnt + 31u) >> 5u;
+    for (uint w = 0u; w < word_cnt; ++w) {
+        uint bits = (w == 0u) ? mask.x : ((w == 1u) ? mask.y : ((w == 2u) ? mask.z : mask.w));
+        uint base = w << 5u;
+        uint rem  = min(l_cnt - base, 32u);
+        if (rem < 32u) {
+            bits &= ((1u << rem) - 1u);
+        }
+        while (bits != 0u) {
+            uint bit = firstbitlow(bits);
+            bits &= bits - 1u;
+            accum += lighting_eval_analytic_light_ext(
+                lights[base + bit], world_pos, N, T, B, V, ndv, diff_alb, f0, rgh, spec_occ,
+                clearcoat, coat_rgh, aniso, sss_color, sss_str);
+        }
     }
     return accum;
 }
@@ -595,69 +591,34 @@ float3 shade_surface_pbr_core(
 }
 
 // Evaluates pre-filtered octahedral specular IBL (with anisotropic reflection bending & optional clearcoat lobe)
-bool lighting_eval_surface_ibl_spec_ext(
-    float3    view_nrm,
-    float3    view_tan,
-    float     bitan_sign,
-    bool      has_tan,
-    float3    alb_lin,
-    float     rgh_in,
-    float     metallic_in,
-    float     ior_in,
-    float     clearcoat_in,
-    float     coat_rgh_in,
-    float     aniso_in,
-    float     aniso_rot_in,
-    float2    sv_pos_xy,
-    float     view_z,
-    float3    wpos,
-    bool      have_wp,
-    uint64_t  env_bda,
-    Sampler2D ibl_env,
-    Sampler2D brdf_lut,
-    out float3 out_spec,
-    out float3 out_coat)
+// using already-computed world normal, tangent basis, view vector, f0, and ndv (zero duplicate transforms!).
+bool lighting_eval_ibl_spec_precomputed(
+    LightingExtBlock *ext,
+    bool              has_ext,
+    bool              is_terr,
+    float3            eval_n,
+    float3            eval_T,
+    float3            eval_B,
+    float3            V,
+    float             ndv,
+    float             rgh,
+    float3            f0,
+    float             clearcoat,
+    float             coat_rgh,
+    float             aniso,
+    Sampler2D         ibl_env,
+    Sampler2D         brdf_lut,
+    out float3        out_spec,
+    out float3        out_coat)
 {
     out_spec = float3(0.0);
     out_coat = float3(0.0);
-    if (env_bda == 0ull) {
+    if (!has_ext || is_terr || ext->ibl_ready == 0u || ext->ibl_mip_count == 0u) {
         return false;
     }
-    LightingFrameHeader *hdr = (LightingFrameHeader *)(env_bda + k_lighting_header_offset);
-    if (hdr->magic != k_lighting_magic || hdr->terrain_dir_bda != 0ull) {
-        return false;
-    }
-    LightingExtBlock *ext = (LightingExtBlock *)(env_bda + k_lighting_ext_offset);
-    if (ext->ext_magic != k_lighting_ext_magic || ext->ibl_ready == 0u || ext->ibl_mip_count == 0u) {
-        return false;
-    }
-    LightingShadowBlock *sb = (LightingShadowBlock *)(env_bda + k_lighting_shadow_offset);
-    float4 q      = float4(hdr->qx, hdr->qy, hdr->qz, hdr->qw);
-    float3 eval_n = normalize(lighting_q_inv_rotate(q, normalize(view_nrm)));
-    float  persp  = sb->persp;
-    float3 wp     = have_wp ? wpos : lighting_sv_to_world_persp_ptr(hdr, persp, sv_pos_xy, view_z);
-    float3 V;
-    if (persp > 1.0e-7) {
-        float3 eye_w = float3(hdr->cam_x, hdr->cam_y, hdr->cam_z)
-                     + lighting_q_inv_rotate(q, float3(0.0, 0.0, 1.0 / persp));
-        V = normalize(eye_w - wp);
-    } else {
-        V = normalize(lighting_q_inv_rotate(q, float3(0.0, 0.0, 1.0)));
-    }
-    float  rgh      = clamp(rgh_in, 0.045, 0.99);
-    float  metallic = clamp(metallic_in, 0.0, 1.0);
-    float  ior_c    = clamp(ior_in, 1.0, 4.0);
-    float  ior_r    = (ior_c - 1.0) / (ior_c + 1.0);
-    float3 f0       = lerp(float3(ior_r * ior_r), max(alb_lin, float3(0.0)), metallic);
-    float  ndv      = max(dot(eval_n, V), 1.0e-3);
-
     float3 refl_n = eval_n;
-    float  aniso  = clamp(aniso_in, -0.95, 0.95);
     if (abs(aniso) > 0.01) {
-        float3 T_w, B_w;
-        float3 wt = has_tan ? lighting_q_inv_rotate(q, view_tan) : float3(0.0);
-        lighting_build_aniso_frame(eval_n, wt, bitan_sign, has_tan, aniso_rot_in, T_w, B_w);
-        float3 aniso_dir = aniso >= 0.0 ? B_w : T_w;
+        float3 aniso_dir = aniso >= 0.0 ? eval_B : eval_T;
         float3 aniso_tan = cross(aniso_dir, V);
         float  at2       = dot(aniso_tan, aniso_tan);
         if (at2 > 1.0e-6) {
@@ -666,15 +627,13 @@ bool lighting_eval_surface_ibl_spec_ext(
             refl_n           = normalize(lerp(eval_n, aniso_nrm, bend_f));
         }
     }
-
     float3 refl_w = reflect(-V, refl_n);
     out_spec      = lighting_eval_ibl_specular(
         ibl_env, brdf_lut, refl_w, ndv, rgh, f0, ext->ibl_mip_count, 1.0, ext->ibl_intensity);
-    if (clearcoat_in > 1.0e-3) {
-        float  crgh    = clamp(coat_rgh_in, 0.03, 0.95);
+    if (clearcoat > 1.0e-3) {
         float3 coat_rw = reflect(-V, eval_n);
         out_coat       = lighting_eval_ibl_specular(
-            ibl_env, brdf_lut, coat_rw, ndv, crgh, float3(0.04), ext->ibl_mip_count, 1.0, ext->ibl_intensity);
+            ibl_env, brdf_lut, coat_rw, ndv, coat_rgh, float3(0.04), ext->ibl_mip_count, 1.0, ext->ibl_intensity);
     }
     return true;
 }
@@ -706,6 +665,244 @@ float3 shade_surface_core<S : IShadedSurface>(
         have_ibl_spec, ibl_spec_in, float3(0.0));
 }
 
+// Single-pass fused PBR + Shadow + Compute IBL + Hardware-Tiled GI shader (zero redundant BDA/quat/basis recomputation!)
+float3 shade_pbr_fused_ibl(
+    PbrSurfaceFragment surf,
+    bool               is_pbr,
+    float2             sv_pos_xy,
+    float              view_z,
+    uint64_t           env_bda,
+    Sampler2DShadow    shadow_map,
+    Sampler2D          ibl_env,
+    Sampler2D          brdf_lut,
+    Sampler2D          gi_tex,
+    uint               cluster_id)
+{
+    float3 n         = normalize(surf.nrm);
+    float  rgh       = clamp(surf.rgh, 0.045, 0.99);
+    float  metallic  = clamp(surf.metallic, 0.0, 1.0);
+    float  mat_occ   = clamp(surf.occlusion, 0.0, 1.0);
+    float  clearcoat = clamp(surf.clearcoat, 0.0, 1.0);
+    float  coat_rgh  = clamp(surf.coat_rgh, 0.03, 0.95);
+    float  aniso     = clamp(surf.anisotropy, -0.95, 0.95);
+    float  sss_str   = clamp(surf.sss_strength, 0.0, 1.0) * (1.0 - metallic);
+    float3 sss_color = clamp(surf.sss_color, float3(0.0), float3(1.0));
+    float3 alb_lin   = max(surf.alb_lin, float3(0.0));
+    float3 emit_lin  = max(surf.emi_lin, float3(0.0));
+
+    LightingFrameHeader *hdr = (LightingFrameHeader *)(env_bda + k_lighting_header_offset);
+    LightingShadowBlock *sb  = (LightingShadowBlock *)(env_bda + k_lighting_shadow_offset);
+    LightingExtBlock    *ext = (LightingExtBlock    *)(env_bda + k_lighting_ext_offset);
+    bool has_hdr = (env_bda != 0ull) && (hdr->magic == k_lighting_magic);
+    bool has_ext = has_hdr && (ext->ext_magic == k_lighting_ext_magic);
+
+    uint debug_view = has_hdr ? ((hdr->scene_flags >> k_lighting_debug_shift) & 0xFu) : 0u;
+
+    // Fast path for non-GI/non-shadow debug views (skip shadow PCF & GI gathers completely!)
+    if (debug_view == k_lighting_debug_albedo)    return alb_lin;
+    if (debug_view == k_lighting_debug_roughness) return lighting_debug_roughness_ramp(rgh);
+
+    float3 sun_dir     = lighting_world_sun_dir();
+    float3 fill_dir    = lighting_world_fill_dir();
+    float3 sun_col     = float3(2.95, 2.72, 2.38);
+    float3 fill_col    = float3(0.42, 0.58, 0.88);
+    float3 sky_top     = float3(0.34, 0.52, 0.84);
+    float3 sky_horizon = float3(0.62, 0.70, 0.80);
+    float3 sky_ground  = float3(0.16, 0.19, 0.25);
+
+    float3 eval_n    = n;
+    float3 eval_tan  = surf.view_tan;
+    float3 view_dir  = float3(0.0, 0.0, 1.0);
+    float3 wpos      = float3(0.0);
+    float  persp_v   = 0.0;
+    float  zoom_v    = 1.0;
+    bool   is_terr   = false;
+    float4 q         = float4(0.0, 0.0, 0.0, 1.0);
+
+    if (has_hdr) {
+        q         = float4(hdr->qx, hdr->qy, hdr->qz, hdr->qw);
+        persp_v   = sb->persp;
+        zoom_v    = hdr->zoom;
+        is_terr   = (hdr->terrain_dir_bda != 0ull);
+        eval_n    = normalize(lighting_q_inv_rotate(q, n));
+        if (surf.has_tan) {
+            eval_tan = lighting_q_inv_rotate(q, surf.view_tan);
+        }
+        wpos = lighting_sv_to_world_persp_ptr(hdr, persp_v, sv_pos_xy, view_z);
+        if (persp_v > 1.0e-7) {
+            float3 eye_w = float3(hdr->cam_x, hdr->cam_y, hdr->cam_z)
+                         + lighting_q_inv_rotate(q, float3(0.0, 0.0, 1.0 / persp_v));
+            view_dir = normalize(eye_w - wpos);
+        } else {
+            view_dir = normalize(lighting_q_inv_rotate(q, float3(0.0, 0.0, 1.0)));
+        }
+        if (is_terr) {
+            sun_dir  = lighting_terrain_sun_dir();
+            fill_dir = lighting_terrain_fill_dir();
+        } else {
+            sun_dir     = sb->sun_dir;
+            sun_col     = sb->sun_color;
+            sky_top     = sb->sky_top;
+            sky_horizon = sb->sky_horizon;
+            sky_ground  = sb->sky_ground;
+        }
+    }
+
+    if (debug_view == k_lighting_debug_normals)  return lighting_srgb_to_linear(eval_n * 0.5 + 0.5);
+    if (debug_view == k_lighting_debug_depth)    return lighting_debug_depth_ramp(view_z, persp_v, zoom_v);
+    if (debug_view == k_lighting_debug_meshlets) {
+        float shade = 0.55 + 0.45 * max(dot(eval_n, sun_dir), 0.0);
+        return lighting_debug_cluster_color(cluster_id != 0u ? cluster_id : 1u) * shade;
+    }
+
+    float  ao          = 1.0;
+    float3 indirect_gi = float3(0.0);
+    bool   have_gi     = false;
+    if (has_hdr && hdr->gi_enabled != 0u &&
+        (debug_view == k_lighting_debug_lit || debug_view == k_lighting_debug_gi || debug_view == k_lighting_debug_ao)) {
+        have_gi = lighting_sample_gi_tex(env_bda, gi_tex, sv_pos_xy, ao, indirect_gi);
+    }
+    float total_ao = ao * mat_occ;
+
+    if (debug_view == k_lighting_debug_gi) {
+        float3 gi_vis = indirect_gi / (float3(1.0) + indirect_gi);
+        return clamp(gi_vis, float3(0.0), float3(1.0));
+    }
+    if (debug_view == k_lighting_debug_ao) {
+        return lighting_srgb_to_linear(float3(total_ao));
+    }
+
+    uint  cascade_idx = 0u;
+    float sun_vis     = 1.0;
+    if (has_hdr && sb->shadow_enabled != 0u) {
+        sun_vis = lighting_sample_shadow_csm_bda(env_bda, shadow_map, wpos, eval_n, sv_pos_xy, cascade_idx);
+    }
+    if (debug_view == k_lighting_debug_shadow)   return lighting_srgb_to_linear(float3(sun_vis));
+    if (debug_view == k_lighting_debug_cascades) return lighting_debug_cascade_color(cascade_idx, sun_vis);
+
+    if (surf.unlit) {
+        return max(alb_lin + emit_lin, float3(0.0));
+    }
+
+    float3 eval_bent = eval_n;
+    float3 eval_T    = float3(1.0, 0.0, 0.0);
+    float3 eval_B    = float3(0.0, 1.0, 0.0);
+    if (abs(aniso) > 0.01) {
+        lighting_build_aniso_frame(eval_n, eval_tan, surf.bitan_sign, surf.has_tan, surf.aniso_rot, eval_T, eval_B);
+    }
+
+    float3 half_v  = normalize(sun_dir + view_dir);
+    float  raw_ndl = dot(eval_n, sun_dir);
+    float  ndl     = max(raw_ndl, 0.0);
+    float  ndfill  = max(dot(eval_n, fill_dir), 0.0);
+    float  ndv     = max(dot(eval_n, view_dir), 1.0e-3);
+    float  ndh     = max(dot(eval_n, half_v),   0.0);
+    float  vdh     = max(dot(view_dir, half_v), 0.0);
+
+    float micro_vis = have_gi ? clamp(ndl + 2.0 * total_ao * total_ao - 1.0, 0.0, 1.0) : 1.0;
+    float sun_term  = ndl * lerp(1.0, micro_vis, 0.50) * sun_vis;
+
+    float  ior_c    = clamp(surf.ior, 1.0, 4.0);
+    float  ior_r    = (ior_c - 1.0) / (ior_c + 1.0);
+    float3 f0       = lerp(float3(ior_r * ior_r), alb_lin, metallic);
+    float3 diff_alb = alb_lin * (1.0 - metallic);
+
+    float alpha = rgh * rgh;
+    float D, V;
+    if (abs(aniso) > 0.01) {
+        float at = max(alpha * (1.0 + aniso), 0.004);
+        float ab = max(alpha * (1.0 - aniso), 0.004);
+        D = lighting_d_ggx_aniso(ndh, dot(eval_T, half_v), dot(eval_B, half_v), at, ab);
+        V = lighting_v_smith_ggx_aniso(
+            ndv, max(ndl, 1.0e-3), dot(eval_T, view_dir), dot(eval_B, view_dir),
+            dot(eval_T, sun_dir), dot(eval_B, sun_dir), at, ab);
+    } else {
+        float a2 = max(alpha * alpha, 0.0012);
+        D = lighting_d_ggx(ndh, a2);
+        V = lighting_v_smith_ggx_correlated(ndv, max(ndl, 1.0e-3), a2);
+    }
+    float3 F_sun = lighting_fresnel_schlick(vdh, f0);
+    float3 kD    = (float3(1.0) - F_sun) * k_lighting_inv_pi;
+
+    float spec_occ = (have_gi || mat_occ < 0.999)
+        ? clamp(pow(ndv + total_ao, exp2(-16.0 * rgh - 1.0)) - 1.0 + total_ao, 0.0, 1.0)
+        : 1.0;
+
+    float3 direct_diff = diff_alb * kD * (sun_col * sun_term + fill_col * (ndfill * 0.24 * lerp(0.40, 1.0, total_ao)));
+    float3 direct_spec = sun_col * (D * V * F_sun * sun_term * spec_occ);
+    float3 direct_sss  = lighting_eval_sss_lobe(
+        eval_n, view_dir, sun_dir, raw_ndl, ndl, diff_alb, sss_color, sss_str,
+        sun_col, lerp(0.32, 1.0, sun_vis), 0.85);
+
+    float3 direct_total = direct_diff + direct_spec + direct_sss;
+    if (clearcoat > 1.0e-3) {
+        float ca_b  = max(coat_rgh * coat_rgh, 0.003);
+        float ca2   = max(ca_b * ca_b, 0.0004);
+        float Dc    = lighting_d_ggx(ndh, ca2);
+        float Vc    = lighting_v_smith_ggx_correlated(ndv, max(ndl, 1.0e-3), ca2);
+        float Fc    = lighting_fresnel_schlick(vdh, float3(0.04)).r * clearcoat;
+        direct_total = direct_total * (1.0 - Fc) + sun_col * (Dc * Vc * Fc * sun_term * spec_occ);
+    }
+
+    float3 multi_light = (has_hdr && has_ext && ext->light_count > 0u)
+        ? lighting_eval_tiled_lights_ext(
+            env_bda, sv_pos_xy, wpos, eval_n, eval_T, eval_B, view_dir, ndv, diff_alb, f0, rgh, spec_occ,
+            clearcoat, coat_rgh, aniso, sss_color, sss_str)
+        : float3(0.0);
+
+    float3 ao_mb = (have_gi || mat_occ < 0.999) ? lighting_gtao_multibounce_gpu(total_ao, alb_lin) : float3(1.0);
+    float3 sky_diff_irr;
+    float3 sky_back_irr = float3(0.0);
+    if (has_ext && ext->ibl_ready != 0u && ext->ibl_sh_bda != 0ull && !is_terr) {
+        sky_diff_irr = lighting_eval_sh9(ext->ibl_sh_bda, eval_bent) * ext->ibl_intensity;
+        if (sss_str > 1.0e-3) {
+            sky_back_irr = lighting_eval_sh9(ext->ibl_sh_bda, -eval_bent) * ext->ibl_intensity;
+        }
+    } else {
+        sky_diff_irr = lighting_eval_sky_studio(eval_bent, sun_dir, sky_top, sky_horizon, sky_ground, 0.92) * 0.62;
+        if (sss_str > 1.0e-3) {
+            sky_back_irr = lighting_eval_sky_studio(-eval_bent, sun_dir, sky_top, sky_horizon, sky_ground, 0.92) * 0.62;
+        }
+    }
+    float  om_ndv   = 1.0 - ndv;
+    float  om2      = om_ndv * om_ndv;
+    float  om5      = om2 * om2 * om_ndv;
+    float3 F_ibl_d  = f0 + (max(float3(1.0 - rgh), f0) - f0) * om5;
+    float3 ibl_diff = diff_alb * (float3(1.0) - F_ibl_d) * sky_diff_irr * ao_mb
+                    + diff_alb * sss_color * sky_back_irr * (0.24 * sss_str * lerp(0.55, 1.0, total_ao));
+
+    float3 ibl_spec_raw, ibl_coat_raw;
+    bool   have_ibl_spec = lighting_eval_ibl_spec_precomputed(
+        ext, has_ext, is_terr, eval_n, eval_T, eval_B, view_dir, ndv, rgh, f0,
+        clearcoat, coat_rgh, aniso, ibl_env, brdf_lut, ibl_spec_raw, ibl_coat_raw);
+
+    float3 ibl_spec;
+    float3 ibl_coat = float3(0.0);
+    if (have_ibl_spec) {
+        ibl_spec = ibl_spec_raw * spec_occ;
+        ibl_coat = ibl_coat_raw * (clearcoat * spec_occ);
+    } else {
+        float3 refl_w   = reflect(-view_dir, eval_n);
+        float3 env_spec = lighting_eval_sky_studio(refl_w, sun_dir, sky_top, sky_horizon, sky_ground, rgh);
+        ibl_spec        = env_spec * F_ibl_d * (spec_occ * lerp(0.78, 1.18, metallic));
+        if (clearcoat > 1.0e-3) {
+            float3 env_coat = lighting_eval_sky_studio(refl_w, sun_dir, sky_top, sky_horizon, sky_ground, coat_rgh);
+            float  fc_d     = (0.04 + 0.96 * om5) * clearcoat;
+            ibl_coat        = env_coat * (fc_d * spec_occ);
+        }
+    }
+
+    float3 ibl_total = ibl_diff + ibl_spec;
+    if (clearcoat > 1.0e-3) {
+        float f_coat_ibl = (0.04 + 0.96 * om5) * clearcoat;
+        ibl_total = ibl_total * (1.0 - f_coat_ibl) + ibl_coat;
+    }
+
+    float3 gi_diff   = diff_alb * indirect_gi * (k_lighting_inv_pi * 2.10);
+    float3 emit_term = is_pbr ? emit_lin : (emit_lin * (2.40 + 0.85 * (om2 * om_ndv)));
+    return max(direct_total + multi_light + ibl_total + gi_diff + emit_term, float3(0.0));
+}
+
 float3 shade_pbr_gi_shadow_ibl(
     PbrSurfaceFragment surf,
     float2             sv_pos_xy,
@@ -714,29 +911,10 @@ float3 shade_pbr_gi_shadow_ibl(
     Sampler2DShadow    shadow_map,
     Sampler2D          ibl_env,
     Sampler2D          brdf_lut,
+    Sampler2D          gi_tex,
     uint               cluster_id)
 {
-    float3 wpos;
-    bool   have_wp;
-    float  sun_vis;
-    uint   cascade_idx;
-    lighting_eval_world_shadow(surf.nrm, sv_pos_xy, view_z, env_bda, shadow_map, wpos, have_wp, sun_vis, cascade_idx);
-    float3 ibl_spec, ibl_coat;
-    bool   has_ibl = lighting_eval_surface_ibl_spec_ext(
-        surf.nrm, surf.view_tan, surf.bitan_sign, surf.has_tan,
-        surf.alb_lin, surf.rgh, surf.metallic, surf.ior,
-        surf.clearcoat, surf.coat_rgh, surf.anisotropy, surf.aniso_rot,
-        sv_pos_xy, view_z, wpos, have_wp, env_bda, ibl_env, brdf_lut, ibl_spec, ibl_coat);
-    return shade_surface_pbr_core(
-        surf.nrm, surf.view_tan, surf.bitan_sign, surf.has_tan,
-        surf.alb_lin, surf.emi_lin, surf.rgh,
-        surf.metallic, surf.occlusion, surf.ior,
-        surf.clearcoat, surf.coat_rgh, surf.anisotropy, surf.aniso_rot,
-        surf.sss_color, surf.sss_strength, surf.unlit, true,
-        true, true, sun_vis, cascade_idx,
-        sv_pos_xy, view_z, env_bda,
-        wpos, have_wp, cluster_id,
-        has_ibl, ibl_spec, ibl_coat);
+    return shade_pbr_fused_ibl(surf, true, sv_pos_xy, view_z, env_bda, shadow_map, ibl_env, brdf_lut, gi_tex, cluster_id);
 }
 
 float3 shade_surface_gi_shadow_ibl<S : IShadedSurface>(
@@ -747,22 +925,28 @@ float3 shade_surface_gi_shadow_ibl<S : IShadedSurface>(
     Sampler2DShadow shadow_map,
     Sampler2D       ibl_env,
     Sampler2D       brdf_lut,
+    Sampler2D       gi_tex,
     uint            cluster_id)
 {
-    float3 wpos;
-    bool   have_wp;
-    float  sun_vis;
-    uint   cascade_idx;
-    lighting_eval_world_shadow(surf.normal, sv_pos_xy, view_z, env_bda, shadow_map, wpos, have_wp, sun_vis, cascade_idx);
-    float3 ibl_spec, ibl_coat;
-    bool   has_ibl = lighting_eval_surface_ibl_spec_ext(
-        surf.normal, float3(1.0, 0.0, 0.0), 1.0, false,
-        lighting_srgb_to_linear(surf.albedo), clamp(surf.roughness, 0.08, 0.98), 0.0, 1.5,
-        0.0, 0.06, 0.0, 0.0,
-        sv_pos_xy, view_z, wpos, have_wp, env_bda, ibl_env, brdf_lut, ibl_spec, ibl_coat);
-    return shade_surface_core(
-        surf, true, true, sun_vis, cascade_idx,
-        sv_pos_xy, view_z, env_bda, wpos, have_wp, cluster_id, has_ibl, ibl_spec);
+    PbrSurfaceFragment p;
+    p.nrm          = surf.normal;
+    p.view_tan     = float3(1.0, 0.0, 0.0);
+    p.bitan_sign   = 1.0;
+    p.has_tan      = false;
+    p.alb_lin      = lighting_srgb_to_linear(surf.albedo);
+    p.emi_lin      = surf.emissive;
+    p.rgh          = clamp(surf.roughness, 0.08, 0.98);
+    p.metallic     = 0.0;
+    p.occlusion    = 1.0;
+    p.ior          = 1.5;
+    p.clearcoat    = 0.0;
+    p.coat_rgh     = 0.06;
+    p.anisotropy   = 0.0;
+    p.aniso_rot    = 0.0;
+    p.sss_color    = float3(0.0);
+    p.sss_strength = 0.0;
+    p.unlit        = false;
+    return shade_pbr_fused_ibl(p, false, sv_pos_xy, view_z, env_bda, shadow_map, ibl_env, brdf_lut, gi_tex, cluster_id);
 }
 
 float3 shade_surface_gi<S : IShadedSurface>(

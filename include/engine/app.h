@@ -208,6 +208,12 @@ typedef struct EngineApp {
     // (default: nullptr / false).
     const char *(*watched_path)(void);
     bool (*reload_watched)(void);
+
+    // [OPTIONAL] Return true while the hosted app wants free mouse-look capture
+    // (hides OS cursor, locks Wayland pointer via zwp_pointer_constraints_v1,
+    // routes raw zwp_relative_pointer_v1 deltas to drag(), and fires click() on
+    // left-button press with zero release lag). Default: nullptr (false).
+    bool (*mouse_capture)(void);
 } EngineApp;
 
 enum : uint8_t {

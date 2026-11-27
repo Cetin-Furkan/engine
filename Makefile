@@ -48,10 +48,12 @@ BIN_DIR        := $(BUILD_DIR)/bin
 LIB_ENGINE     := $(BUILD_DIR)/libengine.a
 TARGET         := $(BIN_DIR)/engine
 MINIMAL_TARGET := $(BIN_DIR)/minimal
+GAME_TARGET    := $(BIN_DIR)/game
 
 # Clean include paths and preprocessor flags (demo headers are scoped to examples/demo)
 GEN_DIR         := $(BUILD_DIR)/gen
 MINIMAL_GEN_DIR := $(BUILD_DIR)/gen_minimal
+GAME_GEN_DIR    := $(BUILD_DIR)/gen_game
 INCLUDES        := -Iinclude -Isrc
 ifneq ($(VULKAN_INCLUDE_DIR),)
     INCLUDES += -I$(VULKAN_INCLUDE_DIR)
@@ -177,9 +179,23 @@ $(MINIMAL_GEN_DIR)/%.spv: examples/minimal/%.slang
 
 -include $(wildcard $(MINIMAL_GEN_DIR)/*.d)
 
+$(GAME_GEN_DIR)/%.spv: examples/game/shaders/%.slang
+	@mkdir -p $(dir $@)
+	@set -e; \
+	case "$<" in \
+		*.vert.slang) stage=vertex ;; \
+		*.frag.slang) stage=fragment ;; \
+		*.comp.slang) stage=compute ;; \
+		*) echo "unknown shader stage: $<" >&2; exit 1 ;; \
+	esac; \
+	$(SLANGC) -target spirv -profile spirv_1_6 -stage "$$stage" -entry main -fvk-use-entrypoint-name -depfile "$(GAME_GEN_DIR)/$*.d" -Ishaders -o "$@" "$<"
+
+-include $(wildcard $(GAME_GEN_DIR)/*.d)
+
 $(OBJ_DIR)/examples/demo/text/draw/draw.o: $(GEN_DIR)/text.vert.spv $(GEN_DIR)/text.frag.spv
 $(OBJ_DIR)/examples/demo/text/face/face.o: examples/demo/text/face/bundled/InterVariable.ttf
 $(OBJ_DIR)/examples/minimal/minimal.o: $(MINIMAL_GEN_DIR)/minimal.vert.spv $(MINIMAL_GEN_DIR)/minimal.frag.spv
+$(OBJ_DIR)/examples/game/game.o: $(GAME_GEN_DIR)/game_sky.vert.spv $(GAME_GEN_DIR)/game_sky.frag.spv $(GAME_GEN_DIR)/game_hud.vert.spv $(GAME_GEN_DIR)/game_hud.frag.spv
 $(OBJ_DIR)/src/chrome/gpu.o: $(GEN_DIR)/chrome.vert.spv $(GEN_DIR)/chrome.frag.spv
 $(OBJ_DIR)/src/backend/math/gpu/directory.o: $(GEN_DIR)/terrain_filter.comp.spv $(GEN_DIR)/terrain_cull.comp.spv
 $(OBJ_DIR)/src/backend/terrain/survey/gpu_survey.o: $(GEN_DIR)/survey_mvs.comp.spv $(GEN_DIR)/survey_2dgs_cull.comp.spv $(GEN_DIR)/survey_2dgs.vert.spv $(GEN_DIR)/survey_2dgs.frag.spv
@@ -218,6 +234,8 @@ $(OBJ_DIR)/src/backend/%.o: EXTRA_CFLAGS := $(PNG_CFLAGS)
 $(OBJ_DIR)/src/texture/%.o: EXTRA_CFLAGS := $(IMG_CFLAGS)
 $(OBJ_DIR)/examples/demo/%.o: EXTRA_CFLAGS := $(DEMO_CFLAGS)
 $(OBJ_DIR)/examples/minimal/%.o: EMBED_DIR := $(MINIMAL_GEN_DIR)
+$(OBJ_DIR)/examples/game/%.o: EXTRA_CFLAGS := -Iexamples/game
+$(OBJ_DIR)/examples/game/%.o: EMBED_DIR := $(GAME_GEN_DIR)
 
 # Linker Flags
 LDFLAGS ?= -Wl,--gc-sections
@@ -237,18 +255,25 @@ MAIN_SRC     := main.c
 ENGINE_SRCS  := $(shell find src -name '*.c')
 DEMO_SRCS    := $(shell find examples/demo -name '*.c')
 MINIMAL_SRCS := $(shell find examples/minimal -name '*.c')
+GAME_SRCS    := $(shell find examples/game -name '*.c')
 
 MAIN_OBJ     := $(MAIN_SRC:%.c=$(OBJ_DIR)/%.o)
 ENGINE_OBJS  := $(ENGINE_SRCS:%.c=$(OBJ_DIR)/%.o)
 DEMO_OBJS    := $(DEMO_SRCS:%.c=$(OBJ_DIR)/%.o)
 MINIMAL_OBJS := $(MINIMAL_SRCS:%.c=$(OBJ_DIR)/%.o)
+GAME_OBJS    := $(GAME_SRCS:%.c=$(OBJ_DIR)/%.o)
 OBJS         := $(MAIN_OBJ) $(ENGINE_OBJS) $(DEMO_OBJS)
-ALL_SRCS     := $(MAIN_SRC) $(ENGINE_SRCS) $(DEMO_SRCS) $(MINIMAL_SRCS)
+ALL_SRCS     := $(MAIN_SRC) $(ENGINE_SRCS) $(DEMO_SRCS) $(MINIMAL_SRCS) $(GAME_SRCS)
 DEPS         := $(ALL_SRCS:%.c=$(DEP_DIR)/%.d)
 
 all: $(TARGET) $(MINIMAL_TARGET)
 
 minimal: $(MINIMAL_TARGET)
+
+game: $(GAME_TARGET)
+
+game-release:
+	@$(MAKE) MODE=release game
 
 $(LIB_ENGINE): $(ENGINE_OBJS)
 	@mkdir -p $(dir $@)
@@ -277,6 +302,13 @@ ifneq ($(NATIVE),1)
 	objcopy --remove-section .note.gnu.property $@
 endif
 
+$(GAME_TARGET): $(MAIN_OBJ) $(GAME_OBJS) $(LIB_ENGINE)
+	@mkdir -p $(BIN_DIR)
+	$(CC) $(CFLAGS) -o $@ $(MAIN_OBJ) $(GAME_OBJS) $(LIB_ENGINE) $(LDFLAGS) $(PLATFORM_LIBS) $(IMG_LIBS)
+ifneq ($(NATIVE),1)
+	objcopy --remove-section .note.gnu.property $@
+endif
+
 $(OBJ_DIR)/%.o: %.c $(CONFIG_MK) VERSION
 	@mkdir -p $(dir $@) $(dir $(DEP_DIR)/$*.d)
 	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) --embed-dir=$(EMBED_DIR) -I$(EMBED_DIR) -MMD -MP -MF $(DEP_DIR)/$*.d -c $< -o $@
@@ -300,6 +332,10 @@ run-release: release
 run-minimal: debug
 	@echo -e "\033[0;32m==> Running Debug Minimal App...\033[0m"
 	@./build/debug/bin/minimal
+
+run-game: game-release
+	@echo -e "\033[0;32m==> Running Release Third-Person Action Game...\033[0m"
+	@./build/release/bin/game
 
 release-patch:
 	@./scripts/bump_version.sh patch
@@ -469,4 +505,4 @@ test: $(CONFIG_MK)
 bench:
 	./scripts/run_benchmark.sh benchmarks/latest
 
-.PHONY: all minimal debug release run run-release run-minimal release-patch release-minor release-major info help clean clear recheck distclean test bench
+.PHONY: all minimal game game-release debug release run run-release run-minimal run-game release-patch release-minor release-major info help clean clear recheck distclean test bench

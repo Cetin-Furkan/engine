@@ -1,6 +1,12 @@
 #include "input/internal.h"
+#include "engine/app.h"
 #include "wayland/internal.h"
 #include <errno.h>
+
+static bool want_app_mouse_capture(void) {
+    const EngineApp *app = engine_app();
+    return app != nullptr && app->mouse_capture != nullptr && app->mouse_capture();
+}
 
 static int encode_seat_hotplug(WaylandContext *w, bool *any_out) {
     if (!s_seat_caps_dirty || w->seat_id == 0) {
@@ -181,7 +187,16 @@ int pointer_encode(WaylandContext *w) {
         any = true;
     }
 
-    if (!s_ptr.lock_wanted && w->locked_pointer_id != 0) {
+    const bool app_capture = (s_ptr.focus != 0u && s_ptr.focus == w->surface_id &&
+                              want_app_mouse_capture());
+    const bool want_lock   = s_ptr.lock_wanted || app_capture;
+    if (s_ptr.have_enter && s_ptr.focus != 0 && app_capture != s_ptr.cursor_hidden &&
+        !(s_ptr.cursor_inflight && s_ptr.inflight_hidden == app_capture &&
+          s_ptr.inflight_serial == s_ptr.enter_serial)) {
+        s_ptr.cursor_dirty = true;
+    }
+
+    if (!want_lock && w->locked_pointer_id != 0) {
         // zwp_locked_pointer_v1.destroy is opcode 0.
         if (!wayland_put_raw(w, w->locked_pointer_id, 0u, nullptr, 0u)) {
             wayland_rewind_send(w, send_mark);
@@ -189,7 +204,7 @@ int pointer_encode(WaylandContext *w) {
         }
         unlocked_ptr = true;
         any = true;
-    } else if (s_ptr.lock_wanted && w->locked_pointer_id == 0 &&
+    } else if (want_lock && w->locked_pointer_id == 0 &&
                w->pointer_constraints_id != 0 && w->pointer_id != 0 &&
                w->surface_id != 0 && s_ptr.focus == w->surface_id) {
         new_lock = wayland_alloc_id(w);
@@ -236,7 +251,11 @@ int pointer_encode(WaylandContext *w) {
 
     if (s_ptr.cursor_dirty && s_ptr.have_enter && s_ptr.focus != 0) {
         bool wrote = false;
-        if (w->cursor_shape_device_id != 0) {
+        if (app_capture && w->pointer_id != 0) {
+            uint32_t payload[4] = { s_ptr.enter_serial, 0u, 0u, 0u };
+            // wl_pointer.set_cursor(serial, surface=0, 0, 0) hides cursor while captured.
+            wrote = wayland_put_raw(w, w->pointer_id, 0u, payload, sizeof payload);
+        } else if (w->cursor_shape_device_id != 0) {
             uint32_t payload[2] = { s_ptr.enter_serial, s_ptr.wanted_shape };
             // wp_cursor_shape_device_v1.set_shape is request 1.
             wrote = wayland_put_raw(w, w->cursor_shape_device_id, 1u, payload, sizeof payload);
@@ -255,6 +274,7 @@ int pointer_encode(WaylandContext *w) {
         s_ptr.cursor_inflight = true;
         s_ptr.inflight_shape  = s_ptr.wanted_shape;
         s_ptr.inflight_serial = s_ptr.enter_serial;
+        s_ptr.inflight_hidden = app_capture;
         any = true;
     }
     if (s_ptr.resize_pending && w->xdg_toplevel_id != 0 && w->seat_id != 0) {
@@ -318,8 +338,9 @@ void pointer_on_send_done(bool ok) {
     bool publish = ok;
     if (s_ptr.cursor_inflight) {
         if (ok) {
-            s_ptr.last_shape = s_ptr.inflight_shape;
-            s_ptr.have_last = true;
+            s_ptr.last_shape    = s_ptr.inflight_shape;
+            s_ptr.cursor_hidden = s_ptr.inflight_hidden;
+            s_ptr.have_last     = true;
             if (s_ptr.wanted_shape == s_ptr.last_shape && s_ptr.enter_serial == s_ptr.inflight_serial) {
                 s_ptr.cursor_dirty = false;
             }

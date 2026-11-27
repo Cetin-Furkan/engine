@@ -7,6 +7,11 @@ static float fixed_to_px(int32_t v) {
     return (float)v / 256.0f;
 }
 
+static bool want_mouse_capture(void) {
+    const EngineApp *app = engine_app();
+    return app != nullptr && app->mouse_capture != nullptr && app->mouse_capture();
+}
+
 static int32_t px_floor_i32(float v) {
     int32_t i = (int32_t)v;
     return (v < (float)i) ? (i - 1) : i;
@@ -79,6 +84,7 @@ bool input_on_pointer(WaylandContext *w, uint16_t opcode,
         s_ptr.rel_frame_seen = false;
         s_ptr.lock_wanted = false;
         s_ptr.hover_dirty = false;
+        s_ptr.cursor_hidden = false;
         return true;
     }
     if (opcode == 2u) {
@@ -115,7 +121,13 @@ bool input_on_pointer(WaylandContext *w, uint16_t opcode,
         if (s_ptr.left_dragged && (s_ptr.buttons & ENG_BUTTON_LEFT) != 0u) {
             drag |= ENG_BUTTON_LEFT;
         }
-        if (s_ptr.focus == w->surface_id && drag != 0 && (dx != 0.0f || dy != 0.0f) &&
+        const bool capture = (s_ptr.focus == w->surface_id) && want_mouse_capture();
+        if (capture && (dx != 0.0f || dy != 0.0f) && !s_ptr.rel_frame_seen) {
+            float scale = wayland_scale_factor(w);
+            s_drag_dx += dx * scale;
+            s_drag_dy += dy * scale;
+            s_drag_buttons |= s_ptr.buttons;
+        } else if (s_ptr.focus == w->surface_id && drag != 0 && (dx != 0.0f || dy != 0.0f) &&
             !(s_ptr.rel_frame_seen && drag == ENG_BUTTON_RIGHT)) {
             float scale = wayland_scale_factor(w);
             s_drag_dx += dx * scale;
@@ -185,10 +197,23 @@ bool input_on_pointer(WaylandContext *w, uint16_t opcode,
                     s_ptr.left_dragged = false;
                 } else if (s_ptr.focus == w->surface_id) {
                     s_ptr.close_pressed = false;
-                    s_ptr.left_client_down = true;
-                    s_ptr.left_dragged = false;
-                    s_ptr.left_down_x = s_ptr.x;
-                    s_ptr.left_down_y = s_ptr.y;
+                    if (want_mouse_capture()) {
+                        // In mouse-capture mode (games), fire click immediately on button press
+                        // with zero release lag so simultaneous camera motion never swallows clicks.
+                        s_ptr.left_client_down = false;
+                        s_ptr.left_dragged = false;
+                        if (s_spawn_n < k_spawn_cap) {
+                            float scale = wayland_scale_factor(w);
+                            s_spawn[s_spawn_n].x = px_floor_i32(s_ptr.x * scale);
+                            s_spawn[s_spawn_n].y = px_floor_i32(s_ptr.y * scale);
+                            s_spawn_n++;
+                        }
+                    } else {
+                        s_ptr.left_client_down = true;
+                        s_ptr.left_dragged = false;
+                        s_ptr.left_down_x = s_ptr.x;
+                        s_ptr.left_down_y = s_ptr.y;
+                    }
                 }
             } else {
                 if (s_ptr.close_pressed) {
@@ -266,16 +291,18 @@ bool input_on_relative_pointer(WaylandContext *w, uint16_t opcode,
     (void)ut_lo;
     (void)dx;
     (void)dy;
-    if (s_ptr.focus == w->surface_id &&
-        (s_ptr.buttons & ENG_BUTTON_RIGHT) != 0u &&
-        (s_ptr.buttons & (ENG_BUTTON_MIDDLE | ENG_BUTTON_LEFT)) == 0u) {
+    const bool capture = (s_ptr.focus == w->surface_id) && want_mouse_capture();
+    const bool rmb_orbit = (s_ptr.focus == w->surface_id) &&
+                           (s_ptr.buttons & ENG_BUTTON_RIGHT) != 0u &&
+                           (s_ptr.buttons & (ENG_BUTTON_MIDDLE | ENG_BUTTON_LEFT)) == 0u;
+    if (capture || rmb_orbit) {
         float scale = wayland_scale_factor(w);
         float rdx   = fixed_to_px(dx_unaccel) * scale;
         float rdy   = fixed_to_px(dy_unaccel) * scale;
         if (rdx != 0.0f || rdy != 0.0f) {
             s_drag_dx += rdx;
             s_drag_dy += rdy;
-            s_drag_buttons |= ENG_BUTTON_RIGHT;
+            s_drag_buttons |= capture ? s_ptr.buttons : ENG_BUTTON_RIGHT;
         }
         s_ptr.rel_frame_seen = true;
     }

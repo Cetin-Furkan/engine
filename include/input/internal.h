@@ -51,6 +51,8 @@ typedef struct InputCursor {
     bool     cursor_inflight;
     uint32_t inflight_shape;
     uint32_t inflight_serial;
+    bool     inflight_hidden;
+    bool     cursor_hidden;
     uint32_t cursor_surface;
     uint32_t cursor_pool;
     uint32_t cursor_buffer;

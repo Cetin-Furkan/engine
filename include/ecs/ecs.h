@@ -23,6 +23,7 @@ enum : uint32_t {
     ECS_MAX_DEPTH     = 16u,
     ECS_NAME_CAP      = 24u,
     ECS_INVALID_DENSE = 0xFFFFFFFFu,
+    ECS_INVALID_MESH  = 0xFFFFFFFFu,
 };
 
 typedef uint32_t EcsEntity;
@@ -45,6 +46,9 @@ typedef enum : uint8_t {
     ECS_KIND_FACE    = 4u,
     ECS_KIND_TERRAIN = 5u,
     ECS_KIND_LIGHT   = 6u,
+    ECS_KIND_PROP    = 7u,
+    ECS_KIND_ACTOR   = 8u,
+    ECS_KIND_CAMERA  = 9u,
 } EcsKind;
 
 typedef enum : uint8_t {
@@ -68,6 +72,15 @@ typedef struct EcsSphere {
     float center[3];
     float radius;
 } EcsSphere;
+
+typedef struct EcsRenderable {
+    uint32_t mesh_id;      // Scene mesh handle, or ECS_INVALID_MESH when non-renderable
+    uint32_t pbr_mat_id;   // Bindless PbrMaterialGpu index (0 = default/legacy)
+    uint32_t flags;        // SCENE_INST_FLAG_* bitmask
+    uint32_t deform_slot;  // Optional AVBD soft-body deform slot (0 = rigid)
+    uint32_t skin_slot;    // Optional GPU skin palette slot (0 = unskinned)
+    bool     visible;
+} EcsRenderable;
 
 // Cache-line aligned Structure-of-Arrays (SoA) ECS World (zero heap allocations).
 typedef struct EcsWorld {
@@ -120,6 +133,23 @@ typedef struct EcsWorld {
     alignas(64) float world_aabb_min[ECS_MAX_ENTITIES][3];
     alignas(64) float world_aabb_max[ECS_MAX_ENTITIES][3];
     alignas(64) float world_sphere[ECS_MAX_ENTITIES][4]; // (cx, cy, cz, radius)
+
+    // Renderable Component SoA (direct zero-boilerplate binding to GPU scene & BDA stream)
+    alignas(64) uint32_t  render_mesh_id[ECS_MAX_ENTITIES];
+    alignas(64) uint32_t  render_pbr_mat_id[ECS_MAX_ENTITIES];
+    alignas(64) uint32_t  render_flags[ECS_MAX_ENTITIES];
+    alignas(64) uint32_t  render_deform_slot[ECS_MAX_ENTITIES];
+    alignas(64) uint32_t  render_skin_slot[ECS_MAX_ENTITIES];
+    alignas(64) uint8_t   render_visible[ECS_MAX_ENTITIES];
+
+    // Dirty-propagation output & GPU stream dirty tracking (persists across multiple
+    // ecs_propagate_transforms() calls within one frame until consumed by ecs_gpu_stream_sync)
+    alignas(64) uint8_t   gpu_dirty[ECS_MAX_ENTITIES];
+    alignas(64) uint32_t  dirty_dense[ECS_MAX_ENTITIES];
+    alignas(64) EcsEntity dirty_entities[ECS_MAX_ENTITIES];
+    uint32_t              dirty_count;
+    uint32_t              gpu_sync_epoch;
+    bool                  gpu_full_resync;
 
     // Cached topological depth-sorted traversal order (rebuilt only when hierarchy changes)
     uint32_t  topo_order[ECS_MAX_ENTITIES];
@@ -176,6 +206,50 @@ void ecs_set_user_slot(EcsWorld *w, EcsEntity e, int32_t user_slot);
 void ecs_set_local_bounds(EcsWorld *w, EcsEntity e, const float half_ext[3], float radius);
 void ecs_set_local_bounds_box(EcsWorld *w, EcsEntity e,
                               const float local_min[3], const float local_max[3]);
+
+// ----------------------------------------------------------------------------
+// Renderable Component & Dirty-List Queries (Pure CPU, Zero Vulkan Dependency)
+// ----------------------------------------------------------------------------
+
+void ecs_set_renderable(EcsWorld *w, EcsEntity e, uint32_t mesh_id,
+                        uint32_t pbr_mat_id, uint32_t flags);
+void ecs_set_visible(EcsWorld *w, EcsEntity e, bool visible);
+
+static inline void ecs_set_render_skin_deform(EcsWorld *w, EcsEntity e,
+                                              uint32_t deform_slot, uint32_t skin_slot) {
+    uint32_t d = ecs_dense_index(w, e);
+    if (d == ECS_INVALID_DENSE) {
+        return;
+    }
+    w->render_deform_slot[d] = deform_slot;
+    w->render_skin_slot[d]   = skin_slot;
+    w->gpu_dirty[d]          = 1u;
+    w->gpu_sync_epoch++;
+}
+
+static inline bool ecs_get_renderable(const EcsWorld *w, EcsEntity e, EcsRenderable *out_r) {
+    uint32_t d = ecs_dense_index(w, e);
+    if (d == ECS_INVALID_DENSE || out_r == nullptr) {
+        return false;
+    }
+    *out_r = (EcsRenderable){
+        .mesh_id     = w->render_mesh_id[d],
+        .pbr_mat_id  = w->render_pbr_mat_id[d],
+        .flags       = w->render_flags[d],
+        .deform_slot = w->render_deform_slot[d],
+        .skin_slot   = w->render_skin_slot[d],
+        .visible     = w->render_visible[d] != 0u,
+    };
+    return true;
+}
+
+static inline uint32_t ecs_dirty_count(const EcsWorld *w) {
+    return w != nullptr ? w->dirty_count : 0u;
+}
+
+static inline const EcsEntity *ecs_dirty_entities(const EcsWorld *w) {
+    return w != nullptr ? w->dirty_entities : nullptr;
+}
 
 // ----------------------------------------------------------------------------
 // 3D Local/World Transforms & Topological Hierarchy Propagation

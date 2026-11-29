@@ -1,4 +1,5 @@
 #include "scene_gpu_int.h"
+#include "gpu/exec.h"
 #include "lighting/lighting.h"
 #include "texture/texture.h"
 #include <ctype.h>
@@ -102,6 +103,10 @@ int scene_init(VulkanContext *vk, VkFormat color_format,
         }
     }
 
+    if (gpu_exec_init(vk) != 0) {
+        return -1;
+    }
+
     g_scene.ready               = true;
     g_scene.gpu_ready           = false;
     g_scene.hiz_header_dirty    = true;
@@ -169,7 +174,13 @@ bool scene_ensure_gpu_ready(void) {
     if (vkCreatePipelineLayout(vk->device, &cull_li, nullptr, &g_scene.cull_layout) != VK_SUCCESS) {
         return false;
     }
-    g_scene.cull_pipe = vulkan_compute_pipeline(vk, k_cull_comp_spv, sizeof k_cull_comp_spv, g_scene.cull_layout);
+    const VulkanComputePipeEx cull_pex = {
+        .spv                    = k_cull_comp_spv,
+        .spv_bytes              = sizeof k_cull_comp_spv,
+        .layout                 = g_scene.cull_layout,
+        .require_full_subgroups = true,
+    };
+    g_scene.cull_pipe = vulkan_compute_pipeline_ex(vk, &cull_pex);
     if (g_scene.cull_pipe == VK_NULL_HANDLE) {
         return false;
     }
@@ -191,7 +202,13 @@ bool scene_ensure_gpu_ready(void) {
         if (vkCreatePipelineLayout(vk->device, &hiz_li, nullptr, &g_scene.hiz_layout) != VK_SUCCESS) {
             return false;
         }
-        g_scene.hiz_pipe = vulkan_compute_pipeline(vk, k_hiz_comp_spv, sizeof k_hiz_comp_spv, g_scene.hiz_layout);
+        const VulkanComputePipeEx hiz_pex = {
+            .spv                    = k_hiz_comp_spv,
+            .spv_bytes              = sizeof k_hiz_comp_spv,
+            .layout                 = g_scene.hiz_layout,
+            .require_full_subgroups = true,
+        };
+        g_scene.hiz_pipe = vulkan_compute_pipeline_ex(vk, &hiz_pex);
         if (g_scene.hiz_pipe == VK_NULL_HANDLE) {
             return false;
         }
@@ -330,7 +347,7 @@ bool scene_ensure_gpu_ready(void) {
 
     // 4. Fullscreen R32_UINT Visibility Buffer Analytical Resolve Pipeline
     if (g_scene.can_hiz_push) {
-        VkDescriptorSetLayoutBinding res_binds[5] = {
+        VkDescriptorSetLayoutBinding res_binds[7] = {
             {
                 .binding         = 0u,
                 .descriptorType  = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -361,11 +378,23 @@ bool scene_ensure_gpu_ready(void) {
                 .descriptorCount = 1u,
                 .stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT,
             },
+            {
+                .binding         = 5u,
+                .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .descriptorCount = 1u,
+                .stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT,
+            },
+            {
+                .binding         = 6u,
+                .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .descriptorCount = 1u,
+                .stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT,
+            },
         };
         VkDescriptorSetLayoutCreateInfo res_dsl_ci = {
             .sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
             .flags        = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
-            .bindingCount = 5u,
+            .bindingCount = 7u,
             .pBindings    = res_binds,
         };
         if (vkCreateDescriptorSetLayout(vk->device, &res_dsl_ci, nullptr, &g_scene.resolve_set_layout) != VK_SUCCESS) {
@@ -439,6 +468,11 @@ void scene_shutdown(VulkanContext *vk) {
     scene_targets_destroy(dev_vk);
     da_buffer_destroy(dev_vk, &g_scene.cull_buf);
     da_buffer_destroy(dev_vk, &g_scene.geom_slab);
+
+    GpuExecStats exec_st = {0};
+    gpu_exec_get_stats(&exec_st);
+    (void)exec_st;
+    gpu_exec_shutdown(dev_vk);
 
     g_scene = (SceneGpuState){0};
 }

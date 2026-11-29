@@ -1,5 +1,6 @@
 #include "ring/internal.h"
 #include <errno.h>
+#include <poll.h>
 
 static int cancel_file_chain(RingContext *r, uint32_t *inflight) {
     static const uint64_t k_file_ops[3] = {
@@ -14,10 +15,10 @@ static int cancel_file_chain(RingContext *r, uint32_t *inflight) {
             r->sq_pending = held;
             return -ENOSPC;
         }
-        sqe->opcode    = IORING_OP_ASYNC_CANCEL;
-        sqe->flags     = IORING_ASYNC_CANCEL_ALL;
-        sqe->addr      = k_file_ops[i];
-        sqe->user_data = ENG_UD_FILE_CANCEL;
+        sqe->opcode       = IORING_OP_ASYNC_CANCEL;
+        sqe->cancel_flags = IORING_ASYNC_CANCEL_ALL;
+        sqe->addr         = k_file_ops[i];
+        sqe->user_data    = ENG_UD_FILE_CANCEL;
     }
     *inflight += 3u;
     return 0;
@@ -182,4 +183,135 @@ int ring_read_file_all(RingContext *r, const char *path, void *buf, size_t cap, 
     ((uint8_t *)buf)[total] = 0;
     *out_len = total;
     return 0;
+}
+
+int ring_wait_pidfd(RingContext *r, int pidfd, uint32_t timeout_ms,
+                    RingCqeFn on_cqe, void *on_user,
+                    RingAbortFn should_abort, void *abort_user) {
+    if (r == nullptr || !r->is_initialized || pidfd < 0) {
+        return -ENOTSUP;
+    }
+
+    static uint32_t s_poll_gen = 0u;
+    uint32_t gen = ++s_poll_gen;
+    if (gen == 0u) {
+        gen = ++s_poll_gen;
+    }
+    const uint64_t poll_ud   = ring_ud_pack((uint16_t)ENG_UD_PIDFD_POLL,   0u, gen);
+    const uint64_t cancel_ud = ring_ud_pack((uint16_t)ENG_UD_PIDFD_CANCEL, 0u, gen);
+
+    RingCqeFn cb      = (on_cqe != nullptr) ? on_cqe : r->default_cqe_fn;
+    void     *cb_user = (on_cqe != nullptr) ? on_user : r->default_cqe_user;
+
+    if (should_abort != nullptr && should_abort(abort_user)) {
+        return -ECANCELED;
+    }
+
+    struct io_uring_sqe *sqe = ring_sqe(r);
+    if (sqe == nullptr) {
+        unsigned flush_n = ring_submit(r);
+        if (flush_n > 0u) {
+            (void)ring_enter(r, flush_n, 0u, -1);
+        }
+        sqe = ring_sqe(r);
+        if (sqe == nullptr) {
+            return -ENOSPC;
+        }
+    }
+    sqe->opcode        = IORING_OP_POLL_ADD;
+    sqe->fd            = pidfd;
+    sqe->poll32_events = (uint32_t)POLLIN;
+    sqe->user_data     = poll_ud;
+
+    bool     poll_armed      = true;
+    bool     cancel_sent     = false;
+    bool     cancel_done     = false;
+    bool     saw_signal      = false;
+    int      outcome         = 0;
+    uint64_t deadline_ns     = ring_mono_ns() + (uint64_t)timeout_ms * 1000000ull;
+    uint64_t cancel_deadline = 0ull;
+
+    for (;;) {
+        struct io_uring_cqe cqe;
+        while (ring_peek(r, &cqe)) {
+            if (cqe.user_data == poll_ud) {
+                poll_armed = false;
+                if (outcome == 0 && cqe.res < 0 && cqe.res != -ECANCELED) {
+                    outcome = cqe.res;
+                }
+            } else if (cqe.user_data == cancel_ud) {
+                cancel_done = true;
+            } else if (ring_ud_tag(cqe.user_data) == (uint16_t)ENG_UD_PIDFD_POLL ||
+                       ring_ud_tag(cqe.user_data) == (uint16_t)ENG_UD_PIDFD_CANCEL) {
+                // Late CQE from a previously timed-out generation; discard safely.
+            } else {
+                if (cqe.user_data == ENG_UD_SIGNAL) {
+                    saw_signal = true;
+                }
+                if (cb != nullptr) {
+                    cb(&cqe, cb_user);
+                }
+            }
+        }
+
+        if (!poll_armed && (!cancel_sent || cancel_done)) {
+            return outcome;
+        }
+
+        uint64_t now = ring_mono_ns();
+        if (cancel_sent && now >= cancel_deadline) {
+            return outcome != 0 ? outcome : -ETIMEDOUT;
+        }
+
+        bool abort_now = saw_signal || (should_abort != nullptr && should_abort(abort_user));
+        if (poll_armed && !cancel_sent && (abort_now || now >= deadline_ns)) {
+            outcome = abort_now ? -ECANCELED : -ETIMEDOUT;
+            struct io_uring_sqe *csqe = ring_sqe(r);
+            if (csqe != nullptr) {
+                csqe->opcode       = IORING_OP_ASYNC_CANCEL;
+                csqe->cancel_flags = IORING_ASYNC_CANCEL_ALL;
+                csqe->addr         = poll_ud;
+                csqe->user_data    = cancel_ud;
+                cancel_sent        = true;
+                cancel_deadline    = now + 1000000000ull;
+            } else {
+                return outcome;
+            }
+        }
+
+        int wait_ms = 100;
+        if (!cancel_sent) {
+            uint64_t rem_ns = (deadline_ns > now) ? (deadline_ns - now) : 0ull;
+            if (rem_ns < 100000000ull) {
+                wait_ms = (int)((rem_ns + 999999ull) / 1000000ull);
+                if (wait_ms < 1) {
+                    wait_ms = 1;
+                }
+            }
+        }
+
+        unsigned sub = ring_submit(r);
+        int rc = ring_enter(r, sub, 1u, wait_ms);
+        if (rc < 0 && rc != -EINTR && rc != -ETIME) {
+            if (!poll_armed) {
+                return outcome;
+            }
+            if (!cancel_sent) {
+                outcome = rc;
+                struct io_uring_sqe *csqe = ring_sqe(r);
+                if (csqe != nullptr) {
+                    csqe->opcode       = IORING_OP_ASYNC_CANCEL;
+                    csqe->cancel_flags = IORING_ASYNC_CANCEL_ALL;
+                    csqe->addr         = poll_ud;
+                    csqe->user_data    = cancel_ud;
+                    cancel_sent        = true;
+                    cancel_deadline    = ring_mono_ns() + 500000000ull;
+                } else {
+                    return outcome;
+                }
+            } else {
+                return outcome != 0 ? outcome : rc;
+            }
+        }
+    }
 }

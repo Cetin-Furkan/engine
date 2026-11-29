@@ -14,6 +14,8 @@ enum : uint32_t {
     K_SCENE_CULL_RING_SLOTS    = 4u,
     K_SCENE_MAX_DRAWS          = 16384u,
     K_SCENE_MAX_BLEND_DRAWS    = 4096u,
+    K_SCENE_MAX_SHADOW_CASCADES = 4u,
+    K_SCENE_MAX_SHADOW_DRAWS   = 16384u,
     K_SCENE_HIZ_AUTO_UMA_MIN   = 64u,
     K_SCENE_HIZ_AUTO_DGPU_MIN  = 32u,
     K_SCENE_MAX_PENDING_UPLOADS = 128u,
@@ -72,10 +74,14 @@ typedef struct SceneCullSlot {
     uint32_t             cone_culled;
     uint32_t             frustum_culled;
     uint32_t             hiz_culled;
-    uint32_t             pad_hdr[9];
+    uint32_t             shadow_draw_count[K_SCENE_MAX_SHADOW_CASCADES];
+    uint32_t             pad_hdr[5];
     SceneDrawIndirectCmd phase1_single_cmd;
     SceneDrawIndirectCmd phase2_single_cmd;
-    uint32_t             pad_single[8];
+    VkDispatchIndirectCommand phase2_cull_cmd;
+    uint32_t                  pad_cmd0;
+    VkDispatchIndirectCommand hiz_rebuild_cmd;
+    uint32_t                  pad_cmd1;
     SceneDrawIndirectCmd phase1_cmds[K_SCENE_MAX_DRAWS];
     SceneDrawIndirectCmd phase2_cmds[K_SCENE_MAX_DRAWS];
     uint32_t             rejected_pairs[K_SCENE_MAX_DRAWS];
@@ -84,10 +90,17 @@ typedef struct SceneCullSlot {
     SceneInstance        instances[K_SCENE_MAX_INSTANCES];
     SceneDeformSlot      deform_slots[K_SCENE_MAX_DEFORM_SLOTS];
     SceneSkinPalette     skin_palette;
+    alignas(64) float    shadow_vps[K_SCENE_MAX_SHADOW_CASCADES][16];
+    float                shadow_sun_dir[4];
+    uint32_t             shadow_pad[12];
+    SceneDrawIndirectCmd shadow_cmds[K_SCENE_MAX_SHADOW_CASCADES][K_SCENE_MAX_SHADOW_DRAWS];
 } SceneCullSlot;
 
+static_assert(offsetof(SceneCullSlot, shadow_draw_count) == 28u, "slot shadow counts offset");
 static_assert(offsetof(SceneCullSlot, phase1_single_cmd) == 64u, "slot single1 offset");
 static_assert(offsetof(SceneCullSlot, phase2_single_cmd) == 80u, "slot single2 offset");
+static_assert(offsetof(SceneCullSlot, phase2_cull_cmd) == 96u, "slot phase2_cull_cmd offset");
+static_assert(offsetof(SceneCullSlot, hiz_rebuild_cmd) == 112u, "slot hiz_rebuild_cmd offset");
 static_assert(offsetof(SceneCullSlot, phase1_cmds) == 128u, "slot cmds1 offset");
 static_assert(offsetof(SceneCullSlot, phase2_cmds) == 262272u, "slot cmds2 offset");
 static_assert(offsetof(SceneCullSlot, rejected_pairs) == 524416u, "slot rejected offset");
@@ -96,6 +109,9 @@ static_assert(offsetof(SceneCullSlot, blend_pairs) == 655488u, "slot blend offse
 static_assert(offsetof(SceneCullSlot, instances) == 671872u, "slot instances offset");
 static_assert(offsetof(SceneCullSlot, deform_slots) == 721024u, "slot deform offset");
 static_assert(offsetof(SceneCullSlot, skin_palette) == 734336u, "slot skin offset");
+static_assert(offsetof(SceneCullSlot, shadow_vps) == 746816u, "slot shadow_vps offset");
+static_assert(offsetof(SceneCullSlot, shadow_sun_dir) == 747072u, "slot shadow_sun offset");
+static_assert(offsetof(SceneCullSlot, shadow_cmds) == 747136u, "slot shadow_cmds offset");
 
 typedef struct SceneCullPush {
     uint64_t meshlets_bda;
@@ -130,6 +146,8 @@ typedef struct SceneShadowPush {
     uint64_t triangles_bda;
     uint64_t cull_slot_bda;
     float    light_vp[16];
+    uint32_t indirect_mode;
+    uint32_t pad[3];
 } SceneShadowPush;
 
 typedef struct SceneDrawPush {
@@ -145,7 +163,7 @@ typedef struct SceneDrawPush {
     SceneViewParams view;
 } SceneDrawPush;
 
-static_assert(sizeof(SceneShadowPush) == 96u, "SceneShadowPush size");
+static_assert(sizeof(SceneShadowPush) == 112u, "SceneShadowPush size");
 static_assert(sizeof(SceneCullPush) == 80u, "SceneCullPush size");
 static_assert(sizeof(SceneHizPush) == 64u, "SceneHizPush size");
 static_assert(offsetof(SceneDrawPush, view) == 56u, "SceneDrawPush view offset");
@@ -263,8 +281,12 @@ typedef struct SceneGpuState {
     SceneBlendEntry       blend_entries[K_SCENE_MAX_INSTANCES];
     uint32_t              blend_entry_cnt;
     bool                  any_two_sided;
+    bool                  any_real_two_sided;
     bool                  any_alpha_mask;
     bool                  any_skinned;
+    bool                  shadow_culled_this_frame;
+    uint32_t              shadow_cascade_count;
+    float                 shadow_clip_vps[K_SCENE_MAX_SHADOW_CASCADES][16];
     float                 inst_bounds[K_SCENE_MAX_INSTANCES][4];
     SceneViewParams       cur_view;
     bool                  prepared_this_frame;

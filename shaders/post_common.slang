@@ -4,6 +4,8 @@
 // - Troy Sobotka AgX ("Punchy" Look) Filmic Tone Mapper (linearized for B8G8R8A8_SRGB)
 // - Triangular-PDF Interleaved Gradient Noise (IGN) 8-bit Anti-Banding Dither
 
+#include "brdf/color_space.slang"
+
 struct PostExposureState {
     float ev100;
     float exposure_scale;
@@ -24,8 +26,16 @@ float post_luma(float3 c) {
     return dot(max(c, float3(0.0)), float3(0.2126, 0.7152, 0.0722));
 }
 
+float post_luma_gamut(float3 c, bool wide_gamut_2020) {
+    return wide_gamut_2020 ? brdf_luma_2020(c) : brdf_luma_709(c);
+}
+
 float post_karis_weight(float3 c) {
     return 1.0 / (1.0 + max(post_luma(c), 0.0));
+}
+
+float post_karis_weight_gamut(float3 c, bool wide_gamut_2020) {
+    return 1.0 / (1.0 + max(post_luma_gamut(c, wide_gamut_2020), 0.0));
 }
 
 float3 post_soft_threshold(float3 c, float threshold, float knee) {
@@ -80,6 +90,41 @@ float3 post_agx_punchy_linear(float3 hdr_linear) {
 
     // Return linear value so hardware VK_FORMAT_B8G8R8A8_SRGB OETF encodes exact sRGB
     return pow(v, float3(2.2));
+}
+
+// Official Blender 4.x / EaryChow / Troy Sobotka Rec.2020 AgX ("Punchy" Look):
+// Accepts Wide-Gamut Rec.2020 linear HDR, applies strictly-positive Rec.2020 AgX Inset,
+// log2 shaper + 6th-order AgX sigmoid + Outset + Rec.2020 Punchy CDL look, linearizes
+// and converts cleanly into Rec.709 / sRGB display linear space with smooth gamut compression!
+float3 post_agx_punchy_rec2020_to_rec709_linear(float3 hdr_rec2020) {
+    float3 v = max(hdr_rec2020, float3(0.0));
+
+    // Official Rec.2020 -> AgX Log working inset matrix (all 9 entries > 0, row sums == 1.0)
+    const float3x3 agx_in_2020 = float3x3(
+        0.856627153315983,  0.0951212405381588, 0.0482516061458583,
+        0.137318972929847,  0.761241990602591,  0.101439036467562,
+        0.111898212999950,  0.0767994186031903, 0.811302368396859
+    );
+    const float3x3 agx_out_2020 = float3x3(
+         1.197441076888, -0.144261512698, -0.053179564190,
+        -0.196474626321,  1.354095131470, -0.157620505148,
+        -0.146557417107, -0.108284058788,  1.254841475895
+    );
+
+    v = mul(agx_in_2020, v);
+    v = clamp(log2(max(v, float3(1.0e-6))), float3(-12.47393), float3(4.026069));
+    v = (v - float3(-12.47393)) / (4.026069 - (-12.47393));
+    v = post_agx_contrast_approx(v);
+    v = clamp(mul(agx_out_2020, v), float3(0.0), float3(1.0));
+
+    // Subtle AgX "Punchy" CDL look in Rec.2020 display-encoded space
+    float lw = dot(v, float3(0.2627, 0.6780, 0.0593));
+    v = pow(max(v, float3(0.0)), float3(1.12));
+    v = clamp(lerp(float3(lw), v, 1.14), float3(0.0), float3(1.0));
+
+    // Decode display gamma to linear Rec.2020, then convert cleanly to linear Rec.709 for sRGB output
+    float3 lin_2020 = pow(v, float3(2.2));
+    return clamp(brdf_rec2020_to_rec709(lin_2020), float3(0.0), float3(1.0));
 }
 
 float3 post_linear_to_srgb(float3 c) {

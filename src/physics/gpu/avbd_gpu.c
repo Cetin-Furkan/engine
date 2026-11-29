@@ -31,10 +31,14 @@ enum : uint32_t {
 typedef struct PhysicsComputePush {
     uint64_t hdr_bda;
     uint32_t flags;
-    uint32_t pad0;
+    uint32_t batch_count;
 } PhysicsComputePush;
 
 static_assert(sizeof(PhysicsComputePush) == 16u, "PhysicsComputePush must be 16 bytes");
+
+enum : uint32_t {
+    k_avbd_batch_hdr_bytes = 64u, // 8 x uint64_t island header BDA table at slot start
+};
 
 typedef struct AvbdStepEntry {
     uint32_t channel_id;
@@ -87,6 +91,15 @@ static uint32_t         s_last_dispatches    = 0u;
 static uint32_t         s_last_verts         = 0u;
 static uint32_t         s_last_cons          = 0u;
 static uint32_t         s_last_colors        = 0u;
+
+typedef struct AvbdLiveChannel {
+    uint32_t channel_id;
+    uint32_t vert_count;
+    uint64_t verts_bda;
+    bool     valid;
+} AvbdLiveChannel;
+
+static AvbdLiveChannel  s_live_channels[k_max_frame_submits];
 
 static bool             s_logged_init        = false;
 static bool             s_logged_slab        = false;
@@ -154,8 +167,13 @@ static bool ensure_physics_gpu_resources(void) {
     }
 
     if (s_comp_pipe == VK_NULL_HANDLE) {
-        s_comp_pipe = vulkan_compute_pipeline(s_vk, k_physics_avbd_spv,
-                                              sizeof k_physics_avbd_spv, s_comp_layout);
+        const VulkanComputePipeEx pex = {
+            .spv                    = k_physics_avbd_spv,
+            .spv_bytes              = sizeof k_physics_avbd_spv,
+            .layout                 = s_comp_layout,
+            .require_full_subgroups = true,
+        };
+        s_comp_pipe = vulkan_compute_pipeline_ex(s_vk, &pex);
         if (s_comp_pipe == VK_NULL_HANDLE) {
             return false;
         }
@@ -220,7 +238,8 @@ static void reap_abandoned_slots(void) {
     bool     have_done = false;
     uint64_t done      = 0u;
     if (s_vk != nullptr && s_vk->device != VK_NULL_HANDLE && s_acquire_sem != VK_NULL_HANDLE) {
-        have_done = (vkGetSemaphoreCounterValue(s_vk->device, s_acquire_sem, &done) == VK_SUCCESS);
+        done      = vulkan_timeline_poll(s_vk, s_acquire_sem);
+        have_done = true;
     }
     for (uint32_t i = 0u; i < k_avbd_ring_slots; ++i) {
         AvbdRingSlot *sl = &s_slots[i];
@@ -257,6 +276,7 @@ void physics_reset(void) {
     s_last_verts      = 0u;
     s_last_cons       = 0u;
     s_last_colors     = 0u;
+    memset(s_live_channels, 0, sizeof s_live_channels);
 }
 
 uint32_t physics_recommended_iterations(void) {
@@ -326,7 +346,9 @@ bool physics_submit_step(uint32_t              channel_id,
         return false;
     }
 
-    const uint32_t off_hdr   = align_up_u32(slot->byte_cursor, 64u);
+    const uint32_t base_cur  = slot->byte_cursor < k_avbd_batch_hdr_bytes
+                             ? k_avbd_batch_hdr_bytes : slot->byte_cursor;
+    const uint32_t off_hdr   = align_up_u32(base_cur, 64u);
     const uint32_t off_verts = align_up_u32(off_hdr + (uint32_t)sizeof(AvbdStepHeader), 64u);
     const uint32_t off_cons  = align_up_u32(off_verts + vert_count * (uint32_t)sizeof(AvbdVertex), 64u);
     const uint32_t off_row   = align_up_u32(off_cons + (safe_cons > 0u ? safe_cons : 1u) * (uint32_t)sizeof(AvbdConstraint), 64u);
@@ -419,16 +441,39 @@ void physics_record_compute(VkCommandBuffer cmd) {
         return;
     }
 
-    const uint64_t slot_bda = s_ring_buf.address + (uint64_t)target * K_AVBD_SLICE_BYTES;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_comp_pipe);
+    const size_t   slot_off = (size_t)target * K_AVBD_SLICE_BYTES;
+    const uint64_t slot_bda = s_ring_buf.address + (uint64_t)slot_off;
+    uint64_t      *hdr_tbl  = (uint64_t *)((uint8_t *)s_ring_buf.map + slot_off);
+
+    memset(s_live_channels, 0, sizeof s_live_channels);
     for (uint32_t i = 0u; i < slot->entry_count; ++i) {
+        hdr_tbl[i] = slot_bda + slot->entries[i].off_hdr;
+        s_live_channels[i] = (AvbdLiveChannel){
+            .channel_id = slot->entries[i].channel_id,
+            .vert_count = slot->entries[i].vert_count,
+            .verts_bda  = slot_bda + slot->entries[i].off_verts,
+            .valid      = true,
+        };
+    }
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_comp_pipe);
+    if (slot->entry_count == 1u) {
         PhysicsComputePush push = {
-            .hdr_bda = slot_bda + slot->entries[i].off_hdr,
-            .flags   = s_exec_mode,
-            .pad0    = 0u,
+            .hdr_bda     = slot_bda + slot->entries[0].off_hdr,
+            .flags       = s_exec_mode,
+            .batch_count = 0u,
         };
         vulkan_cmd_push(cmd, s_comp_layout, VK_SHADER_STAGE_COMPUTE_BIT, sizeof push, &push);
         vkCmdDispatch(cmd, 1u, 1u, 1u);
+    } else {
+        // Batched multi-island dispatch: all islands solve concurrently across GPU subslices!
+        PhysicsComputePush push = {
+            .hdr_bda     = slot_bda,
+            .flags       = s_exec_mode,
+            .batch_count = slot->entry_count,
+        };
+        vulkan_cmd_push(cmd, s_comp_layout, VK_SHADER_STAGE_COMPUTE_BIT, sizeof push, &push);
+        vkCmdDispatch(cmd, slot->entry_count, 1u, 1u);
     }
 
     VkMemoryBarrier2 bar = {
@@ -508,10 +553,7 @@ bool physics_poll_solved_step(PhysicsSolvedStep *out_step) {
         return false;
     }
 
-    uint64_t done = 0u;
-    if (vkGetSemaphoreCounterValue(s_vk->device, s_acquire_sem, &done) != VK_SUCCESS) {
-        return false;
-    }
+    uint64_t done = vulkan_timeline_poll(s_vk, s_acquire_sem);
 
     for (uint32_t scanned = 0u; scanned < k_avbd_ring_slots; ++scanned) {
         uint32_t idx = (s_retire_head + scanned) % k_avbd_ring_slots;
@@ -596,6 +638,24 @@ bool physics_any_inflight(void) {
         }
     }
     return false;
+}
+
+uint64_t physics_channel_solved_bda(uint32_t channel_id, uint32_t *out_vert_count) {
+    if (out_vert_count != nullptr) {
+        *out_vert_count = 0u;
+    }
+    if (!s_slab_ready) {
+        return 0ull;
+    }
+    for (uint32_t i = 0u; i < k_max_frame_submits; ++i) {
+        if (s_live_channels[i].valid && s_live_channels[i].channel_id == channel_id) {
+            if (out_vert_count != nullptr) {
+                *out_vert_count = s_live_channels[i].vert_count;
+            }
+            return s_live_channels[i].verts_bda;
+        }
+    }
+    return 0ull;
 }
 
 bool physics_gpu_active(void) {

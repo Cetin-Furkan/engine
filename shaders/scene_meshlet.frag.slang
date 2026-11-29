@@ -4,6 +4,8 @@
 #include "scene_common.slang"
 #include "lighting.slang"
 #include "pbr_bindless.slang"
+#include "surface/curvature_bevel.slang"
+#include "surface/parallax_relief.slang"
 
 [[vk::binding(1, 0)]]
 Sampler2DShadow g_shadow_map;
@@ -16,6 +18,12 @@ Sampler2D g_ibl_brdf_lut;
 
 [[vk::binding(4, 0)]]
 Sampler2D g_gi_tex;
+
+[[vk::binding(5, 0)]]
+Sampler2D g_ssr_tex;
+
+[[vk::binding(6, 0)]]
+Sampler2D g_shadow_depth;
 
 [[vk::push_constant]] SceneDrawPush pc;
 
@@ -50,8 +58,10 @@ float4 main(MeshletPSIn pin, bool is_front : SV_IsFrontFace) : SV_Target0 {
     }
 
     PbrSurfaceFragment surf;
-    bool  is_pbr = (pin.v_pbr_mat_id != 0u && pc.pbr_mats_bda != 0ull);
-    float out_a  = 1.0;
+    bool  is_pbr     = (pin.v_pbr_mat_id != 0u && pc.pbr_mats_bda != 0ull);
+    bool  tier2_plus = lighting_env_is_tier2_plus(pc.view.materials);
+    float out_a      = 1.0;
+    float toksvig_v  = 0.0;
 
     if (!is_pbr) {
         surf.nrm          = view_nrm;
@@ -63,6 +73,7 @@ float4 main(MeshletPSIn pin, bool is_front : SV_IsFrontFace) : SV_Target0 {
         surf.rgh          = clamp(pin.v_roughness, 0.08, 0.98);
         surf.metallic     = 0.0;
         surf.occlusion    = 1.0;
+        surf.micro_shadow = 1.0;
         surf.ior          = 1.5;
         surf.clearcoat    = 0.0;
         surf.coat_rgh     = 0.06;
@@ -72,55 +83,82 @@ float4 main(MeshletPSIn pin, bool is_front : SV_IsFrontFace) : SV_Target0 {
         surf.sss_strength = 0.0;
         surf.unlit        = false;
     } else {
-        PbrMaterialGpu mat = ((PbrMaterialGpu *)pc.pbr_mats_bda)[pin.v_pbr_mat_id];
-        float2 uv = pbr_transform_uv(pin.v_uv, mat);
+        PbrMaterialGpu *mat = &((PbrMaterialGpu *)pc.pbr_mats_bda)[pin.v_pbr_mat_id];
+        uint   mflags = mat->flags;
+        float2 uv     = pbr_transform_uv(pin.v_uv, mat);
+        // Precompute screen-space gradients OUTSIDE dynamic POM loop for exact SampleGrad mip selection.
+        float2 dux   = ddx(uv);
+        float2 duy   = ddy(uv);
+        float3 dp_dx = ddx(pin.v_view_pos);
+        float3 dp_dy = ddy(pin.v_view_pos);
 
-        float4 base_col = mat.base_color_factor * pin.v_rgba;
-        if ((mat.flags & k_pbr_flag_has_base_tex) != 0u) {
-            base_col *= pbr_sample_tex(mat.tex_base, mat.samp_base, uv);
+        float3 geom_n  = normalize(view_nrm);
+        bool   has_tan = abs(pin.v_tan.w) > 0.5;
+        float  tsign   = pin.v_tan.w >= 0.0 ? 1.0 : -1.0;
+        if (!eff_front) {
+            tsign = -tsign;
         }
 
-        if ((mat.flags & k_pbr_flag_alpha_mask) != 0u && base_col.a < mat.alpha_cutoff) {
+        // Tier 2/3 Real Micro-Relief: Adaptive Steep POM + Binary Contact Refinement + Soft Sun Self-Shadowing!
+        float micro_shadow = 1.0;
+        float cavity_ao    = 1.0;
+        if (tier2_plus && (mflags & k_pbr_flag_has_pom) != 0u) {
+            float3 view_dir_v, sun_dir_v;
+            bool   is_cinema;
+            surface_view_and_sun_dirs(pc, pin.v_view_pos, view_dir_v, sun_dir_v, is_cinema);
+            SurfacePomResult pom = surface_eval_parallax_relief(
+                mat, uv, dux, duy, geom_n, pin.v_tan.xyz, tsign, has_tan,
+                dp_dx, dp_dy, view_dir_v, sun_dir_v, is_cinema);
+            uv           = pom.uv;
+            micro_shadow = pom.micro_shadow;
+            cavity_ao    = pom.cavity_ao;
+        }
+
+        float4 base_col = mat->base_color_factor * pin.v_rgba;
+        if ((mflags & k_pbr_flag_has_base_tex) != 0u) {
+            base_col *= pbr_sample_tex_grad(mat->tex_base, mat->samp_base, uv, dux, duy);
+        }
+
+        if ((mflags & k_pbr_flag_alpha_mask) != 0u && base_col.a < mat->alpha_cutoff) {
             discard;
         }
 
-        float metallic  = mat.metallic_factor;
-        float roughness = mat.roughness_factor;
-        if ((mat.flags & k_pbr_flag_has_mr_tex) != 0u) {
-            float4 mr = pbr_sample_tex(mat.tex_mr, mat.samp_mr, uv);
+        float metallic  = mat->metallic_factor;
+        float roughness = mat->roughness_factor;
+        if ((mflags & k_pbr_flag_has_mr_tex) != 0u) {
+            float4 mr = pbr_sample_tex_grad(mat->tex_mr, mat->samp_mr, uv, dux, duy);
             roughness *= mr.g;
             metallic  *= mr.b;
         }
 
-        float occlusion = 1.0;
-        if ((mat.flags & k_pbr_flag_has_occ) != 0u) {
-            float occ_s = pbr_sample_tex(mat.tex_occ, mat.samp_occ, uv).r;
-            occlusion   = lerp(1.0, occ_s, clamp(mat.occlusion_strength, 0.0, 1.0));
+        float occlusion = cavity_ao;
+        if ((mflags & k_pbr_flag_has_occ) != 0u) {
+            float occ_s = pbr_sample_tex_grad(mat->tex_occ, mat->samp_occ, uv, dux, duy).r;
+            occlusion  *= lerp(1.0, occ_s, clamp(mat->occlusion_strength, 0.0, 1.0));
         }
 
-        float3 emissive = mat.emissive_factor;
-        if ((mat.flags & k_pbr_flag_has_emi_tex) != 0u) {
-            emissive *= pbr_sample_tex(mat.tex_emissive, mat.samp_emissive, uv).rgb;
+        float3 emissive = mat->emissive_factor;
+        if ((mflags & k_pbr_flag_has_emi_tex) != 0u) {
+            emissive *= pbr_sample_tex_grad(mat->tex_emissive, mat->samp_emissive, uv, dux, duy).rgb;
         }
 
-        float3 shaded_nrm = normalize(view_nrm);
-        bool   has_tan    = abs(pin.v_tan.w) > 0.5;
-        float  tsign      = pin.v_tan.w >= 0.0 ? 1.0 : -1.0;
-        if (!eff_front) {
-            tsign = -tsign;
-        }
-        if ((mat.flags & k_pbr_flag_has_normal) != 0u) {
-            float2 ts_rg = pbr_sample_tex(mat.tex_normal, mat.samp_normal, uv).rg;
+        float3 shaded_nrm = geom_n;
+        if ((mflags & k_pbr_flag_has_normal) != 0u) {
+            float3 ts_rgb = pbr_sample_tex_grad(mat->tex_normal, mat->samp_normal, uv, dux, duy).rgb;
+            float  nscale = mat->normal_scale;
+            if (tier2_plus) {
+                toksvig_v = surface_toksvig_roughness_var(ts_rgb, nscale);
+            }
             shaded_nrm = pbr_perturb_normal(
-                shaded_nrm, pin.v_tan.xyz, tsign, has_tan, ts_rg, mat.normal_scale,
-                ddx(pin.v_view_pos), ddy(pin.v_view_pos), ddx(uv), ddy(uv));
+                shaded_nrm, pin.v_tan.xyz, tsign, has_tan, ts_rgb.rg, nscale,
+                dp_dx, dp_dy, dux, duy);
         }
 
         float  clearcoat, coat_rgh, aniso, aniso_rot;
         float3 sss_col;
         float  sss_str;
-        pbr_unpack_coat_aniso(mat.coat_aniso_packed, clearcoat, coat_rgh, aniso, aniso_rot);
-        pbr_unpack_sss(mat.sss_packed, sss_col, sss_str);
+        pbr_unpack_coat_aniso(mat->coat_aniso_packed, clearcoat, coat_rgh, aniso, aniso_rot);
+        pbr_unpack_sss(mat->sss_packed, sss_col, sss_str);
 
         surf.nrm          = shaded_nrm;
         surf.view_tan     = pin.v_tan.xyz;
@@ -128,23 +166,32 @@ float4 main(MeshletPSIn pin, bool is_front : SV_IsFrontFace) : SV_Target0 {
         surf.has_tan      = has_tan;
         surf.alb_lin      = base_col.rgb;
         surf.emi_lin      = emissive;
-        surf.rgh          = roughness;
+        surf.rgh          = sqrt(clamp(roughness * roughness + toksvig_v, 0.0012, 0.9801));
         surf.metallic     = metallic;
         surf.occlusion    = occlusion;
-        surf.ior          = mat.ior;
+        surf.micro_shadow = micro_shadow;
+        surf.ior          = mat->ior;
         surf.clearcoat    = clearcoat;
         surf.coat_rgh     = coat_rgh;
         surf.anisotropy   = aniso;
         surf.aniso_rot    = aniso_rot;
         surf.sss_color    = sss_col;
         surf.sss_strength = sss_str;
-        surf.unlit        = (mat.flags & k_pbr_flag_unlit) != 0u;
-        out_a             = ((mat.flags & k_pbr_flag_alpha_blend) != 0u) ? clamp(base_col.a, 0.0, 1.0) : 1.0;
+        surf.unlit        = (mflags & k_pbr_flag_unlit) != 0u;
+        out_a             = ((mflags & k_pbr_flag_alpha_blend) != 0u) ? clamp(base_col.a, 0.0, 1.0) : 1.0;
     }
 
-    // Single unified PBR+IBL+CSM+GI call site (eliminates 2x shader code duplication & GRF spill!)
+    // Tier 2/3 Kaplanyan-Hill Principal-Curvature Specular AA (silky bevel & silhouette highlights)
+    float3 dndx_n = ddx(surf.nrm);
+    float3 dndy_n = ddy(surf.nrm);
+    if (tier2_plus) {
+        surf.rgh      = surface_curvature_specular_aa(surf.rgh, dndx_n, dndy_n, 0.16);
+        surf.coat_rgh = surface_curvature_specular_aa(surf.coat_rgh, dndx_n, dndy_n, 0.10);
+    }
+
+    // Single unified 3-Tier PBR+IBL+CSM/PCSS+Contact+SSR+GI call site
     float3 col = shade_pbr_fused_ibl(
         surf, is_pbr, pin.sv_pos.xy, pin.v_view_pos.z, pc.view.materials,
-        g_shadow_map, g_ibl_env, g_ibl_brdf_lut, g_gi_tex, pin.v_cluster_id);
+        g_shadow_map, g_ibl_env, g_ibl_brdf_lut, g_gi_tex, g_ssr_tex, g_shadow_depth, pin.v_cluster_id);
     return float4(col, out_a);
 }

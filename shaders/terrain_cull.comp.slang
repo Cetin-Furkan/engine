@@ -1,6 +1,7 @@
 // Slang 2026 GPU-Driven Frustum + Elevation AABB Culling Compute Shader:
 // Evaluates active RelPtr2D quadtree leaves against the 3D camera frustum,
-// compacts visible leaf node indices into BDA memory, and emits VkDrawIndirectCommand
+// compacts visible leaf node indices via Vulkan 1.4 WavePrefixCountBits +
+// WavePrefixSum (zero lane-0 serial scans), and emits VkDrawIndirectCommand
 // records + draw_count for vkCmdDrawIndirectCount.
 
 #include "camera.slang"
@@ -22,11 +23,9 @@ struct CullPush {
 
 [[vk::push_constant]] CullPush pc;
 
-groupshared uint s_vis[192];
-groupshared uint s_node[192];
-groupshared uint s_verts[192];
-groupshared uint s_slot[192];
-groupshared uint s_total_vis;
+groupshared uint s_wave_cnt[8];
+groupshared uint s_wave_off[8];
+groupshared uint s_pass_total;
 
 bool tile_aabb_in_frustum(uint64_t dir_bda, bool is_v2, GpuMathQuadNodeGpu node, out uint out_tile_verts) {
     out_tile_verts = pc.tile_verts;
@@ -43,7 +42,6 @@ bool tile_aabb_in_frustum(uint64_t dir_bda, bool is_v2, GpuMathQuadNodeGpu node,
         min_elev_m -= 24.0;
         max_elev_m += 24.0;
     } else {
-        // Unpack Lilliput 64-bit unified tile header quantized min/max elevation (bits [9:0] and [19:10], 2m step)
         min_elev_m = float(node.header & 0x3FFu) * 2.0;
         max_elev_m = float((node.header >> 10u) & 0x3FFu) * 2.0;
         if (max_elev_m <= min_elev_m) {
@@ -85,8 +83,6 @@ bool tile_aabb_in_frustum(uint64_t dir_bda, bool is_v2, GpuMathQuadNodeGpu node,
         return false;
     }
 
-    // Distance-Adaptive CDLOD Screen-Space Vertex Decimation (+ 64 watertight skirt quads):
-    // Choose 64x64+64 (24,960v), 32x32+64 (6,528v), or 16x16+64 (1,920v) based on projected NDC span
     float2 ndc_span = ndc_max.xy - ndc_min.xy;
     float  px_span  = max(ndc_span.x * float(pc.width), ndc_span.y * float(pc.height)) * 0.5;
     if (px_span < 160.0) {
@@ -107,66 +103,67 @@ void main(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
-    uint count = min(pc.leaf_count, k_epack_v2_cut_cap);
-    bool is_v2 = dir_is_v2(pc.dir_bda);
+    uint  count     = min(pc.leaf_count, k_epack_v2_cut_cap);
+    bool  is_v2     = dir_is_v2(pc.dir_bda);
+    uint *words     = (uint *)pc.indirect_bda;
+    uint  lane_cnt  = max(WaveGetLaneCount(), 8u);
+    uint  wave_id   = lane / lane_cnt;
+    uint  num_waves = (64u + lane_cnt - 1u) / lane_cnt; // <= 8 (SIMD8)
+    uint  running   = 0u;
 
     [unroll]
     for (uint pass = 0u; pass < 3u; ++pass) {
         uint idx    = lane + pass * 64u;
-        uint vis    = 0u;
+        bool vis    = false;
         uint nidx   = 0u;
         uint tverts = pc.tile_verts;
 
         if (idx < count) {
             nidx = load_active_leaf_index(pc.dir_bda, idx);
             GpuMathQuadNodeGpu node = load_quad_node(pc.dir_bda, nidx);
-            vis = tile_aabb_in_frustum(pc.dir_bda, is_v2, node, tverts) ? 1u : 0u;
+            vis = tile_aabb_in_frustum(pc.dir_bda, is_v2, node, tverts);
         }
 
-        s_vis[idx]   = vis;
-        s_node[idx]  = nidx;
-        s_verts[idx] = tverts;
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    if (lane == 0u) {
-        uint accum = 0u;
-        for (uint j = 0u; j < count; ++j) {
-            s_slot[j] = accum;
-            accum += s_vis[j];
+        uint w_pfx = WavePrefixCountBits(vis);
+        uint w_tot = WaveActiveCountBits(vis);
+        if (WaveIsFirstLane()) {
+            s_wave_cnt[wave_id] = w_tot;
         }
-        s_total_vis = accum;
-    }
-    GroupMemoryBarrierWithGroupSync();
+        GroupMemoryBarrierWithGroupSync();
 
-    uint *words = (uint *)pc.indirect_bda;
+        if (wave_id == 0u) {
+            uint v = (lane < num_waves) ? s_wave_cnt[lane] : 0u;
+            uint p = WavePrefixSum(v);
+            if (lane < num_waves) {
+                s_wave_off[lane] = p;
+            }
+            uint sum_all = WaveActiveSum(v);
+            if (lane == 0u) {
+                s_pass_total = sum_all;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
 
-    [unroll]
-    for (uint pass = 0u; pass < 3u; ++pass) {
-        uint idx = lane + pass * 64u;
-        if (idx < count && s_vis[idx] != 0u) {
-            uint slot = s_slot[idx];
-            // visible_nodes[] starts at byte offset 32 (word 8)
-            words[8u + slot] = s_node[idx];
-            // cmds[] starts at byte offset 800 (word 200), 4 words (16B) per VkDrawIndirectCommand
+        if (vis) {
+            uint slot = running + s_wave_off[wave_id] + w_pfx;
+            words[8u + slot] = nidx;
             uint cmd_word = k_indirect_cmds_word + slot * 4u;
-            words[cmd_word + 0u] = s_verts[idx];
+            words[cmd_word + 0u] = tverts;
             words[cmd_word + 1u] = 1u;
             words[cmd_word + 2u] = 0u;
             words[cmd_word + 3u] = slot;
         }
+        running += s_pass_total;
+        GroupMemoryBarrierWithGroupSync();
     }
 
     if (lane == 0u) {
-        uint total_vis = s_total_vis;
-        // Header words 0..3: draw_count, culled_count, active_leaf_total, pad0
-        words[0u] = total_vis;
-        words[1u] = count - total_vis;
+        words[0u] = running;
+        words[1u] = count - running;
         words[2u] = count;
         words[3u] = 0u;
-        // Fallback single_cmd at byte offset 16 (words 4..7)
         words[4u] = pc.tile_verts;
-        words[5u] = total_vis;
+        words[5u] = running;
         words[6u] = 0u;
         words[7u] = 0u;
     }

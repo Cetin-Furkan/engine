@@ -164,10 +164,12 @@ void world_commit(void);
 // A static corner preview does not count. Clears that pending notice.
 bool world_consume_spin(void);
 
+struct Engine3DRuntime;
 struct RgGraph;
 
 // Prepare unified GPU scene culling / Hi-Z / VisBuf / Shadow / GI passes inside RgGraph before vkCmdBeginRendering.
-void world_prepare_draw(struct RgGraph *g, VkCommandBuffer cmd, uint32_t width, uint32_t height, bool live);
+void world_prepare_draw(struct Engine3DRuntime *rt, struct RgGraph *g, VkCommandBuffer cmd,
+                        uint32_t width, uint32_t height, bool live);
 
 // live draws the pose world_advance just computed. Otherwise the shown pose.
 void world_draw(VkCommandBuffer cmd, uint32_t width, uint32_t height, bool live);

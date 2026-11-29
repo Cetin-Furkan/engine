@@ -365,6 +365,7 @@ void scene_submit_instance_pbr(uint32_t mesh_id, const float world_m[12],
 [[nodiscard]] uint32_t scene_submit_deform_field(const SceneDeformNode *nodes,
                                                  uint32_t node_count,
                                                  float debug_heat);
+[[nodiscard]] uint64_t scene_deform_slot_bda(uint32_t deform_slot);
 [[nodiscard]] uint32_t scene_submit_skin_palette(const float bone_matrices[][12], uint32_t bone_count,
                                                  float max_joint_pad);
 void scene_submit_instance_pbr_deform(uint32_t mesh_id, const float world_m[12],

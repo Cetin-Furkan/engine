@@ -1,6 +1,7 @@
-// Physical Atmospheric Sky backdrop (Rayleigh + Mie + Ozone) matched to IblBake.
+// Physical Atmospheric Sky backdrop (Rayleigh + Mie + Ozone) matched to IblBake + Wide-Gamut Rec.2020 support.
 #include "camera.slang"
 #include "lighting_sky.slang"
+#include "brdf/color_space.slang"
 
 struct GameSkyPush {
     uint  width;
@@ -9,6 +10,8 @@ struct GameSkyPush {
     float persp;
     float qx, qy, qz, qw;
     float sun_x, sun_y, sun_z, turbidity;
+    uint  flags; // bit 0 = Rec.2020 wide-gamut working space active
+    uint  pad0, pad1, pad2;
 };
 
 [[vk::push_constant]]
@@ -29,5 +32,6 @@ float4 main(float4 frag_pos : SV_Position) : SV_Target0 {
 
     float3 sun = float3(pc.sun_x, pc.sun_y, pc.sun_z);
     float3 sky = lighting_eval_physical_sky(rd_w, sun, pc.turbidity, true);
+    sky        = brdf_to_working_space(sky, (pc.flags & 1u) != 0u);
     return float4(sky, 1.0);
 }

@@ -221,11 +221,59 @@ static void test_mirrored_small_scale_bounds_and_live_depth(void) {
           "Accept unpropagated subtree fitting within ECS_MAX_DEPTH");
 }
 
+static void test_renderable_soa_dirty_list_and_swap_remove(void) {
+    ecs_world_reset(&s_world);
+
+    EcsEntity e0 = ecs_spawn(&s_world, "Floor",  ECS_KIND_PROP,  ECS_COMP_NONE, 0);
+    EcsEntity e1 = ecs_spawn(&s_world, "Column", ECS_KIND_PROP,  ECS_COMP_NONE, 1);
+    EcsEntity e2 = ecs_spawn(&s_world, "Hero",   ECS_KIND_ACTOR, ECS_COMP_NONE, 2);
+
+    // Default spawned entity has ECS_INVALID_MESH
+    EcsRenderable r0 = {0};
+    CHECK(ecs_get_renderable(&s_world, e0, &r0) && r0.mesh_id == ECS_INVALID_MESH && r0.visible,
+          "Fresh entity defaults to invalid mesh and visible=true");
+
+    ecs_set_renderable(&s_world, e0, 10u, 1u, 0x08u);
+    ecs_set_renderable(&s_world, e1, 11u, 2u, 0x08u);
+    ecs_set_renderable(&s_world, e2, 12u, 3u, 0x48u);
+    ecs_set_render_skin_deform(&s_world, e2, 2u, 1u);
+    ecs_set_visible(&s_world, e1, false);
+    CHECK(ecs_set_parent(&s_world, e2, e1, false), "Parent Hero to Column");
+
+    // First propagation marks all 3 dirty in topological order
+    ecs_propagate_transforms(&s_world);
+    CHECK(ecs_dirty_count(&s_world) == 3u, "All 3 newly spawned entities reported in dirty_list");
+    const EcsEntity *dirty = ecs_dirty_entities(&s_world);
+    CHECK(dirty != nullptr, "dirty_entities non-null");
+
+    // Clean pass reports 0 dirty entities while preserving gpu_dirty[] until GPU consumer clears it
+    ecs_propagate_transforms(&s_world);
+    CHECK(ecs_dirty_count(&s_world) == 0u, "Clean propagation reports 0 dirty entities");
+    CHECK(s_world.gpu_dirty[ecs_dense_index(&s_world, e2)] == 1u,
+          "gpu_dirty stays latched across redundant propagate calls");
+
+    // Moving parent cascades into dirty_list for parent + child only (not sibling e0)
+    ecs_set_local_pos(&s_world, e1, 25.0f, 0.0f, 0.0f);
+    ecs_propagate_transforms(&s_world);
+    CHECK(ecs_dirty_count(&s_world) == 2u, "Only moved parent and child enter dirty_list");
+    CHECK(dirty[0] == e1 && dirty[1] == e2, "dirty_list preserves topological parent->child order");
+
+    // Destroy middle entity e1 -> O(1) swap-remove moves e2 into dense slot 1, keeping all renderable fields intact!
+    ecs_destroy(&s_world, e1);
+    EcsRenderable r2 = {0};
+    CHECK(ecs_get_renderable(&s_world, e2, &r2), "Read swapped tail entity renderable");
+    CHECK(r2.mesh_id == 12u && r2.pbr_mat_id == 3u && r2.flags == 0x48u &&
+          r2.deform_slot == 2u && r2.skin_slot == 1u && r2.visible,
+          "Swap-remove preserves full renderable SoA + skin/deform slots");
+    CHECK(s_world.gpu_full_resync, "Destroy flags gpu_full_resync");
+}
+
 int main(void) {
     test_generational_handles_and_soa_swap_remove();
     test_deep_hierarchy_and_dirty_caching();
     test_nonuniform_cofactor_normals_and_world_setter();
     test_mirrored_small_scale_bounds_and_live_depth();
+    test_renderable_soa_dirty_list_and_swap_remove();
 
     if (s_failures != 0) {
         fprintf(stderr, "[test_ecs] %d check(s) failed!\n", s_failures);

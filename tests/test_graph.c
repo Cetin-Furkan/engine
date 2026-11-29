@@ -182,11 +182,162 @@ static void test_same_stage_distinct_access_visibility_and_war(void) {
     rg_abort_frame(1u);
 }
 
+static void test_v2_usages_local_read_and_layers(void) {
+    RgGraph g = {0};
+    rg_begin_frame(&g, 0u);
+
+    // 1. Multi-layer array import (e.g. 4-cascade CSM)
+    RgResHandle csm = rg_import_image_layers(&g, "CsmArray", (VkImage)(uintptr_t)0x5001,
+                                             VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u, 1u, 4u,
+                                             VK_IMAGE_LAYOUT_UNDEFINED, nullptr, false);
+    RgAccess ac0[] = { { csm, RG_USE_DEPTH_WRITE } };
+    RgAccess ac1[] = { { csm, RG_USE_DEPTH_RW } };
+    rg_add_pass(&g, "CsmClear", RG_PASS_SHADOW, ac0, 1u, dummy_pass, nullptr);
+    rg_add_pass(&g, "CsmAugment", RG_PASS_SHADOW, ac1, 1u, dummy_pass, nullptr);
+
+    RgBarrierBatch bc0 = {0}, bc1 = {0};
+    rg_plan_pass_barriers(&g, 0u, &bc0);
+    CHECK(bc0.image_count == 1u, "CSM initial depth write emits 1 barrier");
+    CHECK(bc0.image_barriers[0].subresourceRange.baseArrayLayer == 1u &&
+          bc0.image_barriers[0].subresourceRange.layerCount == 4u,
+          "rg_import_image_layers preserves baseArrayLayer=1 and layerCount=4");
+
+    rg_plan_pass_barriers(&g, 1u, &bc1);
+    CHECK(bc1.image_count == 1u, "RG_USE_DEPTH_RW after DEPTH_WRITE emits WAW/RAW barrier");
+    CHECK(bc1.image_barriers[0].oldLayout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+          "RG_USE_DEPTH_RW preserves existing depth layout (never discards to UNDEFINED)");
+    CHECK((bc1.image_barriers[0].dstAccessMask & VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT) != 0u &&
+          (bc1.image_barriers[0].dstAccessMask & VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT) != 0u,
+          "RG_USE_DEPTH_RW covers depth read + write");
+
+    // 2. Vulkan 1.4 Dynamic Rendering Local Read (FB-only sets BY_REGION_BIT; mixed compute clears it)
+    RgResHandle gbuf = rg_import_image(&g, "LocalGbuf", (VkImage)(uintptr_t)0x5002,
+                                       VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u,
+                                       VK_IMAGE_LAYOUT_UNDEFINED, nullptr, false);
+    RgResHandle xbuf = rg_import_image(&g, "XferImg", (VkImage)(uintptr_t)0x5003,
+                                       VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u,
+                                       VK_IMAGE_LAYOUT_UNDEFINED, nullptr, false);
+    RgResHandle ind_bda = rg_import_buffer(&g, "IndirectBuf", VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE);
+
+    RgAccess ag0[] = { { gbuf, RG_USE_COLOR_WRITE }, { ind_bda, RG_USE_COMPUTE_WRITE } };
+    RgAccess ag1[] = { { gbuf, RG_USE_LOCAL_READ } };
+    RgAccess ag2[] = { { gbuf, RG_USE_LOCAL_READ }, { xbuf, RG_USE_TRANSFER_DST }, { ind_bda, RG_USE_INDIRECT_READ } };
+    RgAccess ag3[] = { { xbuf, RG_USE_TRANSFER_SRC } };
+    rg_add_pass(&g, "GbufWrite",  RG_PASS_SCENE,    ag0, 2u, dummy_pass, nullptr);
+    rg_add_pass(&g, "LocalShade", RG_PASS_POST,     ag1, 1u, dummy_pass, nullptr);
+    rg_add_pass(&g, "MixedPass",  RG_PASS_TRANSFER, ag2, 3u, dummy_pass, nullptr);
+    rg_add_pass(&g, "BlitSrc",    RG_PASS_TRANSFER, ag3, 1u, dummy_pass, nullptr);
+
+    RgBarrierBatch bg0 = {0}, bg1 = {0}, bg2 = {0}, bg3 = {0};
+    rg_plan_pass_barriers(&g, 2u, &bg0);
+    rg_plan_pass_barriers(&g, 3u, &bg1);
+    CHECK(bg1.image_count == 1u, "LocalShade transitions COLOR -> RENDERING_LOCAL_READ");
+    CHECK(bg1.image_barriers[0].newLayout == VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ,
+          "RG_USE_LOCAL_READ uses VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ");
+    CHECK(bg1.image_barriers[0].dstStageMask == VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT &&
+          bg1.image_barriers[0].dstAccessMask == VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT,
+          "RG_USE_LOCAL_READ targets FRAGMENT_SHADER / INPUT_ATTACHMENT_READ");
+    CHECK((bg1.dependency_flags & VK_DEPENDENCY_BY_REGION_BIT) != 0u,
+          "Pure framebuffer-space LocalRead barrier sets VK_DEPENDENCY_BY_REGION_BIT");
+
+    rg_plan_pass_barriers(&g, 4u, &bg2);
+    CHECK(bg2.dependency_flags == 0u,
+          "Batch mixing TRANSFER / DRAW_INDIRECT with FB never sets illegal BY_REGION_BIT");
+    CHECK(bg2.image_count == 1u &&
+          bg2.image_barriers[0].newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+          "RG_USE_TRANSFER_DST targets TRANSFER_DST_OPTIMAL");
+    CHECK(bg2.has_mem_barrier &&
+          (bg2.mem_barrier.dstStageMask & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) != 0u &&
+          (bg2.mem_barrier.dstAccessMask & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT) != 0u,
+          "RG_USE_INDIRECT_READ targets DRAW_INDIRECT / INDIRECT_COMMAND_READ");
+
+    rg_plan_pass_barriers(&g, 5u, &bg3);
+    CHECK(bg3.image_count == 1u &&
+          bg3.image_barriers[0].oldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
+          bg3.image_barriers[0].newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+          "RG_USE_TRANSFER_SRC transitions TRANSFER_DST -> TRANSFER_SRC");
+}
+
+static void test_v2_stage_exact_mem_barriers_and_wave_coalescing(void) {
+    RgGraph g = {0};
+    rg_begin_frame(&g, 0u);
+
+    // 1. Stage-exact memory barrier splitting (no cross-stage over-sync)
+    RgResHandle buf_a = rg_import_buffer(&g, "CompBuf", VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE);
+    RgResHandle buf_b = rg_import_buffer(&g, "XferBuf", VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE);
+    RgAccess p0[] = { { buf_a, RG_USE_COMPUTE_WRITE }, { buf_b, RG_USE_TRANSFER_DST } };
+    RgAccess p1[] = { { buf_a, RG_USE_INDIRECT_READ }, { buf_b, RG_USE_COMPUTE_READ } };
+    rg_add_pass(&g, "Producers", RG_PASS_COMPUTE, p0, 2u, dummy_pass, nullptr);
+    rg_add_pass(&g, "Consumers", RG_PASS_COMPUTE, p1, 2u, dummy_pass, nullptr);
+
+    RgBarrierBatch b0 = {0}, b1 = {0};
+    rg_plan_pass_barriers(&g, 0u, &b0);
+    rg_plan_pass_barriers(&g, 1u, &b1);
+    CHECK(b1.has_mem_barrier && b1.mem_count == 2u,
+          "Two distinct (srcStage, dstStage) buffer hazards emit 2 stage-exact mem_barriers");
+    CHECK(b1.mem_barriers[0].srcStageMask == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT &&
+          b1.mem_barriers[0].dstStageMask == VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+          "Slot 0 is exact COMPUTE -> DRAW_INDIRECT");
+    CHECK(b1.mem_barriers[1].srcStageMask == VK_PIPELINE_STAGE_2_TRANSFER_BIT &&
+          b1.mem_barriers[1].dstStageMask == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+          "Slot 1 is exact TRANSFER -> COMPUTE");
+
+    // 2. Wave barrier hoisting/coalescing across independent passes (e.g. HdrMipFeed + BloomDown)
+    RgGraph wg = {0};
+    rg_begin_frame(&wg, 0u);
+    RgResHandle hdr   = rg_import_image(&wg, "HDR",   (VkImage)(uintptr_t)0x6001,
+                                        VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u,
+                                        VK_IMAGE_LAYOUT_UNDEFINED, nullptr, false);
+    RgResHandle mip   = rg_import_image(&wg, "Mip",   (VkImage)(uintptr_t)0x6002,
+                                        VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u,
+                                        VK_IMAGE_LAYOUT_UNDEFINED, nullptr, false);
+    RgResHandle bloom = rg_import_image(&wg, "Bloom", (VkImage)(uintptr_t)0x6003,
+                                        VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u,
+                                        VK_IMAGE_LAYOUT_UNDEFINED, nullptr, false);
+    RgResHandle swap  = rg_import_image(&wg, "Swap",  (VkImage)(uintptr_t)0x6004,
+                                        VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u,
+                                        VK_IMAGE_LAYOUT_UNDEFINED, nullptr, false);
+
+    RgAccess w0[] = { { hdr, RG_USE_COLOR_WRITE } };
+    RgAccess w1[] = { { hdr, RG_USE_COMPUTE_SAMPLED }, { mip,   RG_USE_COMPUTE_WRITE } };
+    RgAccess w2[] = { { hdr, RG_USE_COMPUTE_SAMPLED }, { bloom, RG_USE_COMPUTE_WRITE } };
+    RgAccess w3[] = { { mip, RG_USE_FRAG_SAMPLED }, { bloom, RG_USE_FRAG_SAMPLED }, { swap, RG_USE_COLOR_WRITE } };
+    RgAccess w5[] = { { swap, RG_USE_FRAG_SAMPLED } };
+
+    rg_add_pass(&wg, "Scene",      RG_PASS_SCENE,   w0, 1u, dummy_pass, nullptr);
+    rg_add_pass(&wg, "HdrMipFeed", RG_PASS_POST,    w1, 2u, dummy_pass, nullptr);
+    rg_add_pass(&wg, "BloomDown",  RG_PASS_POST,    w2, 2u, dummy_pass, nullptr);
+    rg_add_pass(&wg, "Tonemap",    RG_PASS_POST,    w3, 3u, dummy_pass, nullptr);
+    rg_add_pass(&wg, "Opaque",     RG_PASS_COMPUTE, nullptr, 0u, dummy_pass, nullptr);
+    rg_add_pass(&wg, "PostOpaque", RG_PASS_POST,    w5, 1u, dummy_pass, nullptr);
+
+    RgBarrierBatch wb = {0};
+    uint32_t len0 = rg_plan_wave_barriers(&wg, 0u, &wb);
+    CHECK(len0 == 1u, "Wave 0 stops before RAW consumer HdrMipFeed");
+
+    uint32_t len1 = rg_plan_wave_barriers(&wg, 1u, &wb);
+    CHECK(len1 == 2u, "Wave 1 coalesces independent HdrMipFeed + BloomDown into single wave");
+    // 1 barrier for HDR (RAW COLOR->COMPUTE, RAR shared!) + 1 for Mip + 1 for Bloom = 3 total!
+    CHECK(wb.image_count == 3u, "Coalesced wave emits 3 image barriers in 1 vkCmdPipelineBarrier2");
+
+    uint32_t len3 = rg_plan_wave_barriers(&wg, 3u, &wb);
+    CHECK(len3 == 1u, "Wave 3 stops before opaque pass (access_count == 0)");
+    CHECK(wb.image_count == 3u, "Tonemap transitions Mip + Bloom + Swap in one batch");
+
+    uint32_t len4 = rg_plan_wave_barriers(&wg, 4u, &wb);
+    CHECK(len4 == 1u, "Opaque pass executes in its own wave (never hoists past)");
+
+    uint32_t len5 = rg_plan_wave_barriers(&wg, 5u, &wb);
+    CHECK(len5 == 1u && wb.image_count == 1u, "Post-opaque pass still transitions Swap cleanly");
+}
+
 int main(void) {
     test_shadow_rar_merge_and_war();
     test_skipped_producer_undefined_safety();
     test_unified_image_layouts();
     test_same_stage_distinct_access_visibility_and_war();
+    test_v2_usages_local_read_and_layers();
+    test_v2_stage_exact_mem_barriers_and_wave_coalescing();
 
     if (s_failures != 0) {
         fprintf(stderr, "[test_graph] %d check(s) failed!\n", s_failures);

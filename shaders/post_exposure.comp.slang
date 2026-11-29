@@ -22,6 +22,8 @@ struct PostExposurePush {
 [[vk::push_constant]] PostExposurePush pc;
 
 groupshared uint  s_wave_tot[32];
+groupshared uint  s_wave_off[32];
+groupshared uint  s_hist_total;
 groupshared float s_wave_log[32];
 groupshared float s_wave_cnt[32];
 
@@ -46,22 +48,32 @@ void main(uint3 gtid : SV_GroupThreadID) {
     // Bin 0 holds near-black pixels; keep it separate so dark voids don't crush exposure
     uint nz_cnt = (tid == 0u) ? 0u : cnt;
 
-    // Stage 1: Exact 256-bin inclusive CDF via Vulkan 1.4 WavePrefixSum (1 barrier, zero RMW loops)
+    // Stage 1: Exact 256-bin inclusive CDF via wave-0 WavePrefixSum (zero per-lane serial loops)
     uint local_inc = WavePrefixSum(nz_cnt) + nz_cnt;
     if (lane == wave_sz - 1u && wave_id < 32u) {
         s_wave_tot[wave_id] = local_inc;
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint wave_base = 0u;
-    uint total     = 0u;
-    for (uint w = 0u; w < wave_cnt; ++w) {
-        uint wt = s_wave_tot[w];
-        if (w < wave_id) {
-            wave_base += wt;
+    if (wave_id == 0u) {
+        uint carry = 0u;
+        for (uint off = 0u; off < wave_cnt; off += wave_sz) {
+            uint w  = off + tid;
+            uint v  = (w < wave_cnt) ? s_wave_tot[w] : 0u;
+            uint p  = WavePrefixSum(v);
+            if (w < wave_cnt) {
+                s_wave_off[w] = carry + p;
+            }
+            carry += WaveActiveSum(v);
         }
-        total += wt;
+        if (tid == 0u) {
+            s_hist_total = carry;
+        }
     }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint wave_base = s_wave_off[wave_id];
+    uint total     = s_hist_total;
 
     uint  bin_hi = wave_base + local_inc;
     uint  bin_lo = bin_hi - nz_cnt;

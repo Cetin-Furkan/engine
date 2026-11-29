@@ -1,6 +1,7 @@
 #ifndef ENGINE_LIGHTING_H
 #define ENGINE_LIGHTING_H
 
+#include "lighting/tier.h"
 #include "vulkan/types.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -45,6 +46,11 @@ enum : uint32_t {
     K_LIGHTING_DEBUG_SHIFT       = 4u,
     K_LIGHTING_DEBUG_MASK        = 0xFu << 4u,
     K_LIGHTING_FLAG_HAS_GI_TEX   = 1u << 8,
+    K_LIGHTING_TIER_SHIFT        = 9u,
+    K_LIGHTING_TIER_MASK         = 0x3u << 9u,
+    K_LIGHTING_FLAG_WIDE_GAMUT   = 1u << 11,
+    K_LIGHTING_FLAG_HAS_SSR_TEX  = 1u << 12,
+    K_LIGHTING_FLAG_HAS_PREV_HDR = 1u << 13,
 };
 
 typedef enum LightingDebugView : uint32_t {
@@ -110,12 +116,16 @@ typedef struct LightingExtBlock {
     float             sky_sun_elev_rad;   // Live sun elevation (radians)
     float             sky_sun_azim_rad;   // Live sun azimuth (radians)
     uint32_t          ext_magic;          // K_LIGHTING_EXT_MAGIC ("LEX1")
-    uint32_t          pad[21];
+    uint32_t          gi_tile_max;        // Max 8x8 GI/SSR tiles (tile_w * tile_h)
+    uint64_t          gi_tiles_bda;       // BDA of LightingTileMeta + active GI/SSR tile lists in gi_slab
+    float             ssr_rgh_thresh;     // Roughness cutoff for SSR active-tile compaction
+    uint32_t          pad[17];
 } LightingExtBlock;
 
 static_assert(sizeof(LightingExtBlock) == 512u, "LightingExtBlock must be 512 bytes");
 static_assert(offsetof(LightingExtBlock, ibl_sh_bda) == 368u, "ibl_sh_bda offset == 368");
 static_assert(offsetof(LightingExtBlock, light_count) == 392u, "light_count offset == 392");
+static_assert(offsetof(LightingExtBlock, gi_tiles_bda) == 432u, "gi_tiles_bda offset == 432");
 static_assert(K_LIGHTING_EXT_OFFSET + sizeof(LightingExtBlock) == K_LIGHTING_LIGHTS_OFFSET,
               "LightingExtBlock meets K_LIGHTING_LIGHTS_OFFSET");
 static_assert(K_LIGHTING_LIGHTS_OFFSET + K_LIGHTING_MAX_LIGHTS * sizeof(LightingLightGpu) == K_LIGHTING_ENV_ALLOC_STRIDE,
@@ -293,19 +303,22 @@ typedef struct LightingSsilvbSliceResult {
 } LightingSsilvbSliceResult;
 
 typedef struct LightingBenchStats {
-    bool     gi_enabled;
-    bool     ibl_ready;
-    uint32_t oracle_mode;
-    uint32_t gi_width;
-    uint32_t gi_height;
-    uint32_t hrc_probes_c0;
-    uint32_t hrc_total_rays;
-    uint32_t ssilvb_slices;
-    uint32_t ssilvb_steps;
-    uint32_t active_proxies;
-    uint32_t active_lights;
-    uint32_t csm_cascades;
-    uint64_t bda_bytes;
+    bool               gi_enabled;
+    bool               ibl_ready;
+    bool               ssr_active;
+    LightingRenderTier active_tier;
+    uint32_t           oracle_mode;
+    uint32_t           gi_width;
+    uint32_t           gi_height;
+    uint32_t           hrc_probes_c0;
+    uint32_t           hrc_total_rays;
+    uint32_t           ssilvb_slices;
+    uint32_t           ssilvb_steps;
+    uint32_t           active_proxies;
+    uint32_t           active_lights;
+    uint32_t           csm_cascades;
+    uint64_t           bda_bytes;
+    uint64_t           ssr_vram_bytes;
 } LightingBenchStats;
 
 // ----------------------------------------------------------------------------
@@ -433,19 +446,26 @@ void lighting_get_sun_angles(float *out_elev_rad, float *out_azim_rad);
 void lighting_adjust_sun_angles(float d_elev_deg, float d_azim_deg);
 void lighting_cycle_sky_preset(void);
 
-// Vulkan 1.4 4-Cascade Shadow Atlas + Octahedral IBL + BRDF LUT + Hardware-Tiled GI Texture (Set 0, bindings 1..4)
+// Vulkan 1.4 4-Cascade Shadow Atlas + Octahedral IBL + BRDF LUT + GI + SSR + Raw Depth PCSS (Set 0, bindings 1..6)
 [[nodiscard]] VkDescriptorSetLayout lighting_shadow_set_layout(void);
 void lighting_bind_shadow(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkPipelineLayout layout);
 void lighting_shadow_get_descriptor(VkImageView *out_view, VkSampler *out_sampler, VkImageLayout *out_layout);
+void lighting_shadow_get_raw_descriptor(VkImageView *out_view, VkSampler *out_sampler, VkImageLayout *out_layout);
 void lighting_get_ibl_descriptors(VkImageView *out_env_view, VkSampler *out_env_sampler, VkImageLayout *out_env_layout,
                                   VkImageView *out_lut_view, VkSampler *out_lut_sampler, VkImageLayout *out_lut_layout);
 void lighting_get_gi_descriptor(VkImageView *out_view, VkSampler *out_sampler, VkImageLayout *out_layout);
+void lighting_get_ssr_descriptor(VkImageView *out_view, VkSampler *out_sampler, VkImageLayout *out_layout);
+[[nodiscard]] bool lighting_prepare_csm_plan(float out_clip_vps[K_LIGHTING_CSM_CASCADES][16],
+                                             float out_sun_dir[3],
+                                             uint32_t *out_cascade_count);
 [[nodiscard]] bool lighting_shadow_begin_atlas(VkCommandBuffer cmd, uint32_t *out_cascade_count);
 bool lighting_shadow_bind_cascade(VkCommandBuffer cmd, uint32_t cascade_idx, float out_light_clip_vp[16]);
 void lighting_shadow_end(VkCommandBuffer cmd);
 
 struct RgGraph;
 void lighting_prepare(struct RgGraph *g, uint32_t width, uint32_t height);
+void lighting_capture_prev_hdr(struct RgGraph *g, uint32_t hdr_res, VkImageView hdr_view,
+                               uint32_t width, uint32_t height, bool hdr_active);
 
 bool lighting_toggle_gi(void);
 void lighting_get_stats(LightingBenchStats *out_stats);

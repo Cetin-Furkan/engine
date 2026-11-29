@@ -1,6 +1,7 @@
 #include "world/world_int.h"
 #include "gltf/gltf.h"
 #include "lighting/lighting.h"
+#include "scene/geom.h"
 #include "scene/scene.h"
 #include "texture/texture.h"
 #include <math.h>
@@ -188,6 +189,22 @@ static void model_prepare_scene(const WorldObj *o, bool live) {
                 skin_slot = scene_submit_skin_palette(bone_m, jcnt, jpad);
             }
         }
+    }
+
+    if (n->prim_count == 1u) {
+        const ModelPrimSlot *ps = &s_prims[n->first_prim];
+        if (ps->scene_mesh_id == K_SCENE_INVALID_MESH) {
+            ecs_set_visible(ecs, o->entity, false);
+            return;
+        }
+        uint32_t rflags = (ps->has_skin && skin_slot != 0u)
+            ? (ps->inst_flags | SCENE_INST_FLAG_SKINNED)
+            : ps->inst_flags;
+        ecs_set_renderable(ecs, o->entity, ps->scene_mesh_id, ps->pbr_mat_id, rflags);
+        ecs_set_render_skin_deform(ecs, o->entity, 0u,
+                                   (ps->has_skin && skin_slot != 0u) ? skin_slot : 0u);
+        ecs_set_visible(ecs, o->entity, true);
+        return;
     }
 
     for (uint32_t i = 0u; i < n->prim_count; ++i) {
@@ -500,7 +517,7 @@ bool model_kind_spawn(const char *path, Coord at, float scale, bool auto_fit) {
         mat_flags[m] = ifl;
     }
 
-    // 3. Register every glTF primitive in the unified 32B/vert BDA meshlet slab
+    // 3. Register every glTF primitive with automatic Level 2+ crease beveling & PN curvature smoothing
     uint32_t *prim_mesh_ids = calloc(asset.prim_count, sizeof(uint32_t));
     if (prim_mesh_ids == nullptr) {
         free(tex_srgb); free(tex_lin); free(mat_ids); free(mat_flags);
@@ -510,15 +527,67 @@ bool model_kind_spawn(const char *path, Coord at, float scale, bool auto_fit) {
     uint32_t total_tris = 0u;
     for (uint32_t p = 0u; p < asset.prim_count; ++p) {
         const GltfPrimitive *pr = &asset.prims[p];
-        if (pr->has_skin && pr->skin_packed != nullptr) {
-            prim_mesh_ids[p] = scene_register_mesh_skinned_pbr(pr->corners, pr->skin_packed,
-                                                               pr->corner_count,
-                                                               pr->has_uvs, pr->has_tangents);
-        } else {
-            prim_mesh_ids[p] = scene_register_mesh_pbr(pr->corners, pr->corner_count,
-                                                       pr->has_uvs, pr->has_tangents);
+        const uint32_t in_tris  = pr->corner_count / 3u;
+        const bool     skinned  = pr->has_skin && pr->skin_packed != nullptr;
+
+        SceneGeomMesh bev = {0};
+        SceneGeomMesh ref = {0};
+        const ScenePbrCorner *cur_c = pr->corners;
+        const uint32_t       *cur_s = skinned ? pr->skin_packed : nullptr;
+        uint32_t              cur_n = pr->corner_count;
+        bool                  cur_t = pr->has_tangents;
+
+        // 3a. Physically chamfer sharp >48 deg manifold creases on rigid imported meshes
+        if (!skinned && in_tris >= 4u && in_tris <= 12000u) {
+            uint32_t bev_edges = 0u;
+            const SceneCreaseBevelSpec cspec = {
+                .crease_angle_deg  = 48.0f,
+                .bevel_width       = 0.0f,
+                .bevel_ratio       = 0.016f,
+                .segments          = 2u,
+                .normal_area_power = 2.0f,
+            };
+            if (scene_geom_bevel_creases(cur_c, cur_n, &cspec, &bev, &bev_edges) == 0 &&
+                bev_edges > 0u && bev.corners != nullptr && bev.corner_count >= 3u) {
+                cur_c = bev.corners;
+                cur_n = bev.corner_count;
+                cur_t = true;
+            } else {
+                scene_geom_free(&bev);
+            }
         }
-        total_tris += pr->corner_count / 3u;
+
+        // 3b. Curvature-adaptive Red-Green PN-Triangle smoothing for curved low/mid-poly primitives
+        if ((cur_n / 3u) >= 8u && (cur_n / 3u) <= (skinned ? 16000u : 6000u)) {
+            const SceneSmoothSpec sspec = {
+                .crease_angle_deg   = 50.0f,
+                .min_curve_deg      = 8.5f,
+                .min_edge_len       = 0.0f,
+                .curvature_strength = 0.88f,
+                .iterations         = 1u,
+                .max_output_tris    = 36000u,
+                .recompute_normals  = !pr->has_tangents,
+                .normal_area_power  = skinned ? 1.0f : 1.5f,
+            };
+            if (scene_geom_refine_pn_smooth(cur_c, cur_s, cur_n, &sspec, &ref) == 0 &&
+                ref.corners != nullptr && ref.corner_count >= 3u) {
+                cur_c = ref.corners;
+                cur_s = ref.skin_packed;
+                cur_n = ref.corner_count;
+                cur_t = true;
+            } else {
+                scene_geom_free(&ref);
+            }
+        }
+
+        if (skinned && cur_s != nullptr) {
+            prim_mesh_ids[p] = scene_register_mesh_skinned_pbr(cur_c, cur_s, cur_n, pr->has_uvs, cur_t);
+        } else {
+            prim_mesh_ids[p] = scene_register_mesh_pbr(cur_c, cur_n, pr->has_uvs, cur_t);
+        }
+        total_tris += cur_n / 3u;
+        scene_geom_free(&ref);
+        scene_geom_free(&bev);
     }
 
     // 4. Compute studio auto-fit / grounding transform (exact glTF Y-up -> Engine Z-up root)

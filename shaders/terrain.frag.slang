@@ -310,11 +310,8 @@ float4 main(FSInput input) : SV_Target0 {
     float3 bounce_fill = float3(0.32, 0.28, 0.22) * (0.14 * saturate(1.0 - world_nrm.z));
 
     float  gi_ao       = 1.0;
-    float3 gi_bent     = normalize(input.view_nrm);
     float3 gi_ind_rgb  = float3(0.0);
-    float3 vnrm_cur    = normalize(view_rotate(pc.view.q, world_nrm));
-    if (lighting_sample_gi(pc.view.materials, input.sv_pos.xy, input.elev_span.z, vnrm_cur,
-                           gi_ao, gi_bent, gi_ind_rgb)) {
+    if (lighting_sample_gi_fast(pc.view.materials, input.sv_pos.xy, gi_ao, gi_ind_rgb)) {
         ao          *= lerp(0.52, 1.0, gi_ao);
         bounce_fill  = bounce_fill * 0.35 + gi_ind_rgb * 0.85;
     }
@@ -431,5 +428,5 @@ float4 main(FSInput input) : SV_Target0 {
         lit_color = lerp(lit_color, float3(1.00, 0.86, 0.18), ov_corner_mask * 0.95);
     }
 
-    return float4(max(lit_color, float3(0.0)), 1.0);
+    return float4(lighting_to_working_space_bda(pc.view.materials, max(lit_color, float3(0.0))), 1.0);
 }

@@ -30,13 +30,13 @@ uint main(VisPSIn pin, bool is_front : SV_IsFrontFace) : SV_Target0 {
 
     if ((pin.v_inst_flags & k_scene_flag_alpha_mask) != 0u &&
         pin.v_pbr_mat_id != 0u && pc.pbr_mats_bda != 0ull) {
-        PbrMaterialGpu mat = ((PbrMaterialGpu *)pc.pbr_mats_bda)[pin.v_pbr_mat_id];
-        float alpha = mat.base_color_factor.a * pin.v_alpha;
-        if ((mat.flags & k_pbr_flag_has_base_tex) != 0u) {
+        PbrMaterialGpu *mat = &((PbrMaterialGpu *)pc.pbr_mats_bda)[pin.v_pbr_mat_id];
+        float alpha = mat->base_color_factor.a * pin.v_alpha;
+        if ((mat->flags & k_pbr_flag_has_base_tex) != 0u) {
             float2 uv = pbr_transform_uv(pin.v_uv, mat);
-            alpha *= pbr_sample_tex(mat.tex_base, mat.samp_base, uv).a;
+            alpha *= pbr_sample_tex(mat->tex_base, mat->samp_base, uv).a;
         }
-        if (alpha < mat.alpha_cutoff) {
+        if (alpha < mat->alpha_cutoff) {
             discard;
         }
     }

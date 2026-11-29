@@ -2,6 +2,7 @@
 #include "world/kind/human_stream.h"
 #include "world/kind/soft_human.h"
 #include "backend/backend.h"
+#include "engine/runtime3d.h"
 #include "frame/camera.h"
 #include "frame/gimbal.h"
 #include "frame/hud.h"
@@ -522,7 +523,8 @@ static void exec_world_shadow_map(VkCommandBuffer cmd, void *user) {
     }
 }
 
-void world_prepare_draw(RgGraph *g, VkCommandBuffer cmd, uint32_t width, uint32_t height, bool live) {
+void world_prepare_draw(Engine3DRuntime *rt, RgGraph *g, VkCommandBuffer cmd,
+                        uint32_t width, uint32_t height, bool live) {
     if (g == nullptr || world_selected_id() == 0u) {
         return;
     }
@@ -574,6 +576,7 @@ void world_prepare_draw(RgGraph *g, VkCommandBuffer cmd, uint32_t width, uint32_
     table_sync_ecs(live);
     human_stream_begin_frame(width, height, &sv);
     table_prepare_scene(live);
+    (void)engine_3d_sync_ecs(rt, world_ecs(), true);
 
     s_prep_ctx = (WorldPrepCtx){ .width = width, .height = height, .live = live };
     rg_add_pass(g, "SceneCull", RG_PASS_COMPUTE, nullptr, 0u, exec_world_scene_cull, &s_prep_ctx);

@@ -1,20 +1,12 @@
 #include "scene_gpu_int.h"
+#include "gpu/exec.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 bool scene_point_retired(uint64_t point) {
-    if (point == 0u) {
-        return true;
-    }
-    if (g_scene.vk == nullptr || g_scene.vk->device == VK_NULL_HANDLE ||
-        g_scene.upload_sem == VK_NULL_HANDLE) {
-        return false;
-    }
-    uint64_t done = 0u;
-    return vkGetSemaphoreCounterValue(g_scene.vk->device, g_scene.upload_sem, &done) == VK_SUCCESS &&
-           done >= point;
+    return vulkan_timeline_retired(g_scene.vk, g_scene.upload_sem, point);
 }
 
 void scene_uploads_reap(VulkanContext *dev_vk, bool force_all) {
@@ -511,6 +503,7 @@ int scene_update_mesh(uint32_t mesh_id, const SceneCorner *corners,
 void scene_claim_frame(VkSemaphore acquire, uint64_t signal_point) {
     g_scene.upload_sem       = acquire;
     g_scene.cur_signal_point = signal_point;
+    gpu_exec_claim_frame(acquire, signal_point);
     if (!g_scene.ready || g_scene.vk == nullptr) {
         return;
     }
@@ -525,6 +518,7 @@ void scene_claim_frame(VkSemaphore acquire, uint64_t signal_point) {
 }
 
 void scene_abort_frame(uint64_t signal_point) {
+    gpu_exec_abort_frame(signal_point);
     if (signal_point == 0u) {
         return;
     }

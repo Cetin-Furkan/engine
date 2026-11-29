@@ -3,7 +3,9 @@
 #include "world/kind/human_stream.h"
 #include "world/kind/soft_human.h"
 #include "lighting/lighting.h"
+#include "scene/geom.h"
 #include "scene/scene.h"
+#include "texture/relief.h"
 #include "texture/texture.h"
 #include <ctype.h>
 #include <math.h>
@@ -49,6 +51,8 @@ typedef enum ShowcaseMatId : uint32_t {
     SHM_NEON,
     SHM_EYE_WET,
     SHM_PLINTH_DARK,
+    SHM_FLAGSTONE,
+    SHM_MASONRY,
     SHM_COUNT,
 } ShowcaseMatId;
 
@@ -59,6 +63,8 @@ typedef enum ShowcaseShapeId : uint32_t {
     SHS_VASE,
     SHS_BUST,
     SHS_PEDESTAL,
+    SHS_BOX,
+    SHS_CYLINDER,
     SHS_FIG_PLINTH,
     SHS_FIG_TORSO,
     SHS_FIG_COLLAR,
@@ -110,10 +116,12 @@ static ShowcasePrimSlot  s_prims[k_showcase_prim_cap];
 static uint32_t          s_prim_count = 0u;
 static ShowcaseMeshCache s_meshes[SHS_COUNT];
 static uint32_t          s_mats[SHM_COUNT];
+static bool              s_mat_ready[SHM_COUNT];
 static uint32_t          s_tex_brushed_nrm = K_TEX_INVALID;
 static uint32_t          s_tex_skin_nrm    = K_TEX_INVALID;
 static uint32_t          s_tex_marble_base = K_TEX_INVALID;
 static uint32_t          s_tex_slate_nrm   = K_TEX_INVALID;
+static uint32_t          s_tex_slate_occ   = K_TEX_INVALID;
 static bool              s_assets_ready    = false;
 static const WorldOps    s_ops;
 
@@ -193,79 +201,67 @@ static uint8_t to_u8(float x) {
     return (uint8_t)v;
 }
 
-static uint32_t build_normal_tex_from_height(const float *h, uint32_t dim, float strength) {
-    uint8_t *rgba = malloc((size_t)dim * (size_t)dim * 4u);
-    if (rgba == nullptr) {
+static uint32_t build_nh_tex_from_height(const float *h, uint32_t dim, float strength) {
+    uint8_t *nh = nullptr;
+    if (texture_relief_bake_nh_from_height(h, dim, strength, &nh, nullptr) != 0 || nh == nullptr) {
         return K_TEX_FLAT_NORMAL;
     }
-    for (uint32_t y = 0u; y < dim; ++y) {
-        uint32_t ym = (y + dim - 1u) % dim;
-        uint32_t yp = (y + 1u) % dim;
-        for (uint32_t x = 0u; x < dim; ++x) {
-            uint32_t xm = (x + dim - 1u) % dim;
-            uint32_t xp = (x + 1u) % dim;
-            float dhdx = (h[y * dim + xp] - h[y * dim + xm]) * strength;
-            float dhdy = (h[yp * dim + x] - h[ym * dim + x]) * strength;
-            float nx = -dhdx;
-            float ny = -dhdy;
-            float nz = 1.0f;
-            float inv = 1.0f / sqrtf(nx * nx + ny * ny + nz * nz);
-            nx *= inv; ny *= inv; nz *= inv;
-            size_t o = ((size_t)y * (size_t)dim + (size_t)x) * 4u;
-            rgba[o + 0u] = to_u8(nx * 0.5f + 0.5f);
-            rgba[o + 1u] = to_u8(ny * 0.5f + 0.5f);
-            rgba[o + 2u] = to_u8(nz * 0.5f + 0.5f);
-            rgba[o + 3u] = 255u;
-        }
-    }
-    uint32_t tid = texture_create_rgba8(rgba, dim, dim, false);
-    free(rgba);
+    uint32_t tid = texture_create_rgba8(nh, dim, dim, false);
+    free(nh);
     return tid != K_TEX_INVALID ? tid : K_TEX_FLAT_NORMAL;
 }
 
 static void init_procedural_textures(void) {
+    // 1. Directional brushed-metal micro-grooves (Scharr NH Normal+Height pack)
+    {
+        TextureReliefPack bp = {0};
+        if (texture_relief_build_brushed_metal(256u, 101u, false, &bp) == 0 && bp.nh_rgba != nullptr) {
+            uint32_t t = texture_create_rgba8(bp.nh_rgba, bp.dim, bp.dim, false);
+            s_tex_brushed_nrm = (t != K_TEX_INVALID) ? t : K_TEX_FLAT_NORMAL;
+        } else {
+            s_tex_brushed_nrm = K_TEX_FLAT_NORMAL;
+        }
+        texture_relief_free_pack(&bp);
+    }
+
+    // 2. Organic human skin micro-pore dimples + fine epidermal Scharr NH relief
     float *h = malloc((size_t)k_tex_dim * (size_t)k_tex_dim * sizeof(float));
-    if (h == nullptr) {
-        return;
+    if (h != nullptr) {
+        for (uint32_t y = 0u; y < k_tex_dim; ++y) {
+            float v = (float)y / (float)k_tex_dim;
+            for (uint32_t x = 0u; x < k_tex_dim; ++x) {
+                float u = (float)x / (float)k_tex_dim;
+                float f1 = periodic_vnoise(u, v, 16, 16, 303u);
+                float f2 = periodic_vnoise(u, v, 32, 32, 409u);
+                float f3 = periodic_vnoise(u, v, 64, 64, 521u);
+                float pores = f3 * f3;
+                h[y * k_tex_dim + x] = clampf(0.48f + 0.30f * (f1 - 0.5f) + 0.28f * (f2 - 0.5f) - 0.30f * pores, 0.05f, 0.98f);
+            }
+        }
+        s_tex_skin_nrm = build_nh_tex_from_height(h, k_tex_dim, 1.35f);
+        free(h);
+    } else {
+        s_tex_skin_nrm = K_TEX_FLAT_NORMAL;
     }
 
-    // 1. Directional brushed-metal grooves along U (subtle long streaks)
-    for (uint32_t y = 0u; y < k_tex_dim; ++y) {
-        float v = (float)y / (float)k_tex_dim;
-        for (uint32_t x = 0u; x < k_tex_dim; ++x) {
-            float u = (float)x / (float)k_tex_dim;
-            float s1 = periodic_vnoise(u, v, 4, 48, 101u);
-            float s2 = periodic_vnoise(u, v, 8, 96, 207u);
-            float s3 = 0.5f + 0.5f * sinf(v * k_tau * 32.0f + s1 * 1.4f);
-            h[y * k_tex_dim + x] = 0.45f * s1 + 0.35f * s2 + 0.20f * s3;
+    // 3. Honed dark volcanic basalt / slate micro-grain + cavity AO relief pack
+    {
+        TextureReliefPack sp = {0};
+        if (texture_relief_build_basalt(256u, 709u, false, &sp) == 0 && sp.nh_rgba != nullptr) {
+            uint32_t tn = texture_create_rgba8(sp.nh_rgba, sp.dim, sp.dim, false);
+            s_tex_slate_nrm = (tn != K_TEX_INVALID) ? tn : K_TEX_FLAT_NORMAL;
+            if (sp.occ_rgba != nullptr) {
+                uint32_t to = texture_create_rgba8(sp.occ_rgba, sp.dim, sp.dim, false);
+                s_tex_slate_occ = (to != K_TEX_INVALID) ? to : K_TEX_WHITE_LINEAR;
+            } else {
+                s_tex_slate_occ = K_TEX_WHITE_LINEAR;
+            }
+        } else {
+            s_tex_slate_nrm = K_TEX_FLAT_NORMAL;
+            s_tex_slate_occ = K_TEX_WHITE_LINEAR;
         }
+        texture_relief_free_pack(&sp);
     }
-    s_tex_brushed_nrm = build_normal_tex_from_height(h, k_tex_dim, 1.55f);
-
-    // 2. Organic human skin micro-pore dimples + fine epidermal texture
-    for (uint32_t y = 0u; y < k_tex_dim; ++y) {
-        float v = (float)y / (float)k_tex_dim;
-        for (uint32_t x = 0u; x < k_tex_dim; ++x) {
-            float u = (float)x / (float)k_tex_dim;
-            float f1 = periodic_vnoise(u, v, 16, 16, 303u);
-            float f2 = periodic_vnoise(u, v, 32, 32, 409u);
-            float f3 = periodic_vnoise(u, v, 64, 64, 521u);
-            float pores = f3 * f3;
-            h[y * k_tex_dim + x] = 0.38f * f1 + 0.34f * f2 - 0.28f * pores;
-        }
-    }
-    s_tex_skin_nrm = build_normal_tex_from_height(h, k_tex_dim, 0.95f);
-
-    // 3. Micro-grain honed stone / anodized basalt normal map
-    for (uint32_t y = 0u; y < k_tex_dim; ++y) {
-        float v = (float)y / (float)k_tex_dim;
-        for (uint32_t x = 0u; x < k_tex_dim; ++x) {
-            float u = (float)x / (float)k_tex_dim;
-            h[y * k_tex_dim + x] = periodic_fbm(u, v, 8, 709u);
-        }
-    }
-    s_tex_slate_nrm = build_normal_tex_from_height(h, k_tex_dim, 0.85f);
-    free(h);
 
     // 4. Domain-warped Carrara marble / Imperial jade veining (sRGB base texture)
     uint8_t *rgba = malloc((size_t)k_tex_dim * (size_t)k_tex_dim * 4u);
@@ -405,7 +401,7 @@ static void init_materials(void) {
         m.uv_scale[0]          = 6.0f;
         m.uv_scale[1]          = 2.0f;
         m.flags                = PBR_MAT_FLAG_HAS_TANGENTS | PBR_MAT_FLAG_HAS_NORMAL |
-                                 PBR_MAT_FLAG_HAS_ANISOTROPY;
+                                 PBR_MAT_FLAG_HAS_ANISOTROPY | texture_pbr_pack_pom_flags(0.008f, 0.65f);
         m.coat_aniso_packed    = texture_pbr_pack_coat_aniso(0.0f, 0.0f, 0.84f, 0.0f);
         s_mats[SHM_GOLD]       = texture_register_material(&m);
     }
@@ -424,7 +420,7 @@ static void init_materials(void) {
         m.uv_scale[0]          = 6.0f;
         m.uv_scale[1]          = 2.0f;
         m.flags                = PBR_MAT_FLAG_HAS_TANGENTS | PBR_MAT_FLAG_HAS_NORMAL |
-                                 PBR_MAT_FLAG_HAS_ANISOTROPY;
+                                 PBR_MAT_FLAG_HAS_ANISOTROPY | texture_pbr_pack_pom_flags(0.008f, 0.65f);
         m.coat_aniso_packed    = texture_pbr_pack_coat_aniso(0.0f, 0.0f, 0.86f, 0.0f);
         s_mats[SHM_TITANIUM]   = texture_register_material(&m);
     }
@@ -443,7 +439,7 @@ static void init_materials(void) {
         m.uv_scale[0]          = 4.0f;
         m.uv_scale[1]          = 4.0f;
         m.flags                = PBR_MAT_FLAG_HAS_TANGENTS | PBR_MAT_FLAG_HAS_NORMAL |
-                                 PBR_MAT_FLAG_HAS_ANISOTROPY;
+                                 PBR_MAT_FLAG_HAS_ANISOTROPY | texture_pbr_pack_pom_flags(0.007f, 0.60f);
         m.coat_aniso_packed    = texture_pbr_pack_coat_aniso(0.0f, 0.0f, -0.82f, 0.0f);
         s_mats[SHM_COPPER]     = texture_register_material(&m);
     }
@@ -514,24 +510,95 @@ static void init_materials(void) {
         s_mats[SHM_EYE_WET]    = texture_register_material(&m);
     }
 
-    // 12. SHM_PLINTH_DARK: Anodized dark brushed-graphite museum pedestal
+    // 12. SHM_PLINTH_DARK: Honed dark basalt/graphite museum pedestal with micro-relief POM
     {
         PbrMaterialGpu m = texture_pbr_material_default();
-        m.base_color_factor[0] = 0.082f;
-        m.base_color_factor[1] = 0.092f;
-        m.base_color_factor[2] = 0.112f;
-        m.metallic_factor      = 0.68f;
+        m.base_color_factor[0] = 0.088f;
+        m.base_color_factor[1] = 0.098f;
+        m.base_color_factor[2] = 0.118f;
+        m.metallic_factor      = 0.56f;
         m.roughness_factor     = 0.34f;
-        m.normal_scale         = 0.18f;
+        m.normal_scale         = 0.42f;
+        m.occlusion_strength   = 0.85f;
         m.tex_normal           = s_tex_slate_nrm;
         m.samp_normal          = samp_rep;
+        m.tex_occ              = s_tex_slate_occ;
+        m.samp_occ             = samp_rep;
         m.uv_scale[0]          = 3.0f;
         m.uv_scale[1]          = 2.0f;
         m.flags                = PBR_MAT_FLAG_HAS_TANGENTS | PBR_MAT_FLAG_HAS_NORMAL |
-                                 PBR_MAT_FLAG_HAS_ANISOTROPY | PBR_MAT_FLAG_HAS_CLEARCOAT;
-        m.coat_aniso_packed    = texture_pbr_pack_coat_aniso(0.32f, 0.14f, 0.52f, 0.0f);
+                                 PBR_MAT_FLAG_HAS_OCC |
+                                 PBR_MAT_FLAG_HAS_ANISOTROPY | PBR_MAT_FLAG_HAS_CLEARCOAT |
+                                 texture_pbr_pack_pom_flags(0.014f, 0.78f);
+        m.coat_aniso_packed    = texture_pbr_pack_coat_aniso(0.30f, 0.14f, 0.48f, 0.0f);
         s_mats[SHM_PLINTH_DARK] = texture_register_material(&m);
     }
+
+    for (uint32_t i = 0u; i <= (uint32_t)SHM_PLINTH_DARK; ++i) {
+        s_mat_ready[i] = true;
+    }
+}
+
+static uint32_t upload_showcase_relief_mat(const TextureReliefPack *p,
+                                           float uv_sx, float uv_sy,
+                                           float normal_scale, float occ_strength,
+                                           float pom_depth, float pom_shadow) {
+    const uint32_t samp_rep = texture_sampler_index(TEX_WRAP_REPEAT, TEX_WRAP_REPEAT, TEX_FILTER_LINEAR);
+    PbrMaterialGpu m = texture_pbr_material_default();
+    uint32_t flags = PBR_MAT_FLAG_HAS_TANGENTS;
+    if (p->albedo_rgba != nullptr) {
+        uint32_t t = texture_create_rgba8(p->albedo_rgba, p->dim, p->dim, true);
+        if (t != K_TEX_INVALID) { m.tex_base = t; m.samp_base = samp_rep; flags |= PBR_MAT_FLAG_HAS_BASE_TEX; }
+    }
+    if (p->mr_rgba != nullptr) {
+        uint32_t t = texture_create_rgba8(p->mr_rgba, p->dim, p->dim, false);
+        if (t != K_TEX_INVALID) { m.tex_mr = t; m.samp_mr = samp_rep; flags |= PBR_MAT_FLAG_HAS_MR_TEX; }
+    }
+    if (p->nh_rgba != nullptr) {
+        uint32_t t = texture_create_rgba8(p->nh_rgba, p->dim, p->dim, false);
+        if (t != K_TEX_INVALID) { m.tex_normal = t; m.samp_normal = samp_rep; flags |= PBR_MAT_FLAG_HAS_NORMAL; }
+    }
+    if (p->occ_rgba != nullptr) {
+        uint32_t t = texture_create_rgba8(p->occ_rgba, p->dim, p->dim, false);
+        if (t != K_TEX_INVALID) { m.tex_occ = t; m.samp_occ = samp_rep; flags |= PBR_MAT_FLAG_HAS_OCC; }
+    }
+    m.metallic_factor  = 1.0f;
+    m.roughness_factor = 1.0f;
+    m.normal_scale       = normal_scale;
+    m.occlusion_strength = occ_strength;
+    m.uv_scale[0]      = uv_sx;
+    m.uv_scale[1]      = uv_sy;
+    m.flags            = flags | texture_pbr_pack_pom_flags(pom_depth, pom_shadow);
+    return texture_register_material(&m);
+}
+
+static uint32_t ensure_showcase_mat(ShowcaseMatId id) {
+    if ((uint32_t)id >= (uint32_t)SHM_COUNT) {
+        return s_mats[SHM_PLINTH_DARK];
+    }
+    if (s_mat_ready[id]) {
+        return s_mats[id];
+    }
+    if (id == SHM_FLAGSTONE) {
+        TextureReliefPack p = {0};
+        if (texture_relief_build_flagstone(256u, 1103u, &p) == 0) {
+            s_mats[id] = upload_showcase_relief_mat(&p, 2.0f, 2.0f, 1.0f, 0.90f, 0.032f, 0.90f);
+        } else {
+            s_mats[id] = s_mats[SHM_PLINTH_DARK];
+        }
+        texture_relief_free_pack(&p);
+        s_mat_ready[id] = true;
+    } else if (id == SHM_MASONRY) {
+        TextureReliefPack p = {0};
+        if (texture_relief_build_masonry(256u, 1217u, &p) == 0) {
+            s_mats[id] = upload_showcase_relief_mat(&p, 2.0f, 2.0f, 0.95f, 0.88f, 0.022f, 0.86f);
+        } else {
+            s_mats[id] = s_mats[SHM_PLINTH_DARK];
+        }
+        texture_relief_free_pack(&p);
+        s_mat_ready[id] = true;
+    }
+    return s_mats[id];
 }
 
 static void ensure_assets_ready(void) {
@@ -1018,42 +1085,104 @@ static void eval_vase(float u, float v, float out_p[3], const void *ctx) {
     out_p[2] = fmaxf(z, 0.0f);
 }
 
-// 5. Beveled Museum Plinth (radius = 86, height = 96, resting on z = 0)
-typedef struct PedestalParams {
-    float radius;
-    float height;
-} PedestalParams;
-
-static void eval_pedestal(float u, float v, float out_p[3], const void *ctx) {
-    const PedestalParams *pp = (const PedestalParams *)ctx;
-    const float R = pp->radius;
-    const float H = pp->height;
+// 5. Beveled Museum Plinth with exact G1 circular-arc molding fillets & optically flat top
+static ShowcaseMeshCache build_beveled_pedestal_mesh(float R, float H, uint32_t rseg, float u_tile) {
+    ShowcaseMeshCache res = { .mesh_id = K_SCENE_INVALID_MESH };
     const float prof[][2] = {
         { 0.0f,        0.0f        },
-        { R * 1.06f,   0.0f        },
-        { R * 1.08f,   H * 0.04f   },
-        { R * 1.04f,   H * 0.09f   },
-        { R * 0.94f,   H * 0.14f   },
-        { R * 0.90f,   H * 0.24f   },
+        { R * 1.07f,   0.0f        },
+        { R * 1.07f,   H * 0.08f   },
+        { R * 0.96f,   H * 0.14f   },
+        { R * 0.90f,   H * 0.22f   },
         { R * 0.90f,   H * 0.78f   },
         { R * 0.96f,   H * 0.87f   },
         { R * 1.04f,   H * 0.93f   },
-        { R * 1.02f,   H * 0.985f  },
-        { R * 0.98f,   H           },
+        { R * 1.04f,   H           },
         { 0.0f,        H           },
     };
-    constexpr uint32_t k_pts = (uint32_t)(sizeof(prof) / sizeof(prof[0]));
-    float s = clampf(v, 0.0f, 1.0f) * (float)(k_pts - 1u);
-    uint32_t i0 = (uint32_t)floorf(s);
-    if (i0 >= k_pts - 1u) i0 = k_pts - 2u;
-    float t = s - (float)i0;
-    float r = prof[i0][0] + (prof[i0 + 1u][0] - prof[i0][0]) * t;
-    float z = prof[i0][1] + (prof[i0 + 1u][1] - prof[i0][1]) * t;
+    const SceneBevelLatheSpec lspec = {
+        .bevel_radius    = fminf(4.2f, H * 0.055f),
+        .radial_segments = rseg,
+        .bevel_segments  = 4u,
+        .u_tile          = u_tile,
+        .v_tile          = 1.25f,
+    };
+    SceneGeomMesh gm = {0};
+    if (scene_geom_build_bevel_lathe(prof, (uint32_t)(sizeof(prof) / sizeof(prof[0])),
+                                     &lspec, &gm) != 0) {
+        return res;
+    }
+    res.mesh_id    = scene_register_mesh_pbr(gm.corners, gm.corner_count, gm.has_uv, gm.has_tangent);
+    res.vert_count = gm.corner_count;
+    memcpy(res.local_min, gm.local_min, sizeof res.local_min);
+    memcpy(res.local_max, gm.local_max, sizeof res.local_max);
+    scene_geom_free(&gm);
+    if (res.mesh_id != K_SCENE_INVALID_MESH) {
+        const float half_ext[3] = {
+            fmaxf(0.5f * (res.local_max[0] - res.local_min[0]), 2.0f),
+            fmaxf(0.5f * (res.local_max[1] - res.local_min[1]), 2.0f),
+            fmaxf(0.5f * (res.local_max[2] - res.local_min[2]), 2.0f),
+        };
+        scene_set_mesh_proxy_shape(res.mesh_id, LIGHTING_PROXY_OBB, half_ext);
+    }
+    return res;
+}
 
-    float phi = u * k_tau;
-    out_p[0] = r * cosf(phi);
-    out_p[1] = r * sinf(phi);
-    out_p[2] = z;
+static ShowcaseMeshCache build_beveled_studio_box_mesh(void) {
+    ShowcaseMeshCache res = { .mesh_id = K_SCENE_INVALID_MESH };
+    const SceneBevelBoxSpec bspec = {
+        .size           = { 124.0f, 124.0f, 124.0f },
+        .bevel_radius   = 9.0f,
+        .bevel_segments = 4u,
+        .uv_world_scale = 1.0f / 124.0f,
+    };
+    SceneGeomMesh gm = {0};
+    if (scene_geom_build_bevel_box(&bspec, &gm) != 0) {
+        return res;
+    }
+    // Rest bottom face flush on z = 0
+    for (uint32_t i = 0u; i < gm.corner_count; ++i) {
+        gm.corners[i].z += 62.0f;
+    }
+    gm.local_min[2] += 62.0f;
+    gm.local_max[2] += 62.0f;
+    res.mesh_id    = scene_register_mesh_pbr(gm.corners, gm.corner_count, gm.has_uv, gm.has_tangent);
+    res.vert_count = gm.corner_count;
+    memcpy(res.local_min, gm.local_min, sizeof res.local_min);
+    memcpy(res.local_max, gm.local_max, sizeof res.local_max);
+    scene_geom_free(&gm);
+    if (res.mesh_id != K_SCENE_INVALID_MESH) {
+        const float half_ext[3] = { 62.0f, 62.0f, 62.0f };
+        scene_set_mesh_proxy_shape(res.mesh_id, LIGHTING_PROXY_OBB, half_ext);
+    }
+    return res;
+}
+
+static ShowcaseMeshCache build_beveled_studio_cyl_mesh(void) {
+    ShowcaseMeshCache res = { .mesh_id = K_SCENE_INVALID_MESH };
+    const SceneBevelCylSpec cspec = {
+        .radius          = 56.0f,
+        .height          = 136.0f,
+        .bevel_radius    = 7.5f,
+        .radial_segments = 44u,
+        .bevel_segments  = 4u,
+        .uv_world_scale  = 1.0f / 136.0f,
+        .center_z        = false,
+    };
+    SceneGeomMesh gm = {0};
+    if (scene_geom_build_bevel_cylinder(&cspec, &gm) != 0) {
+        return res;
+    }
+    res.mesh_id    = scene_register_mesh_pbr(gm.corners, gm.corner_count, gm.has_uv, gm.has_tangent);
+    res.vert_count = gm.corner_count;
+    memcpy(res.local_min, gm.local_min, sizeof res.local_min);
+    memcpy(res.local_max, gm.local_max, sizeof res.local_max);
+    scene_geom_free(&gm);
+    if (res.mesh_id != K_SCENE_INVALID_MESH) {
+        const float half_ext[3] = { 56.0f, 56.0f, 68.0f };
+        scene_set_mesh_proxy_shape(res.mesh_id, LIGHTING_PROXY_OBB, half_ext);
+    }
+    return res;
 }
 
 // ---------------------------------------------------------------------------
@@ -1551,18 +1680,18 @@ static const ShowcaseMeshCache *ensure_shape_mesh(ShowcaseShapeId id) {
         s_meshes[id] = build_parametric_mesh(eval_bust, nullptr, 52u, 40u, true,
                                              2.0f, 2.0f, LIGHTING_PROXY_ELLIPSOID);
         break;
-    case SHS_PEDESTAL: {
-        const PedestalParams pp = { .radius = 84.0f, .height = 96.0f };
-        s_meshes[id] = build_parametric_mesh(eval_pedestal, &pp, 36u, 11u, true,
-                                             2.0f, 1.0f, LIGHTING_PROXY_OBB);
+    case SHS_PEDESTAL:
+        s_meshes[id] = build_beveled_pedestal_mesh(84.0f, 96.0f, 44u, 2.0f);
         break;
-    }
-    case SHS_FIG_PLINTH: {
-        const PedestalParams pp = { .radius = 128.0f, .height = 52.0f };
-        s_meshes[id] = build_parametric_mesh(eval_pedestal, &pp, 44u, 11u, true,
-                                             3.0f, 1.0f, LIGHTING_PROXY_OBB);
+    case SHS_BOX:
+        s_meshes[id] = build_beveled_studio_box_mesh();
         break;
-    }
+    case SHS_CYLINDER:
+        s_meshes[id] = build_beveled_studio_cyl_mesh();
+        break;
+    case SHS_FIG_PLINTH:
+        s_meshes[id] = build_beveled_pedestal_mesh(128.0f, 52.0f, 48u, 3.0f);
+        break;
     case SHS_FIG_TORSO:
         s_meshes[id] = build_parametric_mesh(eval_fig_torso, nullptr, 44u, 36u, true,
                                              2.0f, 2.0f, LIGHTING_PROXY_ELLIPSOID);
@@ -1891,12 +2020,14 @@ void showcase_kind_reset(void) {
         s_meshes[i] = (ShowcaseMeshCache){ .mesh_id = K_SCENE_INVALID_MESH };
     }
     memset(s_mats, 0, sizeof s_mats);
+    memset(s_mat_ready, 0, sizeof s_mat_ready);
     s_node_count      = 0u;
     s_prim_count      = 0u;
     s_tex_brushed_nrm = K_TEX_INVALID;
     s_tex_skin_nrm    = K_TEX_INVALID;
     s_tex_marble_base = K_TEX_INVALID;
     s_tex_slate_nrm   = K_TEX_INVALID;
+    s_tex_slate_occ   = K_TEX_INVALID;
     s_assets_ready    = false;
 }
 
@@ -1922,6 +2053,8 @@ static int parse_shape_name(const char *name) {
     if (streq_ci(name, "vase"))       return (int)SHS_VASE;
     if (streq_ci(name, "bust"))       return (int)SHS_BUST;
     if (streq_ci(name, "pedestal"))   return (int)SHS_PEDESTAL;
+    if (streq_ci(name, "box"))        return (int)SHS_BOX;
+    if (streq_ci(name, "cylinder"))   return (int)SHS_CYLINDER;
     return -1;
 }
 
@@ -1938,6 +2071,8 @@ static int parse_material_name(const char *name) {
     if (streq_ci(name, "wax"))       return (int)SHM_WAX;
     if (streq_ci(name, "neon"))      return (int)SHM_NEON;
     if (streq_ci(name, "plinth"))    return (int)SHM_PLINTH_DARK;
+    if (streq_ci(name, "flagstone")) return (int)SHM_FLAGSTONE;
+    if (streq_ci(name, "masonry"))   return (int)SHM_MASONRY;
     return -1;
 }
 
@@ -1993,7 +2128,7 @@ static EcsEntity spawn_showcase_node(const char *label,
 
     s_prims[s_prim_count++] = (ShowcasePrimSlot){
         .scene_mesh_id = use_stream ? K_SCENE_INVALID_MESH : m0->mesh_id,
-        .pbr_mat_id    = s_mats[prim0_mat],
+        .pbr_mat_id    = ensure_showcase_mat(prim0_mat),
         .inst_flags    = SCENE_INST_FLAG_PBR,
         .vert_count    = use_stream ? 0u : m0->vert_count,
     };
@@ -2005,7 +2140,7 @@ static EcsEntity spawn_showcase_node(const char *label,
     if (m1 != nullptr) {
         s_prims[s_prim_count++] = (ShowcasePrimSlot){
             .scene_mesh_id = m1->mesh_id,
-            .pbr_mat_id    = s_mats[prim1_mat],
+            .pbr_mat_id    = ensure_showcase_mat(prim1_mat),
             .inst_flags    = SCENE_INST_FLAG_PBR,
             .vert_count    = m1->vert_count,
         };

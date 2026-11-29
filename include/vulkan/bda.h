@@ -108,7 +108,10 @@ typedef struct BdaStats {
     uint32_t     vk_alloc_count;
 } BdaStats;
 
-// 2026 Unified BDA Slab System API
+// 2026 Unified BDA Slab System API.
+// Both device_pool and transient_ring guarantee SHADER_DEVICE_ADDRESS, STORAGE_BUFFER,
+// INDIRECT_BUFFER, TRANSFER_SRC, and TRANSFER_DST usage so any slice can be used
+// directly in vkCmdDispatchIndirect, vkCmdDrawIndirectCount, and vkCmdFillBuffer.
 [[nodiscard]] int bda_system_init(VulkanContext *vk);
 void bda_system_shutdown(VulkanContext *vk);
 [[nodiscard]] BdaSlice bda_alloc_device(VulkanContext *vk, VkDeviceSize size, VkDeviceSize align);

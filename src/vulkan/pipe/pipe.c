@@ -32,29 +32,40 @@ typedef struct PipeHeader {
 
 static_assert(sizeof(PipeHeader) == 40u, "pipeline cache header");
 
-// One bank slot is one compiled VkPipeline. Cull mode and depth test/write/compare
-// are Vulkan 1.4 Extended Dynamic State, so PSOs only key on SPIR-V, layout,
-// attachment formats, MSAA samples, blend, depth-bias enable, and specialization.
+// One bank slot is one compiled VkPipeline. Cull mode, front face, depth
+// test/write/compare, and depth-bias enable are Vulkan 1.4 Extended Dynamic
+// State, so PSOs only key on SPIR-V, layout, attachment formats, MSAA samples,
+// blend, specialization, subgroup control, and local-read mapping.
 typedef struct PipeSlot {
-    bool                     used;
-    bool                     compute;
-    bool                     depth_bias;
-    uint32_t                 ref;
-    uint64_t                 hash;
-    const void              *code_a;
-    size_t                   code_a_bytes;
-    const void              *code_b;
-    size_t                   code_b_bytes;
-    VkPipelineLayout         layout;
-    VkFormat                 color;
-    VkFormat                 depth;
-    VkSampleCountFlagBits    samples;
-    VkBool32                 blend;
-    uint32_t                 spec_bytes;
-    uint32_t                 spec_maps;
-    uint8_t                  spec[k_spec_bytes];
-    VkSpecializationMapEntry maps[k_spec_maps];
-    VkPipeline               pipeline;
+    bool                             used;
+    bool                             compute;
+    uint32_t                         ref;
+    uint64_t                         hash;
+    const void                      *code_a;
+    size_t                           code_a_bytes;
+    const void                      *code_b;
+    size_t                           code_b_bytes;
+    VkPipelineLayout                 layout;
+    VkFormat                         color;
+    uint32_t                         extra_color_count;
+    VkFormat                         extra_colors[3];
+    VkFormat                         depth;
+    VkSampleCountFlagBits            samples;
+    VkBool32                         blend;
+    uint32_t                         req_subgroup_size;
+    VkPipelineShaderStageCreateFlags stage_flags;
+    bool                             has_local_read;
+    uint32_t                         lr_loc_count;
+    uint32_t                         lr_locs[4];
+    uint32_t                         lr_in_count;
+    uint32_t                         lr_inputs[4];
+    bool                             lr_has_depth_in;
+    uint32_t                         lr_depth_in;
+    uint32_t                         spec_bytes;
+    uint32_t                         spec_maps;
+    uint8_t                          spec[k_spec_bytes];
+    VkSpecializationMapEntry         maps[k_spec_maps];
+    VkPipeline                       pipeline;
 } PipeSlot;
 
 static PipeSlot s_bank[k_bank_cap];
@@ -326,39 +337,126 @@ static bool spec_match(const PipeSlot *slot, const VkSpecializationInfo *spec) {
     return true;
 }
 
-static uint64_t hash_key(bool compute, bool depth_bias, const void *a, size_t a_n,
+static void local_read_store(const VulkanGfxPipe *info, PipeSlot *slot) {
+    slot->has_local_read  = false;
+    slot->lr_loc_count    = 0u;
+    slot->lr_in_count     = 0u;
+    slot->lr_has_depth_in = false;
+    slot->lr_depth_in     = 0u;
+    if (info == nullptr) {
+        return;
+    }
+    if (info->local_read_locations != nullptr) {
+        slot->has_local_read = true;
+        uint32_t n = info->local_read_locations->colorAttachmentCount;
+        if (n > 4u) n = 4u;
+        slot->lr_loc_count = n;
+        if (info->local_read_locations->pColorAttachmentLocations != nullptr && n > 0u) {
+            memcpy(slot->lr_locs, info->local_read_locations->pColorAttachmentLocations, n * sizeof(uint32_t));
+        }
+    }
+    if (info->local_read_inputs != nullptr) {
+        slot->has_local_read = true;
+        uint32_t n = info->local_read_inputs->colorAttachmentCount;
+        if (n > 4u) n = 4u;
+        slot->lr_in_count = n;
+        if (info->local_read_inputs->pColorAttachmentInputIndices != nullptr && n > 0u) {
+            memcpy(slot->lr_inputs, info->local_read_inputs->pColorAttachmentInputIndices, n * sizeof(uint32_t));
+        }
+        if (info->local_read_inputs->pDepthInputAttachmentIndex != nullptr) {
+            slot->lr_has_depth_in = true;
+            slot->lr_depth_in     = *info->local_read_inputs->pDepthInputAttachmentIndex;
+        }
+    }
+}
+
+static bool local_read_match(const PipeSlot *a, const PipeSlot *b) {
+    if (a->has_local_read != b->has_local_read) {
+        return false;
+    }
+    if (!a->has_local_read) {
+        return true;
+    }
+    if (a->lr_loc_count != b->lr_loc_count ||
+        a->lr_in_count != b->lr_in_count ||
+        a->lr_has_depth_in != b->lr_has_depth_in ||
+        (a->lr_has_depth_in && a->lr_depth_in != b->lr_depth_in)) {
+        return false;
+    }
+    if (a->lr_loc_count > 0u &&
+        memcmp(a->lr_locs, b->lr_locs, a->lr_loc_count * sizeof(uint32_t)) != 0) {
+        return false;
+    }
+    if (a->lr_in_count > 0u &&
+        memcmp(a->lr_inputs, b->lr_inputs, a->lr_in_count * sizeof(uint32_t)) != 0) {
+        return false;
+    }
+    return true;
+}
+
+static uint64_t hash_key(bool compute, const void *a, size_t a_n,
                          const void *b, size_t b_n, VkPipelineLayout layout,
-                         VkFormat color, VkFormat depth, VkSampleCountFlagBits samples,
-                         VkBool32 blend, const PipeSlot *spec_slot) {
+                         VkFormat color, uint32_t extra_color_count, const VkFormat extra_colors[3],
+                         VkFormat depth, VkSampleCountFlagBits samples,
+                         VkBool32 blend, uint32_t req_sg, VkPipelineShaderStageCreateFlags stage_flags,
+                         const PipeSlot *meta_slot) {
     uint64_t h = 14695981039346656037ull;
-    uint32_t flags = (compute ? 1u : 0u) | (depth_bias ? 2u : 0u);
+    uint32_t flags = compute ? 1u : 0u;
     h = fnv_mem(h, &flags, sizeof flags);
     h = fnv_mem(h, a, a_n);
     h = fnv_mem(h, b, b_n);
     h = fnv_mem(h, &layout, sizeof layout);
     h = fnv_mem(h, &color, sizeof color);
+    h = fnv_mem(h, &extra_color_count, sizeof extra_color_count);
+    if (extra_color_count > 0u && extra_colors != nullptr) {
+        uint32_t n = extra_color_count <= 3u ? extra_color_count : 3u;
+        h = fnv_mem(h, extra_colors, n * sizeof(VkFormat));
+    }
     h = fnv_mem(h, &depth, sizeof depth);
     h = fnv_mem(h, &samples, sizeof samples);
     h = fnv_mem(h, &blend, sizeof blend);
-    if (spec_slot != nullptr && spec_slot->spec_bytes > 0u) {
-        h = fnv_mem(h, spec_slot->spec, spec_slot->spec_bytes);
-        h = fnv_mem(h, spec_slot->maps, spec_slot->spec_maps * sizeof(VkSpecializationMapEntry));
+    h = fnv_mem(h, &req_sg, sizeof req_sg);
+    h = fnv_mem(h, &stage_flags, sizeof stage_flags);
+    if (meta_slot != nullptr) {
+        if (meta_slot->spec_bytes > 0u) {
+            h = fnv_mem(h, meta_slot->spec, meta_slot->spec_bytes);
+            h = fnv_mem(h, meta_slot->maps, meta_slot->spec_maps * sizeof(VkSpecializationMapEntry));
+        }
+        if (meta_slot->has_local_read) {
+            h = fnv_mem(h, &meta_slot->lr_loc_count, sizeof meta_slot->lr_loc_count);
+            h = fnv_mem(h, meta_slot->lr_locs, meta_slot->lr_loc_count * sizeof(uint32_t));
+            h = fnv_mem(h, &meta_slot->lr_in_count, sizeof meta_slot->lr_in_count);
+            h = fnv_mem(h, meta_slot->lr_inputs, meta_slot->lr_in_count * sizeof(uint32_t));
+            h = fnv_mem(h, &meta_slot->lr_has_depth_in, sizeof meta_slot->lr_has_depth_in);
+            h = fnv_mem(h, &meta_slot->lr_depth_in, sizeof meta_slot->lr_depth_in);
+        }
     }
     return h;
 }
 
-static PipeSlot *bank_find(uint64_t hash, bool compute, bool depth_bias, const void *a, size_t a_n,
+static PipeSlot *bank_find(uint64_t hash, bool compute, const void *a, size_t a_n,
                            const void *b, size_t b_n, VkPipelineLayout layout,
-                           VkFormat color, VkFormat depth, VkSampleCountFlagBits samples,
-                           VkBool32 blend, const VkSpecializationInfo *spec) {
+                           VkFormat color, uint32_t extra_color_count, const VkFormat extra_colors[3],
+                           VkFormat depth, VkSampleCountFlagBits samples,
+                           VkBool32 blend, uint32_t req_sg, VkPipelineShaderStageCreateFlags stage_flags,
+                           const VkSpecializationInfo *spec, const PipeSlot *lr_meta) {
+    uint32_t extra_n = extra_color_count <= 3u ? extra_color_count : 3u;
     for (uint32_t i = 0u; i < k_bank_cap; ++i) {
         PipeSlot *slot = &s_bank[i];
-        if (!slot->used || slot->hash != hash || slot->compute != compute ||
-            slot->depth_bias != depth_bias) {
+        if (!slot->used || slot->hash != hash || slot->compute != compute) {
             continue;
         }
         if (slot->layout != layout || slot->color != color || slot->depth != depth ||
-            slot->samples != samples || slot->blend != blend) {
+            slot->samples != samples || slot->blend != blend ||
+            slot->extra_color_count != extra_n ||
+            slot->req_subgroup_size != req_sg || slot->stage_flags != stage_flags) {
+            continue;
+        }
+        if (extra_n > 0u &&
+            (extra_colors == nullptr || memcmp(slot->extra_colors, extra_colors, extra_n * sizeof(VkFormat)) != 0)) {
+            continue;
+        }
+        if (lr_meta != nullptr && !local_read_match(slot, lr_meta)) {
             continue;
         }
         if (!bytes_match(slot->code_a, slot->code_a_bytes, a, a_n) ||
@@ -426,10 +524,19 @@ static VkShaderModuleCreateInfo module_info(const void *code, size_t bytes) {
     };
 }
 
-static VkPipeline create_graphics(VulkanContext *vk, const VulkanGfxPipe *info, VkFormat format,
+static VkPipeline create_graphics(const VulkanContext *vk, const VulkanGfxPipe *info, VkFormat format,
                                   const VkSpecializationInfo *spec) {
     const bool has_color = (format != VK_FORMAT_UNDEFINED);
     const bool has_frag  = (info->frag != nullptr && info->frag_bytes > 0u);
+    VkFormat color_fmts[4] = { format, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED };
+    uint32_t color_count = has_color ? 1u : 0u;
+    if (has_color && info->extra_color_count > 0u) {
+        uint32_t extra_n = info->extra_color_count <= 3u ? info->extra_color_count : 3u;
+        for (uint32_t i = 0u; i < extra_n; ++i) {
+            color_fmts[color_count++] = info->extra_color_formats[i];
+        }
+    }
+
     VkShaderModuleCreateInfo vert_mod = module_info(info->vert, info->vert_bytes);
     VkShaderModuleCreateInfo frag_mod = module_info(info->frag, info->frag_bytes);
     VkPipelineShaderStageCreateInfo stages[2] = {
@@ -493,12 +600,15 @@ static VkPipeline create_graphics(VulkanContext *vk, const VulkanGfxPipe *info, 
                VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT)
             : 0u,
     };
+    VkPipelineColorBlendAttachmentState blend_atts[4] = {
+        blend_att, blend_att, blend_att, blend_att,
+    };
     VkPipelineColorBlendStateCreateInfo blend = {
         .sType           = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .attachmentCount = has_color ? 1u : 0u,
-        .pAttachments    = has_color ? &blend_att : nullptr,
+        .attachmentCount = color_count,
+        .pAttachments    = color_count > 0u ? blend_atts : nullptr,
     };
-    VkDynamicState dynamics[8] = {
+    VkDynamicState dynamics[9] = {
         VK_DYNAMIC_STATE_VIEWPORT,
         VK_DYNAMIC_STATE_SCISSOR,
         VK_DYNAMIC_STATE_CULL_MODE,
@@ -506,22 +616,46 @@ static VkPipeline create_graphics(VulkanContext *vk, const VulkanGfxPipe *info, 
         VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
         VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
         VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+        VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
         VK_DYNAMIC_STATE_DEPTH_BIAS,
     };
     VkPipelineDynamicStateCreateInfo dynamic = {
         .sType             = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-        .dynamicStateCount = info->depth_bias_enable ? 8u : 7u,
+        .dynamicStateCount = 9u,
         .pDynamicStates    = dynamics,
     };
+    VkRenderingInputAttachmentIndexInfo lr_in_copy  = {0};
+    VkRenderingAttachmentLocationInfo   lr_loc_copy = {0};
+    const void *rendering_next = nullptr;
+    if (vk->device_info.supports_dynamic_rendering_local_read) {
+        if (info->local_read_inputs != nullptr) {
+            lr_in_copy       = *info->local_read_inputs;
+            lr_in_copy.sType = VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO;
+            lr_in_copy.pNext = rendering_next;
+            rendering_next   = &lr_in_copy;
+        }
+        if (info->local_read_locations != nullptr) {
+            lr_loc_copy       = *info->local_read_locations;
+            lr_loc_copy.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO;
+            lr_loc_copy.pNext = rendering_next;
+            rendering_next    = &lr_loc_copy;
+        }
+    }
     VkPipelineRenderingCreateInfo rendering = {
         .sType                   = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-        .colorAttachmentCount    = has_color ? 1u : 0u,
-        .pColorAttachmentFormats = has_color ? &format : nullptr,
+        .pNext                   = rendering_next,
+        .colorAttachmentCount    = color_count,
+        .pColorAttachmentFormats = color_count > 0u ? color_fmts : nullptr,
         .depthAttachmentFormat   = info->depth_format,
+    };
+    VkPipelineCreateFlags2CreateInfo flags2 = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO,
+        .pNext = &rendering,
+        .flags = 0u,
     };
     VkGraphicsPipelineCreateInfo pipe = {
         .sType               = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-        .pNext               = &rendering,
+        .pNext               = vk->device_info.supports_maintenance5 ? (const void *)&flags2 : (const void *)&rendering,
         .stageCount          = has_frag ? 2u : 1u,
         .pStages             = stages,
         .pVertexInputState   = &vertex,
@@ -547,20 +681,57 @@ static VkPipeline create_graphics(VulkanContext *vk, const VulkanGfxPipe *info, 
     return out;
 }
 
-static VkPipeline create_compute(VulkanContext *vk, const void *spv, size_t bytes,
-                                 VkPipelineLayout layout) {
-    VkShaderModuleCreateInfo mod = module_info(spv, bytes);
+static void resolve_compute_subgroup_opts(const VulkanContext *vk, const VulkanComputePipeEx *desc,
+                                          uint32_t *out_req_sg,
+                                          VkPipelineShaderStageCreateFlags *out_stage_flags) {
+    *out_req_sg      = 0u;
+    *out_stage_flags = 0u;
+    if (vk == nullptr || desc == nullptr || !vk->device_info.supports_subgroup_size_control) {
+        return;
+    }
+    const uint32_t req = desc->required_subgroup_size;
+    const bool valid_req =
+        (req != 0u) &&
+        ((req & (req - 1u)) == 0u) &&
+        ((vk->device_info.required_subgroup_size_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u) &&
+        (req >= vk->device_info.min_subgroup_size) &&
+        (req <= vk->device_info.max_subgroup_size);
+    if (valid_req) {
+        *out_req_sg = req;
+    } else if (desc->allow_varying_subgroup_size) {
+        *out_stage_flags |= VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT;
+    }
+    if (desc->require_full_subgroups && vk->device_info.supports_compute_full_subgroups) {
+        *out_stage_flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+    }
+}
+
+static VkPipeline create_compute(const VulkanContext *vk, const VulkanComputePipeEx *desc,
+                                 uint32_t req_sg, VkPipelineShaderStageCreateFlags stage_flags) {
+    VkShaderModuleCreateInfo mod = module_info(desc->spv, desc->spv_bytes);
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg_info = {
+        .sType                = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+        .pNext                = &mod,
+        .requiredSubgroupSize = req_sg,
+    };
     VkPipelineShaderStageCreateInfo stage = {
-        .sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-        .pNext  = &mod,
-        .stage  = VK_SHADER_STAGE_COMPUTE_BIT,
-        .module = VK_NULL_HANDLE,
-        .pName  = "main",
+        .sType               = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .pNext               = (req_sg != 0u) ? (const void *)&sg_info : (const void *)&mod,
+        .flags               = stage_flags,
+        .stage               = VK_SHADER_STAGE_COMPUTE_BIT,
+        .module              = VK_NULL_HANDLE,
+        .pName               = "main",
+        .pSpecializationInfo = desc->spec,
+    };
+    VkPipelineCreateFlags2CreateInfo flags2 = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO,
+        .flags = 0u,
     };
     VkComputePipelineCreateInfo pipe = {
         .sType  = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .pNext  = vk->device_info.supports_maintenance5 ? (const void *)&flags2 : nullptr,
         .stage  = stage,
-        .layout = layout,
+        .layout = desc->layout,
     };
     VkPipeline out = VK_NULL_HANDLE;
     VkResult res = vkCreateComputePipelines(vk->device, vk->pipe_cache, 1u, &pipe, nullptr, &out);
@@ -575,19 +746,24 @@ static VkPipeline create_compute(VulkanContext *vk, const void *spv, size_t byte
     return out;
 }
 
-static VkPipeline bank_hold_graphics(VulkanContext *vk, const VulkanGfxPipe *info, VkFormat format,
+static VkPipeline bank_hold_graphics(const VulkanContext *vk, const VulkanGfxPipe *info, VkFormat format,
                                      const VkSpecializationInfo *spec) {
     VkSampleCountFlagBits samples = info->samples == 0 ? VK_SAMPLE_COUNT_1_BIT : info->samples;
-    PipeSlot spec_tmp = {0};
-    if (!spec_store(spec, &spec_tmp)) {
+    uint32_t extra_n = info->extra_color_count <= 3u ? info->extra_color_count : 3u;
+    PipeSlot meta_tmp = {0};
+    if (!spec_store(spec, &meta_tmp)) {
         return VK_NULL_HANDLE;
     }
-    uint64_t hash = hash_key(false, info->depth_bias_enable,
+    local_read_store(info, &meta_tmp);
+
+    uint64_t hash = hash_key(false,
                              info->vert, info->vert_bytes, info->frag, info->frag_bytes,
-                             info->layout, format, info->depth_format, samples, info->blend, &spec_tmp);
-    PipeSlot *hit = bank_find(hash, false, info->depth_bias_enable,
+                             info->layout, format, extra_n, info->extra_color_formats,
+                             info->depth_format, samples, info->blend, 0u, 0u, &meta_tmp);
+    PipeSlot *hit = bank_find(hash, false,
                               info->vert, info->vert_bytes, info->frag, info->frag_bytes,
-                              info->layout, format, info->depth_format, samples, info->blend, spec);
+                              info->layout, format, extra_n, info->extra_color_formats,
+                              info->depth_format, samples, info->blend, 0u, 0u, spec, &meta_tmp);
     if (hit != nullptr) {
         hit->ref++;
         return hit->pipeline;
@@ -600,34 +776,48 @@ static VkPipeline bank_hold_graphics(VulkanContext *vk, const VulkanGfxPipe *inf
     if (pipe == VK_NULL_HANDLE) {
         return VK_NULL_HANDLE;
     }
-    *slot = spec_tmp;
-    slot->used         = true;
-    slot->compute      = false;
-    slot->depth_bias   = info->depth_bias_enable;
-    slot->ref          = 1u;
-    slot->hash         = hash;
-    slot->code_a       = info->vert;
-    slot->code_a_bytes = info->vert_bytes;
-    slot->code_b       = info->frag;
-    slot->code_b_bytes = info->frag_bytes;
-    slot->layout       = info->layout;
-    slot->color        = format;
-    slot->depth        = info->depth_format;
-    slot->samples      = samples;
-    slot->blend        = info->blend;
-    slot->pipeline     = pipe;
+    *slot = meta_tmp;
+    slot->used              = true;
+    slot->compute           = false;
+    slot->ref               = 1u;
+    slot->hash              = hash;
+    slot->code_a            = info->vert;
+    slot->code_a_bytes      = info->vert_bytes;
+    slot->code_b            = info->frag;
+    slot->code_b_bytes      = info->frag_bytes;
+    slot->layout            = info->layout;
+    slot->color             = format;
+    slot->extra_color_count = extra_n;
+    if (extra_n > 0u) {
+        memcpy(slot->extra_colors, info->extra_color_formats, extra_n * sizeof(VkFormat));
+    }
+    slot->depth             = info->depth_format;
+    slot->samples           = samples;
+    slot->blend             = info->blend;
+    slot->pipeline          = pipe;
     printf("[Vulkan] Graphics pipeline created (color %d, depth %d, EDS 1.4)\n",
            (int)format, (int)info->depth_format);
     fflush(stdout);
     return pipe;
 }
 
-static VkPipeline bank_hold_compute(VulkanContext *vk, const void *spv, size_t bytes,
-                                    VkPipelineLayout layout) {
-    uint64_t hash = hash_key(true, false, spv, bytes, nullptr, 0u, layout, VK_FORMAT_UNDEFINED,
-                             VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT, VK_FALSE, nullptr);
-    PipeSlot *hit = bank_find(hash, true, false, spv, bytes, nullptr, 0u, layout, VK_FORMAT_UNDEFINED,
-                              VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT, VK_FALSE, nullptr);
+static VkPipeline bank_hold_compute(const VulkanContext *vk, const VulkanComputePipeEx *desc) {
+    PipeSlot spec_tmp = {0};
+    if (!spec_store(desc->spec, &spec_tmp)) {
+        return VK_NULL_HANDLE;
+    }
+    uint32_t req_sg = 0u;
+    VkPipelineShaderStageCreateFlags stage_flags = 0u;
+    resolve_compute_subgroup_opts(vk, desc, &req_sg, &stage_flags);
+
+    uint64_t hash = hash_key(true, desc->spv, desc->spv_bytes, nullptr, 0u, desc->layout,
+                             VK_FORMAT_UNDEFINED, 0u, nullptr,
+                             VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT, VK_FALSE,
+                             req_sg, stage_flags, &spec_tmp);
+    PipeSlot *hit = bank_find(hash, true, desc->spv, desc->spv_bytes, nullptr, 0u, desc->layout,
+                              VK_FORMAT_UNDEFINED, 0u, nullptr,
+                              VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT, VK_FALSE,
+                              req_sg, stage_flags, desc->spec, nullptr);
     if (hit != nullptr) {
         hit->ref++;
         return hit->pipeline;
@@ -636,24 +826,32 @@ static VkPipeline bank_hold_compute(VulkanContext *vk, const void *spv, size_t b
     if (slot == nullptr) {
         return VK_NULL_HANDLE;
     }
-    VkPipeline pipe = create_compute(vk, spv, bytes, layout);
+    VkPipeline pipe = create_compute(vk, desc, req_sg, stage_flags);
     if (pipe == VK_NULL_HANDLE) {
         return VK_NULL_HANDLE;
     }
-    *slot = (PipeSlot){
-        .used         = true,
-        .compute      = true,
-        .ref          = 1u,
-        .hash         = hash,
-        .code_a       = spv,
-        .code_a_bytes = bytes,
-        .layout       = layout,
-        .color        = VK_FORMAT_UNDEFINED,
-        .depth        = VK_FORMAT_UNDEFINED,
-        .samples      = VK_SAMPLE_COUNT_1_BIT,
-        .pipeline     = pipe,
-    };
-    printf("[Vulkan] Compute pipeline created\n");
+    *slot = spec_tmp;
+    slot->used              = true;
+    slot->compute           = true;
+    slot->ref               = 1u;
+    slot->hash              = hash;
+    slot->code_a            = desc->spv;
+    slot->code_a_bytes      = desc->spv_bytes;
+    slot->layout            = desc->layout;
+    slot->color             = VK_FORMAT_UNDEFINED;
+    slot->depth             = VK_FORMAT_UNDEFINED;
+    slot->samples           = VK_SAMPLE_COUNT_1_BIT;
+    slot->req_subgroup_size = req_sg;
+    slot->stage_flags       = stage_flags;
+    slot->pipeline          = pipe;
+    if (req_sg != 0u) {
+        printf("[Vulkan] Compute pipeline created (SIMD%u%s)\n",
+               req_sg,
+               (stage_flags & VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT)
+                   ? ", full-subgroups" : "");
+    } else {
+        printf("[Vulkan] Compute pipeline created\n");
+    }
     fflush(stdout);
     return pipe;
 }
@@ -714,12 +912,22 @@ void vulkan_pipe_cache_close(VulkanContext *vk) {
     }
 }
 
-VkPipeline vulkan_compute_pipeline(VulkanContext *vk, const void *spv, size_t bytes,
-                                   VkPipelineLayout layout) {
-    if (vk == nullptr || spv == nullptr || bytes == 0u || layout == VK_NULL_HANDLE) {
+VkPipeline vulkan_compute_pipeline_ex(const VulkanContext *vk, const VulkanComputePipeEx *desc) {
+    if (vk == nullptr || desc == nullptr || desc->spv == nullptr ||
+        desc->spv_bytes == 0u || desc->layout == VK_NULL_HANDLE) {
         return VK_NULL_HANDLE;
     }
-    return bank_hold_compute(vk, spv, bytes, layout);
+    return bank_hold_compute(vk, desc);
+}
+
+VkPipeline vulkan_compute_pipeline(VulkanContext *vk, const void *spv, size_t bytes,
+                                   VkPipelineLayout layout) {
+    VulkanComputePipeEx desc = {
+        .spv       = spv,
+        .spv_bytes = bytes,
+        .layout    = layout,
+    };
+    return vulkan_compute_pipeline_ex(vk, &desc);
 }
 
 void vulkan_gfx_arm(VulkanGfxLive *live, const VulkanGfxPipe *info, VkFormat format,
@@ -787,6 +995,10 @@ bool vulkan_gfx_bind(VulkanContext *vk, VkCommandBuffer cmd, VulkanGfxLive *live
     vkCmdSetDepthTestEnable(cmd, live->info.depth_test);
     vkCmdSetDepthWriteEnable(cmd, live->info.depth_write);
     vkCmdSetDepthCompareOp(cmd, compare);
+    vkCmdSetDepthBiasEnable(cmd, live->info.depth_bias_enable ? VK_TRUE : VK_FALSE);
+    if (!live->info.depth_bias_enable) {
+        vkCmdSetDepthBias(cmd, 0.0f, 0.0f, 0.0f);
+    }
     return true;
 }
 

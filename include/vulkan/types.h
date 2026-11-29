@@ -86,11 +86,26 @@ typedef struct VulkanDispatchTable {
     PFN_vkSetDeviceMemoryPriorityEXT    vkSetDeviceMemoryPriorityEXT;
 
     // --- Vulkan 1.4 Core: Push Descriptors (1.4 maintenance6 + core) & Host Image Copy ---
-    PFN_vkCmdPushDescriptorSet          vkCmdPushDescriptorSet;
-    PFN_vkCmdPushDescriptorSet2         vkCmdPushDescriptorSet2;
-    PFN_vkTransitionImageLayout         vkTransitionImageLayout;
-    PFN_vkCopyMemoryToImage             vkCopyMemoryToImage;
+    PFN_vkCmdPushDescriptorSet                  vkCmdPushDescriptorSet;
+    PFN_vkCmdPushDescriptorSet2                 vkCmdPushDescriptorSet2;
+    PFN_vkTransitionImageLayout                 vkTransitionImageLayout;
+    PFN_vkCopyMemoryToImage                     vkCopyMemoryToImage;
+
+    // --- Vulkan 1.4 Core: Maintenance6 BindDescriptorSets2 & Dynamic Rendering Local Read ---
+    PFN_vkCmdBindDescriptorSets2                vkCmdBindDescriptorSets2;
+    PFN_vkCmdSetRenderingAttachmentLocations    vkCmdSetRenderingAttachmentLocations;
+    PFN_vkCmdSetRenderingInputAttachmentIndices vkCmdSetRenderingInputAttachmentIndices;
 } VulkanDispatchTable;
+
+/**
+ * @brief Monotonic per-context timeline counter cache avoiding redundant
+ *        vkGetSemaphoreCounterValue kernel ioctls within a single frame.
+ */
+typedef struct VulkanTimelineCache {
+    VkSemaphore semaphore;
+    uint64_t    completed;
+    bool        valid;
+} VulkanTimelineCache;
 
 /**
  * @brief Queue handles and queue family indices discovered on the hardware.
@@ -172,6 +187,16 @@ typedef struct VulkanDeviceInfo {
     bool supports_timeline_semaphore;
     bool supports_maintenance5;
     bool supports_maintenance6;
+    bool supports_maintenance4;
+    bool supports_subgroup_size_control;
+    bool supports_compute_full_subgroups;
+    bool supports_shader_integer_dot_product;
+    bool supports_index_type_uint8;
+    bool supports_dynamic_rendering_unused_attachments;
+    bool supports_shader_maximal_reconvergence;
+    bool supports_shader_fma_f16;
+    bool supports_shader_fma_f32;
+    bool supports_shader_fma_f64;
     bool supports_push_descriptors;
     bool supports_bindless_textures;
     bool supports_host_image_copy;
@@ -200,6 +225,20 @@ typedef struct VulkanDeviceInfo {
     bool supports_device_fault;
     bool supports_device_fault_vendor_binary;
 
+    // Vulkan 1.3 & 1.4 queried subgroup, push-descriptor, local-read, and host-image-copy properties.
+    uint32_t           min_subgroup_size;
+    uint32_t           max_subgroup_size;
+    uint32_t           max_compute_workgroup_subgroups;
+    VkShaderStageFlags required_subgroup_size_stages;
+    uint32_t           max_push_descriptors;
+    bool               local_read_depth_stencil;
+    bool               local_read_multisampled;
+    bool               host_image_copy_identical_mem_reqs;
+    bool               host_copy_dst_shader_read_only;
+    bool               host_copy_dst_transfer_src;
+    bool               host_copy_dst_transfer_dst;
+    bool               host_copy_dst_general;
+
     // Linux DRM device node identity (VK_EXT_physical_device_drm) for Wayland matching.
     bool    has_drm_primary_node;
     bool    has_drm_render_node;
@@ -226,9 +265,59 @@ typedef struct VulkanContext {
     VulkanDeviceInfo         device_info;
     VulkanDispatchTable      dispatch;
     VkPipelineCache          pipe_cache;
+    VulkanTimelineCache      timeline_cache;
     bool                     validation_enabled;
     bool                     is_initialized;
 } VulkanContext;
+
+// Monotonic cached timeline semaphore helpers: avoid redundant kernel ioctls
+// across subsystems polling the same acquire timeline within a frame.
+static inline uint64_t vulkan_timeline_poll(VulkanContext *vk, VkSemaphore sem) {
+    if (vk == nullptr || vk->device == VK_NULL_HANDLE || sem == VK_NULL_HANDLE) {
+        return 0u;
+    }
+    uint64_t done = 0u;
+    if (vkGetSemaphoreCounterValue(vk->device, sem, &done) != VK_SUCCESS) {
+        return (vk->timeline_cache.valid && vk->timeline_cache.semaphore == sem)
+            ? vk->timeline_cache.completed
+            : 0u;
+    }
+    if (!vk->timeline_cache.valid || vk->timeline_cache.semaphore != sem ||
+        done >= vk->timeline_cache.completed) {
+        vk->timeline_cache.semaphore = sem;
+        vk->timeline_cache.completed = done;
+        vk->timeline_cache.valid     = true;
+    }
+    return vk->timeline_cache.completed;
+}
+
+static inline uint64_t vulkan_timeline_cached(const VulkanContext *vk, VkSemaphore sem) {
+    if (vk == nullptr || sem == VK_NULL_HANDLE ||
+        !vk->timeline_cache.valid || vk->timeline_cache.semaphore != sem) {
+        return 0u;
+    }
+    return vk->timeline_cache.completed;
+}
+
+static inline bool vulkan_timeline_retired(VulkanContext *vk, VkSemaphore sem, uint64_t point) {
+    if (point == 0u) {
+        return true;
+    }
+    if (vk == nullptr || vk->device == VK_NULL_HANDLE || sem == VK_NULL_HANDLE) {
+        return false;
+    }
+    if (vk->timeline_cache.valid && vk->timeline_cache.semaphore == sem &&
+        vk->timeline_cache.completed >= point) {
+        return true;
+    }
+    return vulkan_timeline_poll(vk, sem) >= point;
+}
+
+static inline void vulkan_timeline_invalidate(VulkanContext *vk, VkSemaphore sem) {
+    if (vk != nullptr && (sem == VK_NULL_HANDLE || vk->timeline_cache.semaphore == sem)) {
+        vk->timeline_cache = (VulkanTimelineCache){0};
+    }
+}
 
 // Vulkan 1.4 maintenance6. The device refuses to start without it.
 static inline void vulkan_cmd_push(VkCommandBuffer cmd, VkPipelineLayout layout,
@@ -274,6 +363,69 @@ static inline void vulkan_cmd_push_descriptors(
     }
     if (vk->dispatch.vkCmdPushDescriptorSet != nullptr) {
         vk->dispatch.vkCmdPushDescriptorSet(cmd, bind_point, layout, set, write_count, writes);
+    }
+}
+
+// Vulkan 1.4 core maintenance6 vkCmdBindDescriptorSets2 with fallback to core 1.0.
+static inline void vulkan_cmd_bind_descriptors2(
+    const VulkanContext   *vk,
+    VkCommandBuffer        cmd,
+    VkPipelineBindPoint    bind_point,
+    VkPipelineLayout       layout,
+    uint32_t               first_set,
+    uint32_t               set_count,
+    const VkDescriptorSet *sets
+) {
+    if (cmd == VK_NULL_HANDLE || layout == VK_NULL_HANDLE || sets == nullptr || set_count == 0u) {
+        return;
+    }
+    if (vk != nullptr && vk->dispatch.vkCmdBindDescriptorSets2 != nullptr) {
+        VkShaderStageFlags stages = (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE)
+            ? VK_SHADER_STAGE_COMPUTE_BIT
+            : VK_SHADER_STAGE_ALL_GRAPHICS;
+        VkBindDescriptorSetsInfo info = {
+            .sType              = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO,
+            .stageFlags         = stages,
+            .layout             = layout,
+            .firstSet           = first_set,
+            .descriptorSetCount = set_count,
+            .pDescriptorSets    = sets,
+        };
+        vk->dispatch.vkCmdBindDescriptorSets2(cmd, &info);
+        return;
+    }
+    vkCmdBindDescriptorSets(cmd, bind_point, layout, first_set, set_count, sets, 0u, nullptr);
+}
+
+// Vulkan 1.4 core dynamic rendering local read dynamic attachment/input remapping.
+static inline void vulkan_cmd_set_local_read(
+    const VulkanContext *vk,
+    VkCommandBuffer      cmd,
+    uint32_t             color_count,
+    const uint32_t      *color_locations,
+    const uint32_t      *color_input_indices,
+    const uint32_t      *depth_input_index
+) {
+    if (vk == nullptr || cmd == VK_NULL_HANDLE || !vk->device_info.supports_dynamic_rendering_local_read) {
+        return;
+    }
+    if (color_locations != nullptr && vk->dispatch.vkCmdSetRenderingAttachmentLocations != nullptr) {
+        VkRenderingAttachmentLocationInfo loc_info = {
+            .sType                     = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO,
+            .colorAttachmentCount      = color_count,
+            .pColorAttachmentLocations = color_locations,
+        };
+        vk->dispatch.vkCmdSetRenderingAttachmentLocations(cmd, &loc_info);
+    }
+    if ((color_input_indices != nullptr || depth_input_index != nullptr) &&
+        vk->dispatch.vkCmdSetRenderingInputAttachmentIndices != nullptr) {
+        VkRenderingInputAttachmentIndexInfo in_info = {
+            .sType                        = VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO,
+            .colorAttachmentCount         = color_count,
+            .pColorAttachmentInputIndices = color_input_indices,
+            .pDepthInputAttachmentIndex   = depth_input_index,
+        };
+        vk->dispatch.vkCmdSetRenderingInputAttachmentIndices(cmd, &in_info);
     }
 }
 

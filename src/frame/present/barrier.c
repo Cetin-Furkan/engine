@@ -316,6 +316,9 @@ int frame_submit_slot_commands(VulkanContext *vk, FrameSlot *frame, VkSemaphore 
                                uint64_t signal_point, uint64_t wait_point,
                                VkPipelineStageFlags2 wait_stage) {
     bool has_wait = (wait_point != 0u && wait_point < signal_point);
+    if (has_wait && vulkan_timeline_retired(vk, acquire, wait_point)) {
+        has_wait = false;
+    }
     if (frame_use_async_prime_transfer(vk, frame)) {
         if (record_prime_transfer_cmd(vk, frame) != 0) {
             return -1;
@@ -372,7 +375,8 @@ int frame_submit_slot_commands(VulkanContext *vk, FrameSlot *frame, VkSemaphore 
         };
         if (frame_state.last_acquire_signal_point != 0u &&
             frame_state.last_acquire_signal_point < signal_point &&
-            frame_state.last_acquire_signal_queue != vk->queues.transfer_queue) {
+            frame_state.last_acquire_signal_queue != vk->queues.transfer_queue &&
+            !vulkan_timeline_retired(vk, acquire, frame_state.last_acquire_signal_point)) {
             xfer_waits[xfer_wait_count++] = (VkSemaphoreSubmitInfo){
                 .sType     = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
                 .semaphore = acquire,
@@ -443,7 +447,8 @@ int frame_submit_slot_commands(VulkanContext *vk, FrameSlot *frame, VkSemaphore 
     if (frame_state.last_acquire_signal_point != 0u &&
         frame_state.last_acquire_signal_point < signal_point &&
         frame_state.last_acquire_signal_queue != vk->queues.graphics_queue &&
-        (!has_wait || frame_state.last_acquire_signal_point > wait_point)) {
+        (!has_wait || frame_state.last_acquire_signal_point > wait_point) &&
+        !vulkan_timeline_retired(vk, acquire, frame_state.last_acquire_signal_point)) {
         waits[wait_count++] = (VkSemaphoreSubmitInfo){
             .sType     = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
             .semaphore = acquire,

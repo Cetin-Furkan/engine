@@ -221,11 +221,7 @@ static uint64_t pager_gpu_done_point(void) {
         g_backend.acquire_sem == VK_NULL_HANDLE) {
         return UINT64_MAX;
     }
-    uint64_t done = 0ull;
-    if (vkGetSemaphoreCounterValue(g_backend.vk->device, g_backend.acquire_sem, &done) != VK_SUCCESS) {
-        return 0ull;
-    }
-    return done;
+    return vulkan_timeline_poll(g_backend.vk, g_backend.acquire_sem);
 }
 
 static bool slot_bound_in_active_v2_cut(const GpuMathArchiveHeader *hdr, uint32_t slot) {

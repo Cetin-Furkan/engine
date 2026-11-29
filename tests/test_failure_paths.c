@@ -1,3 +1,8 @@
+#include <vulkan/vulkan.h>
+
+static VkResult mock_vkGetSemaphoreCounterValue(VkDevice device, VkSemaphore sem, uint64_t *pValue);
+#define vkGetSemaphoreCounterValue mock_vkGetSemaphoreCounterValue
+
 #include "frame/internal.h"
 #include "input/page.h"
 #include "vulkan/bda.h"
@@ -45,8 +50,10 @@ static uint32_t s_begin_render_calls = 0u;
 static uint32_t s_end_render_calls   = 0u;
 static uint32_t s_end_cmd_calls      = 0u;
 static uint32_t s_publish_acq_calls  = 0u;
-static uint32_t s_destroy_gpu_calls  = 0u;
-static uint64_t s_released_mask      = 0ull;
+static uint32_t s_destroy_gpu_calls      = 0u;
+static uint32_t s_last_submit_wait_count = 0u;
+static uint32_t s_mem_barrier_calls      = 0u;
+static uint64_t s_released_mask          = 0ull;
 
 VulkanResult vulkan_find_memory_type(const VulkanContext *vk, uint32_t type_bits,
                                      VkMemoryPropertyFlags properties, uint32_t *out_index) {
@@ -79,9 +86,10 @@ static VkResult mock_vkWaitSemaphores(VkDevice device, const VkSemaphoreWaitInfo
 
 static VkResult mock_vkQueueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits, VkFence fence) {
     (void)queue;
-    (void)count;
-    (void)submits;
     (void)fence;
+    if (count > 0u && submits != nullptr) {
+        s_last_submit_wait_count = submits[0].waitSemaphoreInfoCount;
+    }
     s_queue_submit_calls++;
     return s_mock_submit_result;
 }
@@ -141,7 +149,9 @@ static void mock_vkCmdSetScissor(VkCommandBuffer cmd, uint32_t first, uint32_t c
 
 static void mock_vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo *dep) {
     (void)cmd;
-    (void)dep;
+    if (dep != nullptr && dep->memoryBarrierCount > 0u) {
+        s_mem_barrier_calls++;
+    }
 }
 
 static void mock_vkCmdCopyImage2(VkCommandBuffer cmd, const VkCopyImageInfo2 *info) {
@@ -292,7 +302,6 @@ int publish_acquire_point_from(VulkanContext *vk, VkSemaphore *io_sync_sem,
 // Include real BDA, orphan, barrier, and record implementations with mocked driver hooks
 #define create_raw_block           disabled_create_raw_block
 #define destroy_raw_block          disabled_destroy_raw_block
-#define vkGetSemaphoreCounterValue mock_vkGetSemaphoreCounterValue
 #define vkWaitSemaphores           mock_vkWaitSemaphores
 #define vkQueueSubmit2             mock_vkQueueSubmit2
 #define vkAllocateCommandBuffers   mock_vkAllocateCommandBuffers
@@ -375,8 +384,10 @@ static const EngineApp k_test_app = {
     .key      = app_key,
 };
 
+static const EngineApp *s_override_app = nullptr;
+
 const EngineApp *engine_app(void) {
-    return &k_test_app;
+    return s_override_app != nullptr ? s_override_app : &k_test_app;
 }
 
 static void test_transient_overflow_skips_draw_and_still_presents(void) {
@@ -647,10 +658,88 @@ static void test_device_lost_reports_and_returns_nonblocking(void) {
     CHECK(strcmp(vulkan_vkresult_to_str(VK_ERROR_DEVICE_LOST), "VK_ERROR_DEVICE_LOST") == 0);
 }
 
+static uint64_t s_heat_pub_point = 0u;
+static uint64_t mock_heat_published(void) { return s_heat_pub_point; }
+static bool mock_heat_step_open(void) { return true; }
+
+static void test_same_queue_heat_barrier_elides_all_commands_wait(void) {
+    VulkanContext vk = {
+        .device = (VkDevice)(uintptr_t)0x1,
+        .queues = {
+            .graphics_queue = (VkQueue)(uintptr_t)0x3,
+        },
+    };
+    frame_state = (FrameState){
+        .drm_fd                    = -1,
+        .acquire                   = (VkSemaphore)(uintptr_t)0x55,
+        .acquire_sync              = (VkSemaphore)(uintptr_t)0x56,
+        .last_acquire_signal_point = 1u,
+        .last_acquire_signal_queue = vk.queues.graphics_queue,
+    };
+    FrameSlot slot = {
+        .cmd_buf         = (VkCommandBuffer)(uintptr_t)0xabc0,
+        .image_view      = (VkImageView)(uintptr_t)0xdef0,
+        .view_format     = VK_FORMAT_B8G8R8A8_SRGB,
+        .release_eventfd = -1,
+        .image = {
+            .image     = (VkImage)(uintptr_t)0x1111,
+            .width     = 320u,
+            .height    = 240u,
+            .dmabuf_fd = 10,
+        },
+    };
+    EngineApp heat_app = {
+        .init             = app_init,
+        .shutdown         = app_shutdown,
+        .record_published = mock_heat_published,
+        .record_step_open = mock_heat_step_open,
+    };
+    s_override_app = &heat_app;
+
+    // 1. Active same-queue heat_point=1 while GPU counter=0 -> emits in-cmd
+    //    stage-scoped memory barrier and elides ALL_COMMANDS semaphore wait.
+    s_heat_pub_point         = 1u;
+    s_mock_sem_counter       = 0u;
+    s_mock_submit_result     = VK_SUCCESS;
+    s_mem_barrier_calls      = 0u;
+    s_last_submit_wait_count = 99u;
+    int rc = record_and_submit_clear(&vk, &slot, frame_state.acquire, 2u, true, 8u);
+    CHECK(rc == 0);
+    CHECK(s_mem_barrier_calls == 1u);
+    CHECK(s_last_submit_wait_count == 0u);
+
+    // 2. Once heat_point=1 is retired (counter=2) -> emits ZERO memory barrier
+    //    and ZERO semaphore wait!
+    s_mock_sem_counter       = 2u;
+    s_mem_barrier_calls      = 0u;
+    s_last_submit_wait_count = 99u;
+    rc = record_and_submit_clear(&vk, &slot, frame_state.acquire, 3u, true, 8u);
+    CHECK(rc == 0);
+    CHECK(s_mem_barrier_calls == 0u);
+    CHECK(s_last_submit_wait_count == 0u);
+
+    // 3. Retired wait_point passed directly to frame_submit_slot_commands is elided;
+    //    unretired wait_point > counter keeps semaphore wait intact.
+    s_last_submit_wait_count = 99u;
+    rc = frame_submit_slot_commands(&vk, &slot, frame_state.acquire, 4u, 2u,
+                                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    CHECK(rc == 0);
+    CHECK(s_last_submit_wait_count == 0u);
+
+    s_last_submit_wait_count = 99u;
+    rc = frame_submit_slot_commands(&vk, &slot, frame_state.acquire, 5u, 3u,
+                                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    CHECK(rc == 0);
+    CHECK(s_last_submit_wait_count == 1u);
+
+    s_override_app = nullptr;
+}
+
 int main(void) {
     test_transient_overflow_skips_draw_and_still_presents();
     test_orphan_cap_refuses_slot_without_sliding_handles();
     test_device_lost_reports_and_returns_nonblocking();
+    test_same_queue_heat_barrier_elides_all_commands_wait();
 
     if (s_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", s_failures);

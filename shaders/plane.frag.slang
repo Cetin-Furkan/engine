@@ -21,6 +21,12 @@ Sampler2D g_ibl_brdf_lut;
 [[vk::binding(4, 0)]]
 Sampler2D g_gi_tex;
 
+[[vk::binding(5, 0)]]
+Sampler2D g_ssr_tex;
+
+[[vk::binding(6, 0)]]
+Sampler2D g_shadow_depth;
+
 struct ScreenPush {
     uint     width;
     uint     height;
@@ -140,6 +146,10 @@ float4 main(float4 frag : SV_Position) : SV_Target0 {
     bool   has_ext     = false;
     bool   gi_on       = false;
     bool   shadow_on   = false;
+    bool   tier2_plus  = false;
+    bool   wide_gamut  = false;
+    bool   has_ssr     = false;
+    uint   tier        = 0u;
     uint   debug_view  = 0u;
     LightingFrameHeader *hdr = (LightingFrameHeader *)(pc.view.materials + k_lighting_header_offset);
     LightingShadowBlock *sb  = (LightingShadowBlock *)(pc.view.materials + k_lighting_shadow_offset);
@@ -148,7 +158,12 @@ float4 main(float4 frag : SV_Position) : SV_Target0 {
     if (pc.view.materials != 0ull && hdr->magic == k_lighting_magic) {
         has_hdr     = true;
         gi_on       = (hdr->gi_enabled != 0u);
-        debug_view  = (hdr->scene_flags >> k_lighting_debug_shift) & 0xFu;
+        uint sf     = hdr->scene_flags;
+        debug_view  = (sf >> k_lighting_debug_shift) & 0xFu;
+        tier        = (sf >> k_lighting_tier_shift)  & 0x3u;
+        tier2_plus  = (tier >= k_lighting_tier_realistic);
+        wide_gamut  = (sf & k_lighting_flag_wide_gamut) != 0u;
+        has_ssr     = (sf & k_lighting_flag_has_ssr_tex) != 0u;
         ground_z    = hdr->ground_z;
         shadow_on   = (sb->shadow_enabled != 0u);
         has_ext     = (ext->ext_magic == k_lighting_ext_magic);
@@ -167,7 +182,7 @@ float4 main(float4 frag : SV_Position) : SV_Target0 {
     if (!hit_ground) {
         float3 sky_hdr = (debug_view != 0u)
             ? float3(0.018, 0.022, 0.032)
-            : lighting_eval_physical_sky(rd, sun_dir, turbidity, true);
+            : brdf_to_working_space(lighting_eval_physical_sky(rd, sun_dir, turbidity, true), wide_gamut);
         return float4(max(sky_hdr, float3(0.0)), 1.0);
     }
 
@@ -182,7 +197,7 @@ float4 main(float4 frag : SV_Position) : SV_Target0 {
     if (sky_mix >= 0.998) {
         float3 sky_hdr = (debug_view != 0u)
             ? float3(0.018, 0.022, 0.032)
-            : lighting_eval_physical_sky(rd, sun_dir, turbidity, true);
+            : brdf_to_working_space(lighting_eval_physical_sky(rd, sun_dir, turbidity, true), wide_gamut);
         return float4(max(sky_hdr, float3(0.0)), 1.0);
     }
 
@@ -192,9 +207,9 @@ float4 main(float4 frag : SV_Position) : SV_Target0 {
         if (debug_view != 0u) {
             sky_hdr = float3(0.018, 0.022, 0.032);
         } else if (has_ext && ext->ibl_ready != 0u && ext->ibl_mip_count > 0u) {
-            sky_hdr = g_ibl_env.SampleLevel(lighting_oct_env_encode(rd), 0.0).rgb;
+            sky_hdr = brdf_to_working_space(g_ibl_env.SampleLevel(lighting_oct_env_encode(rd), 0.0).rgb, wide_gamut);
         } else {
-            sky_hdr = lighting_eval_physical_sky(rd, sun_dir, turbidity, false);
+            sky_hdr = brdf_to_working_space(lighting_eval_physical_sky(rd, sun_dir, turbidity, false), wide_gamut);
         }
     }
 
@@ -221,11 +236,26 @@ float4 main(float4 frag : SV_Position) : SV_Target0 {
     float  ndv      = max(dot(wnrm, view_dir), 1.0e-3);
     float  ndl      = max(dot(wnrm, sun_dir),  0.0);
 
-    // 4-Cascade Stabilized Hardware PCF soft shadows from all 3D cubes, solids, and meshes
+    // 4-Cascade Stabilized Hardware PCF (Tier 1) or Blocker-Search PCSS + Sun Contact Shadow (Tier 2/3)
     uint  cascade_idx = 0u;
-    float sun_vis = (has_hdr && shadow_on)
-                  ? lighting_sample_shadow_csm_bda(pc.view.materials, g_shadow_map, wp, wnrm, frag.xy, cascade_idx)
-                  : 1.0;
+    float sun_vis     = 1.0;
+    bool  is_cinema   = (tier >= k_lighting_tier_cinema);
+    if (has_hdr && shadow_on) {
+        if (tier2_plus) {
+            float sun_scale = is_cinema ? 1.15 : 1.0;
+            sun_vis = lighting_sample_shadow_csm_pcss_bda(
+                pc.view.materials, g_shadow_map, g_shadow_depth, wp, wnrm, frag.xy, sun_scale, is_cinema, cascade_idx);
+        } else {
+            sun_vis = lighting_sample_shadow_csm_bda(
+                pc.view.materials, g_shadow_map, wp, wnrm, frag.xy, cascade_idx);
+        }
+    }
+    if (tier2_plus && has_hdr && sun_vis > 0.02 && cascade_idx <= 1u && hdr->scene_hiz_bda != 0ull) {
+        float c_vis = shadows_trace_contact_hiz(
+            hdr, pc.view.persp, wp, wnrm, view_dir, sun_dir, frag.xy, 40.0,
+            is_cinema ? 7u : 5u);
+        sun_vis *= c_vis;
+    }
 
     // Live 2026 SSILVB contact AO & Split HRC colored indirect bounce pools (1-tap hardware GI fetch!)
     float  ao       = 1.0;
@@ -236,8 +266,8 @@ float4 main(float4 frag : SV_Position) : SV_Target0 {
         have_gi = lighting_sample_gi_tex(pc.view.materials, g_gi_tex, frag.xy, ao, ind_rgb);
     }
 
-    // Cook-Torrance floor BRDF (matte architectural studio surface, roughness = 0.56)
-    const float rgh  = lerp(0.56, 0.42, grid_w);
+    // Architectural studio floor roughness (refined satin-matte floor with grounded soft reflections)
+    const float rgh  = lerp(tier2_plus ? 0.46 : 0.56, tier2_plus ? 0.34 : 0.42, grid_w);
     if (debug_view != 0u) {
         float3 dbg_c = float3(0.018, 0.022, 0.032);
         if (debug_view == k_lighting_debug_albedo)    dbg_c = alb_lin;
@@ -251,6 +281,15 @@ float4 main(float4 frag : SV_Position) : SV_Target0 {
         if (debug_view == k_lighting_debug_cascades)  dbg_c = lighting_debug_cascade_color(cascade_idx, sun_vis);
         return float4(lerp(dbg_c, sky_hdr, sky_mix), 1.0);
     }
+
+    // Transform floor & lighting inputs into Rec.2020 working space when Tier >= 2!
+    alb_lin     = brdf_to_working_space(alb_lin,     wide_gamut);
+    sun_col     = brdf_to_working_space(sun_col,     wide_gamut);
+    sky_top     = brdf_to_working_space(sky_top,     wide_gamut);
+    sky_horizon = brdf_to_working_space(sky_horizon, wide_gamut);
+    sky_ground  = brdf_to_working_space(sky_ground,  wide_gamut);
+    ind_rgb     = brdf_to_working_space(ind_rgb,     wide_gamut);
+
     const float3 f0  = float3(0.04);
     float3 half_v    = normalize(sun_dir + view_dir);
     float  ndh       = max(dot(wnrm, half_v), 0.0);
@@ -259,33 +298,69 @@ float4 main(float4 frag : SV_Position) : SV_Target0 {
     float  D         = lighting_d_ggx(ndh, a2);
     float  V         = lighting_v_smith_ggx_correlated(ndv, max(ndl, 1.0e-3), a2);
     float3 F_sun     = lighting_fresnel_schlick(vdh, f0);
-    float3 kD        = (float3(1.0) - F_sun) * k_lighting_inv_pi;
 
-    float3 ao_mb     = have_gi ? lighting_gtao_multibounce_gpu(ao, alb_lin) : float3(1.0);
-    float  spec_occ  = have_gi ? clamp(pow(ndv + ao, exp2(-16.0 * rgh - 1.0)) - 1.0 + ao, 0.0, 1.0) : 1.0;
+    bool   ibl_live  = has_ext && ext->ibl_ready != 0u && ext->ibl_sh_bda != 0ull && ext->ibl_mip_count > 0u;
+    float2 dfg       = (ibl_live || tier2_plus)
+                     ? g_ibl_brdf_lut.SampleLevel(float2(clamp(ndv, 0.004, 0.996), clamp(rgh, 0.004, 0.996)), 0.0).rg
+                     : float2(0.0, 0.0);
+    float3 ms_comp   = (tier2_plus && (dfg.x + dfg.y > 0.01)) ? brdf_ggx_multiscatter_comp(f0, dfg) : float3(1.0);
 
+    float3 eval_bent = wnrm;
+    if (tier2_plus && have_gi && has_hdr && ao < 0.998) {
+        float3 bn_raw = refl_sample_bent_normal_world(hdr, pc.view.q, frag.xy, wnrm);
+        float  bn_w   = smoothstep(0.998, 0.88, ao);
+        eval_bent     = normalize(lerp(wnrm, bn_raw, bn_w));
+    }
     float3 refl_w    = reflect(-view_dir, wnrm);
-    float3 ibl;
-    if (has_ext && ext->ibl_ready != 0u && ext->ibl_sh_bda != 0ull && ext->ibl_mip_count > 0u) {
-        float  ibl_int  = ext->ibl_intensity;
-        float3 sh_diff  = lighting_eval_sh9(ext->ibl_sh_bda, wnrm) * ibl_int;
-        float3 F_ibl_d  = f0 + (max(float3(1.0 - rgh), f0) - f0) * pow(1.0 - ndv, 5.0);
-        float3 sp_ibl   = lighting_eval_ibl_specular(
-            g_ibl_env, g_ibl_brdf_lut, refl_w, ndv, rgh, f0, ext->ibl_mip_count, spec_occ, ibl_int);
-        ibl = alb_lin * (float3(1.0) - F_ibl_d) * sh_diff * ao_mb + sp_ibl;
+    float3 ao_mb     = have_gi ? lighting_gtao_multibounce_gpu(ao, alb_lin) : float3(1.0);
+    float  spec_occ  = have_gi
+                     ? (tier2_plus
+                        ? refl_bent_cone_specular_occlusion(refl_w, eval_bent, ao, rgh)
+                        : clamp(pow(ndv + ao, exp2(-16.0 * rgh - 1.0)) - 1.0 + ao, 0.0, 1.0))
+                     : 1.0;
+
+    float3 spec_w_ibl, kD_ibl;
+    if (ibl_live || (tier2_plus && (dfg.x + dfg.y > 0.01))) {
+        brdf_ggx_ibl_weights(f0, dfg, spec_w_ibl, kD_ibl);
     } else {
-        float3 sky_amb  = lighting_eval_sky_studio(wnrm, sun_dir, sky_top, sky_horizon, sky_ground, 0.92);
-        float3 env_spec = lighting_eval_sky_studio(refl_w, sun_dir, sky_top, sky_horizon, sky_ground, rgh);
-        float3 F_ibl    = f0 + (max(float3(1.0 - rgh), f0) - f0) * pow(1.0 - ndv, 5.0);
-        ibl = alb_lin * sky_amb * (ao_mb * 0.62) + env_spec * F_ibl * (spec_occ * 0.65);
+        float3 F_ibl = f0 + (max(float3(1.0 - rgh), f0) - f0) * pow(1.0 - ndv, 5.0);
+        spec_w_ibl   = F_ibl * 0.65;
+        kD_ibl       = clamp(float3(1.0) - F_ibl, float3(0.0), float3(1.0));
     }
 
+    float3 env_spec_rad;
+    float3 sh_diff;
+    if (ibl_live) {
+        float ibl_int = ext->ibl_intensity;
+        float max_mip = max(float(ext->ibl_mip_count) - 1.0, 0.0);
+        float lod     = clamp(rgh * (1.25 - 0.25 * rgh) * max_mip, 0.0, max_mip);
+        sh_diff       = brdf_to_working_space(lighting_eval_sh9(ext->ibl_sh_bda, eval_bent) * ibl_int, wide_gamut);
+        env_spec_rad  = brdf_to_working_space(g_ibl_env.SampleLevel(lighting_oct_env_encode(refl_w), lod).rgb * ibl_int, wide_gamut);
+    } else {
+        sh_diff       = lighting_eval_sky_studio(eval_bent, sun_dir, sky_top, sky_horizon, sky_ground, 0.92) * 0.62;
+        env_spec_rad  = lighting_eval_sky_studio(refl_w, sun_dir, sky_top, sky_horizon, sky_ground, rgh);
+    }
+
+    float3 refl_rad = env_spec_rad * spec_occ;
+    if (tier2_plus && has_ssr) {
+        float2 screen_uv = clamp(frag.xy / float2(w, h), float2(0.0), float2(1.0));
+        float4 ssr_s     = g_ssr_tex.SampleLevel(screen_uv, 0.0);
+        float  ssr_mix   = clamp(ssr_s.a * smoothstep(0.52, 0.14, rgh), 0.0, 1.0);
+        refl_rad         = lerp(refl_rad, max(ssr_s.rgb, float3(0.0)), ssr_mix);
+    }
+
+    float3 diff_ibl_alb = tier2_plus ? brdf_eon_ibl_weight(alb_lin, ndv, rgh) : alb_lin;
+    float3 ibl          = diff_ibl_alb * kD_ibl * sh_diff * ao_mb + refl_rad * spec_w_ibl;
+
     float3 multi_l   = (has_hdr && has_ext && ext->light_count > 0u)
-                     ? lighting_eval_tiled_lights(pc.view.materials, frag.xy, wp, wnrm, view_dir, ndv, alb_lin, f0, rgh, spec_occ)
+                     ? lighting_eval_tiled_lights(pc.view.materials, frag.xy, wp, wnrm, view_dir, ndv,
+                                                  alb_lin, f0, rgh, spec_occ, tier2_plus, wide_gamut, ms_comp)
                      : float3(0.0);
 
-    float3 direct    = alb_lin * kD * (sun_col * (ndl * sun_vis))
-                     + sun_col * (D * V * F_sun * (ndl * sun_vis) * spec_occ);
+    float3 direct_d  = tier2_plus
+                     ? (brdf_eval_eon_diffuse(alb_lin, wnrm, view_dir, sun_dir, ndv, ndl, rgh) * (float3(1.0) - F_sun) * (sun_col * (ndl * sun_vis)))
+                     : (alb_lin * ((float3(1.0) - F_sun) * k_lighting_inv_pi) * (sun_col * (ndl * sun_vis)));
+    float3 direct    = direct_d + sun_col * (D * V * F_sun * ms_comp * (ndl * sun_vis * spec_occ));
     float3 gi_bounce = alb_lin * min(ind_rgb, float3(4.0)) * (k_lighting_inv_pi * 2.40);
 
     float3 floor_hdr = direct + multi_l + ibl + gi_bounce;

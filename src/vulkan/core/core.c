@@ -53,16 +53,8 @@ VulkanResult vulkan_context_init(VulkanContext *ctx) {
 
 void vulkan_context_shutdown(VulkanContext *ctx) {
     if (ctx != nullptr && ctx->is_initialized) {
-        // GPU work must finish before command pools or the device are destroyed.
-        if (ctx->device != VK_NULL_HANDLE) {
-            VkResult wait = vkDeviceWaitIdle(ctx->device);
-            if (wait != VK_SUCCESS) {
-                fprintf(stderr, "[Vulkan Error] vkDeviceWaitIdle during shutdown: %s (%d)\n",
-                        vulkan_vkresult_to_str(wait), (int)wait);
-            }
-        }
-        bda_system_shutdown(ctx);
-        vulkan_command_pool_destroy(ctx);
+        // vulkan_device_destroy waits for device idle once, tears down the BDA
+        // slabs, command pools, and pipeline cache, then destroys VkDevice.
         vulkan_device_destroy(ctx);
         vulkan_instance_destroy(ctx);
 

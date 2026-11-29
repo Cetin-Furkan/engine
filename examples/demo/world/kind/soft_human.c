@@ -1,8 +1,11 @@
 #include "world/kind/soft_human.h"
 #include "world/world_int.h"
 #include "frame/camera.h"
+#include "gpu/exec.h"
 #include "physics/physics.h"
 #include "scene/scene.h"
+#include "vulkan/bda.h"
+#include "vulkan/core.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -496,6 +499,50 @@ bool soft_human_step(uint32_t time_ms, uint32_t sim_dt_ms) {
     return s_soft.awake;
 }
 
+static void enqueue_gpu_avbd_deform(uint32_t deform_slot, const float inv_m[12],
+                                    const uint32_t *vert_indices, uint32_t node_count) {
+    if (deform_slot == 0u || node_count == 0u || node_count > K_GPU_EXEC_DEFORM_NODES ||
+        !physics_gpu_pose_owner()) {
+        return;
+    }
+    uint32_t avbd_vc = 0u;
+    uint64_t avbd_bda = physics_channel_solved_bda(PHYSICS_CHAN_3D_SOFT_BASE, &avbd_vc);
+    if (avbd_bda == 0ull || avbd_vc < s_soft.node_count) {
+        return;
+    }
+    uint64_t dst_slot_bda = scene_deform_slot_bda(deform_slot);
+    if (dst_slot_bda == 0ull) {
+        return;
+    }
+    VulkanContext *vk = vulkan_get_context();
+    BdaSlice map_sl = bda_alloc_transient(vk, (VkDeviceSize)sizeof(GpuExecDeformMap), 64u);
+    if (map_sl.cpu == nullptr || map_sl.gpu == 0ull) {
+        return;
+    }
+    GpuExecDeformMap map = {0};
+    map.inv_m[0]   = inv_m[0]; map.inv_m[1] = inv_m[1]; map.inv_m[2] = inv_m[2];
+    map.inv_m[3]   = inv_m[4]; map.inv_m[4] = inv_m[5]; map.inv_m[5] = inv_m[6];
+    map.inv_m[6]   = inv_m[8]; map.inv_m[7] = inv_m[9]; map.inv_m[8] = inv_m[10];
+    map.node_count = node_count;
+    map.debug_heat = s_soft.heatmap_on ? 0.78f : 0.0f;
+    map.flags      = 1u;
+    for (uint32_t k = 0u; k < node_count; ++k) {
+        uint32_t idx = vert_indices[k];
+        if (idx >= avbd_vc) {
+            return;
+        }
+        map.vert_idx[k]      = idx;
+        map.world_rest[k][0] = s_soft.nodes[idx].world_rest[0];
+        map.world_rest[k][1] = s_soft.nodes[idx].world_rest[1];
+        map.world_rest[k][2] = s_soft.nodes[idx].world_rest[2];
+        map.world_rest[k][3] = 0.0f;
+    }
+    memcpy(map_sl.cpu, &map, sizeof map);
+    GpuExecInst inst = gpu_exec_make_avbd_deform(
+        avbd_bda, dst_slot_bda, (uint64_t)map_sl.gpu, node_count, 0u, 0u);
+    (void)gpu_exec_enqueue(&inst);
+}
+
 uint32_t soft_human_submit_part_deform(uint32_t part_idx, const float part_world_m[12]) {
     if (!s_soft.active || part_idx >= SOFT_PART_COUNT || part_world_m == nullptr) {
         return 0u;
@@ -515,7 +562,9 @@ uint32_t soft_human_submit_part_deform(uint32_t part_idx, const float part_world
     }
 
     SceneDeformNode local_nodes[K_SCENE_DEFORM_MAX_NODES];
+    uint32_t vert_idx[K_SCENE_DEFORM_MAX_NODES];
     for (uint32_t k = 0u; k < cnt; ++k) {
+        vert_idx[k] = beg + k;
         const SoftNode *n = &s_soft.nodes[beg + k];
         float wdx = n->world_pos[0] - n->world_rest[0];
         float wdy = n->world_pos[1] - n->world_rest[1];
@@ -534,7 +583,9 @@ uint32_t soft_human_submit_part_deform(uint32_t part_idx, const float part_world
         };
     }
 
-    return scene_submit_deform_field(local_nodes, cnt, s_soft.heatmap_on ? 0.78f : 0.0f);
+    uint32_t slot = scene_submit_deform_field(local_nodes, cnt, s_soft.heatmap_on ? 0.78f : 0.0f);
+    enqueue_gpu_avbd_deform(slot, inv_m, vert_idx, cnt);
+    return slot;
 }
 
 uint32_t soft_human_submit_root_deform(uint32_t part_idx, const float root_world_m[12]) {
@@ -615,7 +666,9 @@ uint32_t soft_human_submit_root_deform(uint32_t part_idx, const float root_world
         };
     }
 
-    return scene_submit_deform_field(root_nodes, out_n, s_soft.heatmap_on ? 0.78f : 0.0f);
+    uint32_t slot = scene_submit_deform_field(root_nodes, out_n, s_soft.heatmap_on ? 0.78f : 0.0f);
+    enqueue_gpu_avbd_deform(slot, inv_m, chosen, out_n);
+    return slot;
 }
 
 static void quat_inv_rot(const float q[4], const float v[3], float out[3]) {

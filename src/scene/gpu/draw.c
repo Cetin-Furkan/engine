@@ -1,4 +1,5 @@
 #include "scene_gpu_int.h"
+#include "gpu/exec.h"
 #include "lighting/lighting.h"
 #include "texture/texture.h"
 #include <math.h>
@@ -7,32 +8,36 @@
 void scene_begin_frame(uint32_t width, uint32_t height, const SceneViewParams *view) {
     (void)width;
     (void)height;
-    g_scene.prepared_this_frame = false;
+    g_scene.prepared_this_frame      = false;
+    g_scene.shadow_culled_this_frame = false;
+    g_scene.shadow_cascade_count     = 0u;
     if (!g_scene.ready || view == nullptr) {
-        g_scene.cur_instances    = 0u;
-        g_scene.cur_work_items   = 0u;
-        g_scene.cur_blend_items  = 0u;
-        g_scene.cur_deform_slots = 0u;
-        g_scene.cur_skin_slots   = 0u;
-        g_scene.cur_skin_bones   = 0u;
-        g_scene.blend_entry_cnt  = 0u;
-        g_scene.any_two_sided    = false;
-        g_scene.any_alpha_mask   = false;
-        g_scene.any_skinned      = false;
+        g_scene.cur_instances      = 0u;
+        g_scene.cur_work_items     = 0u;
+        g_scene.cur_blend_items    = 0u;
+        g_scene.cur_deform_slots   = 0u;
+        g_scene.cur_skin_slots     = 0u;
+        g_scene.cur_skin_bones     = 0u;
+        g_scene.blend_entry_cnt    = 0u;
+        g_scene.any_two_sided      = false;
+        g_scene.any_real_two_sided = false;
+        g_scene.any_alpha_mask     = false;
+        g_scene.any_skinned        = false;
         return;
     }
-    g_scene.frame_slot       = (uint32_t)(g_scene.frame_counter % K_SCENE_CULL_RING_SLOTS);
-    g_scene.cur_instances    = 0u;
-    g_scene.cur_work_items   = 0u;
-    g_scene.cur_blend_items  = 0u;
-    g_scene.cur_deform_slots = 0u;
-    g_scene.cur_skin_slots   = 0u;
-    g_scene.cur_skin_bones   = 0u;
-    g_scene.blend_entry_cnt  = 0u;
-    g_scene.any_two_sided    = false;
-    g_scene.any_alpha_mask   = false;
-    g_scene.any_skinned      = false;
-    g_scene.cur_view         = *view;
+    g_scene.frame_slot         = (uint32_t)(g_scene.frame_counter % K_SCENE_CULL_RING_SLOTS);
+    g_scene.cur_instances      = 0u;
+    g_scene.cur_work_items     = 0u;
+    g_scene.cur_blend_items    = 0u;
+    g_scene.cur_deform_slots   = 0u;
+    g_scene.cur_skin_slots     = 0u;
+    g_scene.cur_skin_bones     = 0u;
+    g_scene.blend_entry_cnt    = 0u;
+    g_scene.any_two_sided      = false;
+    g_scene.any_real_two_sided = false;
+    g_scene.any_alpha_mask     = false;
+    g_scene.any_skinned        = false;
+    g_scene.cur_view           = *view;
     if (g_scene.gpu_ready && g_scene.cull_buf.map != nullptr) {
         SceneCullSlot *cslot = scene_cull_slot_cpu(g_scene.frame_slot);
         cslot->skin_palette.total_bones = 0u;
@@ -359,7 +364,8 @@ static void submit_instance_impl(uint32_t mesh_id, const float world_m[12],
         }
     }
     if (!is_blend && (flags & SCENE_INST_FLAG_TWO_SIDED) != 0u) {
-        g_scene.any_two_sided = true;
+        g_scene.any_two_sided      = true;
+        g_scene.any_real_two_sided = true;
     }
     if (!is_blend && (flags & SCENE_INST_FLAG_ALPHA_MASK) != 0u) {
         g_scene.any_alpha_mask = true;
@@ -477,6 +483,17 @@ uint32_t scene_submit_deform_field(const SceneDeformNode *nodes,
     return idx + 1u;
 }
 
+uint64_t scene_deform_slot_bda(uint32_t deform_slot) {
+    if (!g_scene.ready || !g_scene.gpu_ready || g_scene.cull_buf.address == 0ull ||
+        deform_slot == 0u || deform_slot > g_scene.cur_deform_slots ||
+        deform_slot > K_SCENE_MAX_DEFORM_SLOTS) {
+        return 0ull;
+    }
+    return scene_cull_slot_bda(g_scene.frame_slot) +
+           offsetof(SceneCullSlot, deform_slots) +
+           (uint64_t)(deform_slot - 1u) * sizeof(SceneDeformSlot);
+}
+
 uint32_t scene_submit_skin_palette(const float bone_matrices[][12], uint32_t bone_count,
                                    float max_joint_pad) {
     if (!g_scene.ready || !g_scene.gpu_ready || g_scene.cull_buf.map == nullptr ||
@@ -583,6 +600,16 @@ static void cmd_push_resolve_descriptors(VkCommandBuffer cmd, VkPipelineLayout l
     VkImageLayout gi_layout  = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     lighting_get_gi_descriptor(&gi_view, &gi_sampler, &gi_layout);
 
+    VkImageView   ssr_view    = VK_NULL_HANDLE;
+    VkSampler     ssr_sampler = VK_NULL_HANDLE;
+    VkImageLayout ssr_layout  = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    lighting_get_ssr_descriptor(&ssr_view, &ssr_sampler, &ssr_layout);
+
+    VkImageView   raw_sh_view    = VK_NULL_HANDLE;
+    VkSampler     raw_sh_sampler = VK_NULL_HANDLE;
+    VkImageLayout raw_sh_layout  = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    lighting_shadow_get_raw_descriptor(&raw_sh_view, &raw_sh_sampler, &raw_sh_layout);
+
     VkDescriptorImageInfo vis_info = {
         .sampler     = VK_NULL_HANDLE,
         .imageView   = vis_view,
@@ -610,7 +637,17 @@ static void cmd_push_resolve_descriptors(VkCommandBuffer cmd, VkPipelineLayout l
         .imageView   = gi_view,
         .imageLayout = gi_layout,
     };
-    VkWriteDescriptorSet writes[5] = {
+    VkDescriptorImageInfo ssr_info = {
+        .sampler     = ssr_sampler,
+        .imageView   = ssr_view,
+        .imageLayout = ssr_layout,
+    };
+    VkDescriptorImageInfo raw_sh_info = {
+        .sampler     = raw_sh_sampler,
+        .imageView   = raw_sh_view,
+        .imageLayout = raw_sh_layout,
+    };
+    VkWriteDescriptorSet writes[7] = {
         {
             .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet          = VK_NULL_HANDLE,
@@ -656,8 +693,26 @@ static void cmd_push_resolve_descriptors(VkCommandBuffer cmd, VkPipelineLayout l
             .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             .pImageInfo      = &gi_info,
         },
+        {
+            .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet          = VK_NULL_HANDLE,
+            .dstBinding      = 5u,
+            .dstArrayElement = 0u,
+            .descriptorCount = 1u,
+            .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo      = &ssr_info,
+        },
+        {
+            .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet          = VK_NULL_HANDLE,
+            .dstBinding      = 6u,
+            .dstArrayElement = 0u,
+            .descriptorCount = 1u,
+            .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo      = &raw_sh_info,
+        },
     };
-    vulkan_cmd_push_descriptors(g_scene.vk, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0u, 5u, writes);
+    vulkan_cmd_push_descriptors(g_scene.vk, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0u, 7u, writes);
 }
 
 static void bind_bindless_set(VkCommandBuffer cmd, VkPipelineLayout layout) {
@@ -669,7 +724,7 @@ static void bind_bindless_set(VkCommandBuffer cmd, VkPipelineLayout layout) {
 }
 
 static void emit_indirect_draws(VkCommandBuffer cmd, VkPipelineLayout layout, uint32_t phase,
-                                uint32_t width, uint32_t height) {
+                                uint32_t width, uint32_t height, uint32_t extra_draw_flags) {
     const bool full_indirect = g_scene.vk->device_info.supports_draw_indirect_count &&
                                g_scene.vk->device_info.supports_multi_draw_indirect &&
                                g_scene.vk->device_info.supports_draw_indirect_first_instance;
@@ -683,7 +738,7 @@ static void emit_indirect_draws(VkCommandBuffer cmd, VkPipelineLayout layout, ui
         .width          = width,
         .height         = height,
         .phase_cmd_mode = full_indirect ? 0u : (phase == 0u ? 1u : 2u),
-        .draw_flags     = g_scene.any_two_sided ? 1u : 0u,
+        .draw_flags     = (g_scene.any_two_sided ? 1u : 0u) | extra_draw_flags,
         .view           = g_scene.cur_view,
     };
 
@@ -752,7 +807,7 @@ static void record_offscreen_pass(VkCommandBuffer cmd, uint32_t width, uint32_t 
     VkRect2D sc = { .offset = { 0, 0 }, .extent = { width, height } };
     vkCmdSetViewport(cmd, 0u, 1u, &vp);
     vkCmdSetScissor(cmd, 0u, 1u, &sc);
-    emit_indirect_draws(cmd, g_scene.draw_layout, phase, width, height);
+    emit_indirect_draws(cmd, g_scene.draw_layout, phase, width, height, 0u);
     vkCmdEndRendering(cmd);
 }
 
@@ -780,9 +835,15 @@ static void record_hiz_pyramid(VkCommandBuffer cmd, bool commit_prev) {
         .persp         = g_scene.cur_view.persp,
     };
     vulkan_cmd_push(cmd, g_scene.hiz_layout, VK_SHADER_STAGE_COMPUTE_BIT, sizeof p0, &p0);
-    uint32_t wg_x = (g_scene.hiz_hdr_cpu.mips[0].width + 15u) / 16u;
-    uint32_t wg_y = (g_scene.hiz_hdr_cpu.mips[0].height + 15u) / 16u;
-    vkCmdDispatch(cmd, wg_x, wg_y, 1u);
+    if (commit_prev) {
+        const VkDeviceSize cmd_off = scene_cull_slot_buf_offset(g_scene.frame_slot) +
+                                     offsetof(SceneCullSlot, hiz_rebuild_cmd);
+        vkCmdDispatchIndirect(cmd, g_scene.cull_buf.buffer, cmd_off);
+    } else {
+        uint32_t wg_x = (g_scene.hiz_hdr_cpu.mips[0].width + 15u) / 16u;
+        uint32_t wg_y = (g_scene.hiz_hdr_cpu.mips[0].height + 15u) / 16u;
+        vkCmdDispatch(cmd, wg_x, wg_y, 1u);
+    }
 
     VkMemoryBarrier2 mid_bar = {
         .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -870,7 +931,8 @@ void scene_prepare_draw(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
         if (g_scene.hiz_policy == SCENE_HIZ_ON) {
             want_hiz = true;
         } else if (g_scene.hiz_policy == SCENE_HIZ_AUTO) {
-            want_hiz = (g_scene.cur_work_items >= hiz_auto_min) || g_scene.any_skinned;
+            bool tier_hiz = lighting_tier_config(lighting_get_tier())->prefer_scene_hiz;
+            want_hiz = (g_scene.cur_work_items >= hiz_auto_min) || g_scene.any_skinned || tier_hiz;
         }
     }
 
@@ -899,9 +961,21 @@ void scene_prepare_draw(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
         g_scene.hiz_header_dirty = false;
     }
 
+    // Flush any GPU-side pre-cull instructions enqueued during submission
+    // (e.g., GPU_OP_AVBD_TO_SCENE_DEFORM writing live soft-body displacements into deform_slots[]).
+    (void)gpu_exec_record(cmd);
+
+    const uint64_t slot_bda = scene_cull_slot_bda(g_scene.frame_slot);
+    const VkDeviceSize slot_off = scene_cull_slot_buf_offset(g_scene.frame_slot);
+    SceneCullSlot *cslot_hdr = scene_cull_slot_cpu(g_scene.frame_slot);
+    memset(cslot_hdr, 0, offsetof(SceneCullSlot, phase1_cmds));
+    cslot_hdr->active_meshlets = g_scene.cur_work_items;
+
+    const uint32_t cull_wgs = (g_scene.cur_work_items + 255u) / 256u;
+
     SceneCullPush cull_p1 = {
         .meshlets_bda  = g_scene.geom_slab.address + K_SCENE_SLAB_OFF_MESHLETS,
-        .cull_slot_bda = scene_cull_slot_bda(g_scene.frame_slot),
+        .cull_slot_bda = slot_bda,
         .hiz_bda       = use_hiz ? g_scene.hiz_buf.address : 0ull,
         .qx            = g_scene.cur_view.qx,
         .qy            = g_scene.cur_view.qy,
@@ -920,7 +994,33 @@ void scene_prepare_draw(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
     };
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_scene.cull_pipe);
     vulkan_cmd_push(cmd, g_scene.cull_layout, VK_SHADER_STAGE_COMPUTE_BIT, sizeof cull_p1, &cull_p1);
-    vkCmdDispatch(cmd, 1u, 1u, 1u);
+    vkCmdDispatch(cmd, cull_wgs, 1u, 1u);
+
+    // Autonomous GPU 4-Cascade Shadow Meshlet Culling (runs in parallel across cascades,
+    // replacing the CPU per-instance frustum loop in scene_draw_shadow with DrawIndirectCount).
+    const bool full_indirect = g_scene.vk->device_info.supports_draw_indirect_count &&
+                               g_scene.vk->device_info.supports_multi_draw_indirect &&
+                               g_scene.vk->device_info.supports_draw_indirect_first_instance;
+    float sun_dir[3] = { 0.0f, 0.0f, 1.0f };
+    uint32_t csm_cascades = 0u;
+    if (full_indirect &&
+        lighting_prepare_csm_plan(g_scene.shadow_clip_vps, sun_dir, &csm_cascades) &&
+        csm_cascades > 0u && csm_cascades <= K_SCENE_MAX_SHADOW_CASCADES) {
+        memcpy(cslot_hdr->shadow_vps, g_scene.shadow_clip_vps, sizeof cslot_hdr->shadow_vps);
+        cslot_hdr->shadow_sun_dir[0] = sun_dir[0];
+        cslot_hdr->shadow_sun_dir[1] = sun_dir[1];
+        cslot_hdr->shadow_sun_dir[2] = sun_dir[2];
+        cslot_hdr->shadow_sun_dir[3] = 0.0f;
+
+        SceneCullPush cull_sh = cull_p1;
+        cull_sh.phase      = 2u;
+        cull_sh.enable_hiz = g_scene.any_real_two_sided ? 0u : 1u;
+        vulkan_cmd_push(cmd, g_scene.cull_layout, VK_SHADER_STAGE_COMPUTE_BIT, sizeof cull_sh, &cull_sh);
+        vkCmdDispatch(cmd, cull_wgs, csm_cascades, 1u);
+
+        g_scene.shadow_culled_this_frame = true;
+        g_scene.shadow_cascade_count     = csm_cascades;
+    }
 
     VkMemoryBarrier2 cull1_bar = {
         .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -1070,12 +1170,37 @@ void scene_prepare_draw(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
 
     record_hiz_pyramid(cmd, false);
 
-    SceneCullPush cull_p2 = cull_p1;
-    cull_p2.phase = 1u;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_scene.cull_pipe);
-    vulkan_cmd_push(cmd, g_scene.cull_layout, VK_SHADER_STAGE_COMPUTE_BIT, sizeof cull_p2, &cull_p2);
-    vkCmdDispatch(cmd, 1u, 1u, 1u);
+    // Autonomous GPU-driven indirect dispatch sizing for Phase 2 Cull (0 WGs if rejected == 0).
+    GpuExecInst p2_inst = gpu_exec_make_dispatch_1d(
+        slot_bda + offsetof(SceneCullSlot, rejected_count),
+        slot_bda + offsetof(SceneCullSlot, phase2_cull_cmd),
+        256u, 1u, 1u, g_scene.cur_work_items, GPU_EXEC_FLAG_NONE);
+    if (gpu_exec_enqueue(&p2_inst) && gpu_exec_record(cmd) > 0u) {
+        SceneCullPush cull_p2 = cull_p1;
+        cull_p2.phase = 1u;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_scene.cull_pipe);
+        vulkan_cmd_push(cmd, g_scene.cull_layout, VK_SHADER_STAGE_COMPUTE_BIT, sizeof cull_p2, &cull_p2);
+        vkCmdDispatchIndirect(cmd, g_scene.cull_buf.buffer,
+                              slot_off + offsetof(SceneCullSlot, phase2_cull_cmd));
+    } else {
+        SceneCullPush cull_p2 = cull_p1;
+        cull_p2.phase = 1u;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_scene.cull_pipe);
+        vulkan_cmd_push(cmd, g_scene.cull_layout, VK_SHADER_STAGE_COMPUTE_BIT, sizeof cull_p2, &cull_p2);
+        vkCmdDispatch(cmd, cull_wgs, 1u, 1u);
+    }
     vkCmdPipelineBarrier2(cmd, &cull1_dep);
+
+    // Autonomous GPU-driven conditional dispatch sizing for Phase-2 Hi-Z rebuild (0 WGs if phase2_draws == 0).
+    const uint32_t hiz_wg_x = (g_scene.hiz_hdr_cpu.mips[0].width + 15u) / 16u;
+    const uint32_t hiz_wg_y = (g_scene.hiz_hdr_cpu.mips[0].height + 15u) / 16u;
+    GpuExecInst hiz_inst = gpu_exec_make_dispatch_cond(
+        slot_bda + offsetof(SceneCullSlot, phase2_draw_count),
+        slot_bda + offsetof(SceneCullSlot, hiz_rebuild_cmd),
+        hiz_wg_x, hiz_wg_y, 1u, GPU_EXEC_FLAG_NONE);
+    if (!gpu_exec_enqueue(&hiz_inst) || gpu_exec_record(cmd) == 0u) {
+        cslot_hdr->hiz_rebuild_cmd = (VkDispatchIndirectCommand){ hiz_wg_x, hiz_wg_y, 1u };
+    }
 
     if (unified) {
         VkMemoryBarrier2 att_mem = {
@@ -1180,80 +1305,44 @@ void scene_draw_shadow(VkCommandBuffer cmd, const float light_clip_vp[16]) {
     if (!vulkan_gfx_bind(g_scene.vk, cmd, &g_scene.shadow_gfx)) {
         return;
     }
-    // Backface-cull solid shadow casters (cuts shadow rasterization by ~50% with zero acne!)
-    vkCmdSetCullMode(cmd, g_scene.any_two_sided ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT);
+    // Backface-cull solid shadow casters (scene_shadow.vert fixes flipped winding automatically).
+    vkCmdSetCullMode(cmd, g_scene.any_real_two_sided ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT);
+
+    int matched_cascade = -1;
+    if (g_scene.shadow_culled_this_frame) {
+        for (uint32_t c = 0u; c < g_scene.shadow_cascade_count; ++c) {
+            if (memcmp(g_scene.shadow_clip_vps[c], light_clip_vp, 16u * sizeof(float)) == 0) {
+                matched_cascade = (int)c;
+                break;
+            }
+        }
+    }
+
     SceneShadowPush push = {
         .meshlets_bda  = g_scene.geom_slab.address + K_SCENE_SLAB_OFF_MESHLETS,
         .vertices_bda  = g_scene.geom_slab.address + K_SCENE_SLAB_OFF_VERTICES,
         .triangles_bda = g_scene.geom_slab.address + K_SCENE_SLAB_OFF_TRIANGLES,
         .cull_slot_bda = scene_cull_slot_bda(g_scene.frame_slot),
+        .indirect_mode = (matched_cascade >= 0) ? 1u : 0u,
     };
     memcpy(push.light_vp, light_clip_vp, sizeof push.light_vp);
     vulkan_cmd_push(cmd, g_scene.shadow_layout, VK_SHADER_STAGE_VERTEX_BIT, sizeof push, &push);
 
-    // Per-cascade orthographic frustum culling over active instances: skips off-cascade casters!
-    const float sx = sqrtf(light_clip_vp[0]*light_clip_vp[0] + light_clip_vp[1]*light_clip_vp[1] + light_clip_vp[2]*light_clip_vp[2]);
-    const float sy = sqrtf(light_clip_vp[4]*light_clip_vp[4] + light_clip_vp[5]*light_clip_vp[5] + light_clip_vp[6]*light_clip_vp[6]);
-    const float sz = sqrtf(light_clip_vp[8]*light_clip_vp[8] + light_clip_vp[9]*light_clip_vp[9] + light_clip_vp[10]*light_clip_vp[10]);
-
-    const SceneCullSlot *cslot = scene_cull_slot_cpu(g_scene.frame_slot);
-    uint32_t work_cursor  = 0u;
-    uint32_t run_start    = 0u;
-    uint32_t run_count    = 0u;
-    uint32_t run_max_tris = 0u;
-
-    for (uint32_t i = 0u; i < g_scene.cur_instances; ++i) {
-        const SceneInstance *inst = &cslot->instances[i];
-        if ((inst->flags & SCENE_INST_FLAG_ALPHA_BLEND) != 0u) {
-            continue;
-        }
-        const uint32_t ml_n = inst->meshlet_count;
-        const uint32_t mt   = (inst->mesh_id < g_scene.mesh_count && g_scene.meshes[inst->mesh_id].max_ml_tris > 0u)
-                            ? g_scene.meshes[inst->mesh_id].max_ml_tris
-                            : K_SCENE_MESHLET_MAX_TRIS;
-        const float cx = g_scene.inst_bounds[i][0];
-        const float cy = g_scene.inst_bounds[i][1];
-        const float cz = g_scene.inst_bounds[i][2];
-        float skin_pad = 0.0f;
-        if ((inst->flags & SCENE_INST_FLAG_SKINNED) != 0u) {
-            uint32_t sk_slot = (inst->deform_slot >> 8u) & 0xFFu;
-            if (sk_slot == 0u) sk_slot = 1u;
-            if (sk_slot <= g_scene.cur_skin_slots && sk_slot <= K_SCENE_MAX_SKIN_SLOTS) {
-                skin_pad = cslot->skin_palette.slots[sk_slot - 1u].max_joint_pad * inst->bound_scale + 4.0f;
-            } else {
-                skin_pad = 18.0f;
-            }
-        }
-        const float r  = g_scene.inst_bounds[i][3] + skin_pad;
-
-        const float lx = light_clip_vp[0]*cx + light_clip_vp[1]*cy + light_clip_vp[2]*cz + light_clip_vp[3];
-        const float ly = light_clip_vp[4]*cx + light_clip_vp[5]*cy + light_clip_vp[6]*cz + light_clip_vp[7];
-        const float lz = light_clip_vp[8]*cx + light_clip_vp[9]*cy + light_clip_vp[10]*cz + light_clip_vp[11];
-        const bool visible = (fabsf(lx) <= 1.0f + r * sx) &&
-                             (fabsf(ly) <= 1.0f + r * sy) &&
-                             (lz + r * sz >= 0.0f && lz - r * sz <= 1.0f);
-
-        if (visible) {
-            // Split batch if vertex count differs materially so low-tri streaming chunks
-            // never launch 372 wasted vertex slots per meshlet!
-            if (run_count > 0u && mt != run_max_tris) {
-                vkCmdDraw(cmd, run_max_tris * 3u, run_count, 0u, run_start);
-                run_count = 0u;
-            }
-            if (run_count == 0u) {
-                run_start    = work_cursor;
-                run_max_tris = mt;
-            }
-            run_count += ml_n;
-        } else if (run_count > 0u) {
-            vkCmdDraw(cmd, run_max_tris * 3u, run_count, 0u, run_start);
-            run_count = 0u;
-        }
-        work_cursor += ml_n;
+    if (matched_cascade >= 0) {
+        const VkDeviceSize base_off  = scene_cull_slot_buf_offset(g_scene.frame_slot);
+        const VkDeviceSize cmds_off  = base_off + offsetof(SceneCullSlot, shadow_cmds) +
+                                       (VkDeviceSize)(uint32_t)matched_cascade *
+                                           K_SCENE_MAX_SHADOW_DRAWS * sizeof(SceneDrawIndirectCmd);
+        const VkDeviceSize count_off = base_off + offsetof(SceneCullSlot, shadow_draw_count) +
+                                       (VkDeviceSize)(uint32_t)matched_cascade * sizeof(uint32_t);
+        vkCmdDrawIndirectCount(cmd, g_scene.cull_buf.buffer, cmds_off,
+                               g_scene.cull_buf.buffer, count_off,
+                               g_scene.cur_work_items, sizeof(SceneDrawIndirectCmd));
+        return;
     }
-    if (run_count > 0u) {
-        vkCmdDraw(cmd, run_max_tris * 3u, run_count, 0u, run_start);
-    }
+
+    // Fallback path for non-CSM external shadow matrices.
+    vkCmdDraw(cmd, K_SCENE_MESHLET_MAX_TRIS * 3u, g_scene.cur_work_items, 0u, 0u);
 }
 
 static void draw_translucent_pass(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
@@ -1311,30 +1400,37 @@ void scene_draw_opaque(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
             g_scene.screen_last_pt = g_scene.cur_signal_point;
         }
     } else {
-        // Fast MSAA Depth Pre-Pass (0 fragment work) when all opaque draws are solid single-sided:
-        // primes exact Reverse-Z depth so Intel Xe Hardware Early-Z discards 100% of overdraw
-        // during the heavy PBR+SSS+CSM+GI pass via dynamic depthWrite=FALSE, depthCompare=EQUAL!
+        // Always-on MSAA Depth Pre-Pass (0 fragment work): primes exact Reverse-Z depth
+        // for 100% of solid opaque single-sided (+ flipped) and two-sided geometry so Intel Xe
+        // Hardware Early-Z discards overdraw before the heavy PBR+POM+PCSS+SSR+GI shader runs!
         bool did_zpre = false;
-        if (!g_scene.any_alpha_mask && !g_scene.any_two_sided &&
-            vulkan_gfx_bind(g_scene.vk, cmd, &g_scene.zpre_gfx)) {
+        if (vulkan_gfx_bind(g_scene.vk, cmd, &g_scene.zpre_gfx)) {
             vkCmdSetCullMode(cmd, VK_CULL_MODE_BACK_BIT);
-            emit_indirect_draws(cmd, g_scene.draw_layout, 0u, width, height);
+            emit_indirect_draws(cmd, g_scene.draw_layout, 0u, width, height, 2u);
             if (g_scene.used_hiz_this_frame) {
-                emit_indirect_draws(cmd, g_scene.draw_layout, 1u, width, height);
+                emit_indirect_draws(cmd, g_scene.draw_layout, 1u, width, height, 2u);
+            }
+            if (g_scene.any_real_two_sided) {
+                vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
+                emit_indirect_draws(cmd, g_scene.draw_layout, 0u, width, height, 4u);
+                if (g_scene.used_hiz_this_frame) {
+                    emit_indirect_draws(cmd, g_scene.draw_layout, 1u, width, height, 4u);
+                }
             }
             did_zpre = true;
         }
         if (vulkan_gfx_bind(g_scene.vk, cmd, &g_scene.meshlet_gfx)) {
             vkCmdSetCullMode(cmd, g_scene.any_two_sided ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT);
-            if (did_zpre) {
+            if (did_zpre && !g_scene.any_alpha_mask) {
                 vkCmdSetDepthWriteEnable(cmd, VK_FALSE);
                 vkCmdSetDepthCompareOp(cmd, VK_COMPARE_OP_EQUAL);
             }
             lighting_bind_shadow(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_scene.meshlet_layout);
             bind_bindless_set(cmd, g_scene.meshlet_layout);
-            emit_indirect_draws(cmd, g_scene.meshlet_layout, 0u, width, height);
+            const uint32_t ml_flags = g_scene.any_two_sided ? 1u : 0u;
+            emit_indirect_draws(cmd, g_scene.meshlet_layout, 0u, width, height, ml_flags);
             if (g_scene.used_hiz_this_frame) {
-                emit_indirect_draws(cmd, g_scene.meshlet_layout, 1u, width, height);
+                emit_indirect_draws(cmd, g_scene.meshlet_layout, 1u, width, height, ml_flags);
             }
         }
     }

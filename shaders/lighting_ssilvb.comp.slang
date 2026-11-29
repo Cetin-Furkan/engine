@@ -11,7 +11,7 @@ RWTexture2D<float4> g_gi_out;
 
 groupshared LightingFrameHeader s_hdr;
 groupshared LightingShadowBlock s_sb;
-// 12x12 padded halo tile for seam-free 13-tap 5x5 diamond cross-bilateral filtering across all workgroup borders
+// 12x12 padded FP32 halo tile for seam-free 13-tap 5x5 diamond cross-bilateral filtering (zero bank conflicts)
 groupshared float  s_halo_vz[144];
 groupshared float3 s_halo_nrm[144];
 groupshared float  s_halo_ao[144];
@@ -293,7 +293,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
         return;
     }
 
-    if (pc.flags != 0u) {
+    if (pc.flags == 1u) {
         run_seamless_denoise_pass(hdr, sb.persp, tid, gtid, gid);
         return;
     }
@@ -453,7 +453,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
     float  ao_cur       = (vis_weight > 1.0e-4) ? clamp(vis_accum * inv_w, 0.0, 1.0) : 1.0;
     float3 bent_cur     = dot(bent_accum, bent_accum) > 1.0e-5 ? normalize(bent_accum) : center_vnrm;
     bool   ground_probe = (hdr.has_ground != 0u && hdr.terrain_dir_bda == 0ull &&
-                           (ctex.alb_flags >> 24u) == 3u && center_wnrm.z > 0.5);
+                           ((ctex.alb_flags >> 24u) & 0x3u) == 3u && center_wnrm.z > 0.5);
     float3 local_bounce = ind_accum * inv_w * 1.65;
     float3 far_hrc_irr  = sample_hrc_c0_irradiance(hdr, center_uv, center_wnrm, ao_cur, ground_probe);
     float3 irr_cur      = max(local_bounce + far_hrc_irr, float3(0.0));

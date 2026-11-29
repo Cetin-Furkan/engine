@@ -53,6 +53,7 @@ typedef enum PbrMaterialFlags : uint32_t {
     PBR_MAT_FLAG_HAS_CLEARCOAT  = 1u << 10,
     PBR_MAT_FLAG_HAS_ANISOTROPY = 1u << 11,
     PBR_MAT_FLAG_HAS_SSS        = 1u << 12,
+    PBR_MAT_FLAG_HAS_POM        = 1u << 13, // Normal map alpha carries relief heightfield [0..1]
 } PbrMaterialFlags;
 
 // 128-byte BDA PBR material record (matches shaders/pbr_bindless.slang byte-for-byte).
@@ -116,6 +117,17 @@ static inline uint32_t texture_pbr_pack_sss(float r, float g, float b, float str
          | (texture_pbr_pack_u8_clamped(g) << 8u)
          | (texture_pbr_pack_u8_clamped(b) << 16u)
          | (texture_pbr_pack_u8_clamped(strength) << 24u);
+}
+
+// Pack Parallax Occlusion Mapping height scale [0..0.16] UV units & micro-shadow strength [0..1]
+// into the upper 16 bits of PbrMaterialGpu.flags (zero struct bloat; preserves 128-byte ABI).
+static inline uint32_t texture_pbr_pack_pom_flags(float height_scale_uv, float self_shadow_strength) {
+    const uint32_t depth_u8  = texture_pbr_pack_u8_clamped(height_scale_uv * (1.0f / 0.16f));
+    if (depth_u8 == 0u) {
+        return 0u;
+    }
+    const uint32_t shadow_u8 = texture_pbr_pack_u8_clamped(self_shadow_strength);
+    return PBR_MAT_FLAG_HAS_POM | (depth_u8 << 16u) | (shadow_u8 << 24u);
 }
 
 typedef struct TextureBenchStats {

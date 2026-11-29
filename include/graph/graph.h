@@ -14,10 +14,11 @@
 // ============================================================================
 
 enum : uint32_t {
-    RG_MAX_PASSES       = 24u,
-    RG_MAX_RESOURCES    = 32u,
-    RG_MAX_PASS_ACCESS  = 10u,
-    RG_MAX_BARRIERS     = 16u,
+    RG_MAX_PASSES       = 32u,
+    RG_MAX_RESOURCES    = 48u,
+    RG_MAX_PASS_ACCESS  = 12u,
+    RG_MAX_BARRIERS     = 24u,
+    RG_MAX_MEM_BARRIERS = 4u,
     RG_INVALID_RES      = 0xFFFFFFFFu,
 };
 
@@ -29,12 +30,13 @@ typedef enum : uint32_t {
 } RgResKind;
 
 typedef enum : uint32_t {
-    RG_PASS_COMPUTE = 0u,
-    RG_PASS_SHADOW  = 1u,
-    RG_PASS_GI      = 2u,
-    RG_PASS_SCENE   = 3u,
-    RG_PASS_POST    = 4u,
-    RG_PASS_OVERLAY = 5u,
+    RG_PASS_COMPUTE  = 0u,
+    RG_PASS_SHADOW   = 1u,
+    RG_PASS_GI       = 2u,
+    RG_PASS_SCENE    = 3u,
+    RG_PASS_POST     = 4u,
+    RG_PASS_OVERLAY  = 5u,
+    RG_PASS_TRANSFER = 6u,
 } RgPassType;
 
 typedef enum : uint32_t {
@@ -51,6 +53,10 @@ typedef enum : uint32_t {
     RG_USE_FRAG_SAMPLED     = 10u, // Sampled image read in fragment shader
     RG_USE_GRAPHICS_READ    = 11u, // BDA / vertex / fragment buffer read
     RG_USE_PRESENT          = 12u, // Present / foreign queue handoff boundary
+    RG_USE_TRANSFER_SRC     = 13u, // Transfer copy/blit source (buffer or image)
+    RG_USE_TRANSFER_DST     = 14u, // Transfer copy/blit/fill destination (buffer or image)
+    RG_USE_DEPTH_RW         = 15u, // Depth attachment load+test+write (preserve prior)
+    RG_USE_LOCAL_READ       = 16u, // Vulkan 1.4 dynamic rendering local read (BY_REGION)
 } RgUsage;
 
 typedef struct RgAccess {
@@ -67,6 +73,8 @@ typedef struct RgResourceState {
     VkImageAspectFlags    aspect;
     uint32_t              mip_base;
     uint32_t              mip_count;
+    uint32_t              layer_base;
+    uint32_t              layer_count;
     VkImageLayout         layout;
     VkImageLayout        *external_layout; // Optional persistent layout synced back after execute
     bool                  unified_general;
@@ -105,7 +113,10 @@ typedef struct RgGraph {
 typedef struct RgBarrierBatch {
     VkImageMemoryBarrier2 image_barriers[RG_MAX_BARRIERS];
     uint32_t              image_count;
-    VkMemoryBarrier2      mem_barrier;
+    VkMemoryBarrier2      mem_barriers[RG_MAX_MEM_BARRIERS];
+    uint32_t              mem_count;
+    VkMemoryBarrier2      mem_barrier;      // Union of mem_barriers[0..mem_count-1] for callers/tests
+    VkDependencyFlags     dependency_flags; // VK_DEPENDENCY_BY_REGION_BIT for local-read batches
     bool                  has_mem_barrier;
 } RgBarrierBatch;
 
@@ -143,6 +154,27 @@ void rg_begin_frame(RgGraph *g, uint32_t frame_slot);
                                           VkImageLayout *persistent_layout,
                                           bool unified_general);
 
+// Multi-layer helper for 2D array images (e.g., 4-cascade CSM, cubemaps).
+static inline RgResHandle rg_import_image_layers(RgGraph *g,
+                                                 const char *name,
+                                                 VkImage image,
+                                                 VkImageAspectFlags aspect,
+                                                 uint32_t mip_base,
+                                                 uint32_t mip_count,
+                                                 uint32_t layer_base,
+                                                 uint32_t layer_count,
+                                                 VkImageLayout initial_layout,
+                                                 VkImageLayout *persistent_layout,
+                                                 bool unified_general) {
+    RgResHandle h = rg_import_image(g, name, image, aspect, mip_base, mip_count,
+                                    initial_layout, persistent_layout, unified_general);
+    if (h != RG_INVALID_RES && g != nullptr && h < g->res_count) {
+        g->resources[h].layer_base  = layer_base;
+        g->resources[h].layer_count = layer_count != 0u ? layer_count : 1u;
+    }
+    return h;
+}
+
 [[nodiscard]] RgResHandle rg_import_buffer(RgGraph *g,
                                            const char *name,
                                            VkPipelineStageFlags2 initial_write_stage,
@@ -166,6 +198,10 @@ void rg_add_pass(RgGraph *g,
 
 // Deterministic barrier planner for a single pass (also directly unit-tested).
 void rg_plan_pass_barriers(RgGraph *g, uint32_t pass_index, RgBarrierBatch *out_batch);
+
+// Plans a maximal hazard-free wave starting at first_pass and coalesces all entry
+// barriers into one batch. Returns the number of passes in the wave (>= 1 when valid).
+uint32_t rg_plan_wave_barriers(RgGraph *g, uint32_t first_pass, RgBarrierBatch *out_batch);
 
 // Executes any pending passes added since the last flush (batched Sync2 barriers + timestamps).
 void rg_flush(RgGraph *g, VkCommandBuffer cmd);

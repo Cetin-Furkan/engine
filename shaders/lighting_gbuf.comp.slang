@@ -7,6 +7,9 @@
 [[vk::binding(1, 0)]]
 Sampler2DShadow g_shadow_map;
 
+[[vk::binding(5, 0)]]
+Sampler2D g_prev_hdr;
+
 [[vk::push_constant]] LightingComputePush pc;
 
 groupshared LightingFrameHeader s_hdr;
@@ -139,34 +142,37 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
         float2 vmax = max(va, vb);
 
         LightingProxyGpu *proxies = (LightingProxyGpu *)hdr.proxies_bda;
-        for (uint i = lidx; i < p_cnt; i += 64u) {
-            LightingProxyGpu pr = proxies[i];
-            float  r  = proxy_bound_radius(pr);
-            float3 vc = view_of(pr.center, q, cam);
+        for (uint base = 0u; base < p_cnt; base += 64u) {
+            uint i = base + lidx;
             bool in_tile = false;
-            if (sb.persp > 1.0e-7) {
-                float w_far  = 1.0 - (vc.z - r) * sb.persp;
-                float w_near = 1.0 - (vc.z + r) * sb.persp;
-                if (w_far > 0.01) {
-                    if (w_near <= 0.08) {
-                        in_tile = true;
-                    } else {
-                        float  w_c     = max(1.0 - vc.z * sb.persp, 0.08);
-                        float2 pc_proj = vc.xy / w_c;
-                        float2 r_proj  = (float2(r) + abs(pc_proj) * (r * sb.persp)) / w_near;
-                        in_tile = (pc_proj.x + r_proj.x >= vmin.x && pc_proj.x - r_proj.x <= vmax.x &&
-                                   pc_proj.y + r_proj.y >= vmin.y && pc_proj.y - r_proj.y <= vmax.y);
+            if (i < p_cnt) {
+                LightingProxyGpu pr = proxies[i];
+                float  r  = proxy_bound_radius(pr);
+                float3 vc = view_of(pr.center, q, cam);
+                if (sb.persp > 1.0e-7) {
+                    float w_far  = 1.0 - (vc.z - r) * sb.persp;
+                    float w_near = 1.0 - (vc.z + r) * sb.persp;
+                    if (w_far > 0.01) {
+                        if (w_near <= 0.08) {
+                            in_tile = true;
+                        } else {
+                            float  w_c     = max(1.0 - vc.z * sb.persp, 0.08);
+                            float2 pc_proj = vc.xy / w_c;
+                            float2 r_proj  = (float2(r) + abs(pc_proj) * (r * sb.persp)) / w_near;
+                            in_tile = (pc_proj.x + r_proj.x >= vmin.x && pc_proj.x - r_proj.x <= vmax.x &&
+                                       pc_proj.y + r_proj.y >= vmin.y && pc_proj.y - r_proj.y <= vmax.y);
+                        }
                     }
+                } else {
+                    in_tile = (vc.x + r >= vmin.x && vc.x - r <= vmax.x &&
+                               vc.y + r >= vmin.y && vc.y - r <= vmax.y);
                 }
-            } else {
-                in_tile = (vc.x + r >= vmin.x && vc.x - r <= vmax.x &&
-                           vc.y + r >= vmin.y && vc.y - r <= vmax.y);
-            }
-            if (in_tile) {
-                uint slot = 0u;
-                InterlockedAdd(s_tile_proxy_cnt, 1u, slot);
-                if (slot < 32u) {
-                    s_tile_proxies[slot] = pr;
+                if (in_tile) {
+                    uint slot;
+                    InterlockedAdd(s_tile_proxy_cnt, 1u, slot);
+                    if (slot < 32u) {
+                        s_tile_proxies[slot] = pr;
+                    }
                 }
             }
         }
@@ -177,6 +183,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
         return;
     }
 
+    bool   hit_any = false;
     float2 uv      = (float2(tid.xy) + float2(0.5)) / float2(float(hdr.gi_width), float(hdr.gi_height));
     float2 full_px = uv * float2(float(hdr.full_width), float(hdr.full_height));
 
@@ -184,12 +191,12 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
     float  best_t;
     lighting_primary_ray(hdr, sb.persp, full_px, ro, rd, best_t);
 
-    bool   hit_any         = false;
     bool   hit_hiz         = false;
     bool   best_is_terrain = false;
     float3 best_wnrm       = float3(0.0, 0.0, 1.0);
     float3 best_alb        = float3(0.0);
     float3 best_emi        = float3(0.0);
+    float  best_rgh        = 0.24;
     uint   best_flags      = 0u;
     float  hiz_t           = best_t;
     float  px_w_hiz        = 1.0 / max(hdr.zoom, 1.0e-4);
@@ -302,12 +309,14 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
                         best_mat_dt = dt;
                         best_alb    = proxy_albedo(pr);
                         best_emi    = proxy_emissive(pr);
+                        best_rgh    = clamp(pr.roughness, 0.05, 0.98);
                     }
                 } else {
                     best_t          = t_hit;
                     best_wnrm       = wnrm;
                     best_alb        = proxy_albedo(pr);
                     best_emi        = proxy_emissive(pr);
+                    best_rgh        = clamp(pr.roughness, 0.05, 0.98);
                     best_is_terrain = false;
                     best_flags      = 1u;
                     hit_any         = true;
@@ -333,12 +342,14 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
                         best_mat_dt = dt;
                         best_alb    = proxy_albedo(pr);
                         best_emi    = proxy_emissive(pr);
+                        best_rgh    = clamp(pr.roughness, 0.05, 0.98);
                     }
                 } else {
                     best_t          = t_hit;
                     best_wnrm       = wnrm;
                     best_alb        = proxy_albedo(pr);
                     best_emi        = proxy_emissive(pr);
+                    best_rgh        = clamp(pr.roughness, 0.05, 0.98);
                     best_is_terrain = false;
                     best_flags      = 1u;
                     hit_any         = true;
@@ -436,11 +447,12 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
             if (gd < 8500.0) {
                 best_t          = tg;
                 best_wnrm       = float3(0.0, 0.0, 1.0);
-                best_alb        = float3(hdr.ground_r, hdr.ground_g, hdr.ground_b);
-                best_emi        = float3(0.0);
-                best_is_terrain = false;
-                best_flags      = 3u;
-                hit_any         = true;
+                    best_alb        = float3(hdr.ground_r, hdr.ground_g, hdr.ground_b);
+                    best_emi        = float3(0.0);
+                    best_rgh        = 0.42;
+                    best_is_terrain = false;
+                    best_flags      = 3u;
+                    hit_any         = true;
             }
         }
     }
@@ -456,10 +468,44 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
         float3 rad       = lighting_eval_direct_radiance_fast(
             hdr, sb, world_pos, best_wnrm, best_alb, best_emi, sun_vis, best_is_terrain);
 
+        // Tier 2/3 Infinite Multi-Bounce GI + Dynamic Local-Light Radiance Feedback via prev_hdr!
+        // Reprojects world_pos into previous frame's Karis-filtered HDR mip 1 so dynamic point/spot lights,
+        // glowing combat effects, and 2nd/3rd/4th sun bounces automatically inject into SSILVB + HRC GI!
+        if (!best_is_terrain && (hdr.scene_flags & k_lighting_flag_has_prev_hdr) != 0u) {
+            float  prev_vz = 0.0;
+            float2 puv     = lighting_world_to_prev_gi_uv(hdr, sb.prev_persp, world_pos, prev_vz);
+            if (all(puv >= float2(0.01)) && all(puv <= float2(0.99))) {
+                bool depth_ok = true;
+                if (hdr.history_valid != 0u && hdr.gi_prev_bda != 0ull) {
+                    uint px = min(uint(puv.x * float(hdr.gi_width)),  hdr.gi_width  - 1u);
+                    uint py = min(uint(puv.y * float(hdr.gi_height)), hdr.gi_height - 1u);
+                    LightingGiTexel ptex = ((LightingGiTexel *)hdr.gi_prev_bda)[py * hdr.gi_width + px];
+                    float prev_wc   = (sb.prev_persp > 1.0e-7) ? max(1.0 - prev_vz * sb.prev_persp, 0.08) : 1.0;
+                    float inv_ppx_w = max(hdr.prev_zoom, 1.0e-4) / prev_wc;
+                    depth_ok = (ptex.view_z > -1.0e19 && abs(ptex.view_z - prev_vz) * inv_ppx_w < 16.0);
+                }
+                if (depth_ok) {
+                    float3 prev_rad = max(g_prev_hdr.SampleLevel(puv, 1.0).rgb, float3(0.0));
+                    if ((hdr.scene_flags & k_lighting_flag_wide_gamut) != 0u) {
+                        prev_rad = brdf_rec2020_to_rec709(prev_rad);
+                    }
+                    // Strictly contractive, albedo-modulated excess feedback:
+                    // injects dynamic local lights & 2nd/3rd/inf bounces without double-counting
+                    // direct Sun light or ever diverging (loop gain strictly < 0.75)!
+                    float3 extra_rad = max(prev_rad - rad, float3(0.0));
+                    float3 bounce_in = min(extra_rad, float3(4.5)) * (best_alb * 0.42);
+                    rad += bounce_in;
+                }
+            }
+        }
+
+        uint rgh6         = clamp(uint(round(clamp(best_rgh, 0.04, 0.99) * 63.0)), 1u, 63u);
+        uint packed_flags = (best_flags & 0x3u) | (rgh6 << 2u);
+
         out_tex.view_z        = vpos.z;
         out_tex.oct_nrm_s16   = lighting_pack_oct_snorm16_gpu(view_nrm);
         out_tex.direct_rgb9e5 = lighting_pack_rgb9e5_gpu(rad);
-        out_tex.alb_flags     = lighting_pack_rgba8_gpu(best_alb, best_flags);
+        out_tex.alb_flags     = lighting_pack_rgba8_gpu(best_alb, packed_flags);
     } else {
         out_tex.view_z        = -1.0e20;
         out_tex.oct_nrm_s16   = 0u;

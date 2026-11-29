@@ -1,4 +1,5 @@
 #include "backend/internal.h"
+#include "gpu/exec.h"
 #include "ring/ring.h"
 #include "system/system.h"
 #include <math.h>
@@ -616,7 +617,10 @@ static bool load_archive_into_bda(void) {
                 .cam_z          = 300.0f,
                 .zoom           = restore_zoom,
             };
-            (void)backend_stream_cull_frustum(g_backend.gpu_hdr, &init_cull, g_backend.indirect_hdr);
+            (void)backend_stream_cull_frustum(g_backend.gpu_hdr, &init_cull, backend_indirect_slot_cpu(0u));
+            for (uint32_t s = 1u; s < k_backend_indirect_slots; ++s) {
+                *backend_indirect_slot_cpu(s) = *backend_indirect_slot_cpu(0u);
+            }
         }
         return true;
     }
@@ -741,7 +745,10 @@ static bool load_archive_into_bda(void) {
             .cam_z          = 180.0f,
             .zoom           = restore_zoom,
         };
-        (void)backend_stream_cull_frustum(g_backend.gpu_hdr, &init_cull, g_backend.indirect_hdr);
+        (void)backend_stream_cull_frustum(g_backend.gpu_hdr, &init_cull, backend_indirect_slot_cpu(0u));
+        for (uint32_t s = 1u; s < k_backend_indirect_slots; ++s) {
+            *backend_indirect_slot_cpu(s) = *backend_indirect_slot_cpu(0u);
+        }
     }
 
     const uint32_t cap = backend_slot_cap();
@@ -806,17 +813,18 @@ int backend_init(VulkanContext *vk) {
     system_vma_set_name(g_backend.bda_buf.map, g_backend.bda_bytes, "engine_gpu_math_terrain");
     memset(g_backend.bda_buf.map, 0, g_backend.bda_bytes);
 
-    if (da_buffer_create(vk, sizeof(GpuMathIndirectBuffer),
+    const VkDeviceSize indirect_total = (VkDeviceSize)k_backend_indirect_slots * sizeof(GpuMathIndirectBuffer);
+    if (da_buffer_create(vk, indirect_total,
                          VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                          VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                          true, &g_backend.indirect_buf) != 0) {
-        fprintf(stderr, "[Backend Error] Failed to allocate GPU BDA indirect draw buffer\n");
+        fprintf(stderr, "[Backend Error] Failed to allocate GPU BDA indirect draw ring buffer\n");
         da_buffer_destroy(vk, &g_backend.bda_buf);
         return -1;
     }
-    system_vma_set_name(g_backend.indirect_buf.map, sizeof(GpuMathIndirectBuffer), "engine_gpu_math_indirect");
-    memset(g_backend.indirect_buf.map, 0, sizeof(GpuMathIndirectBuffer));
+    system_vma_set_name(g_backend.indirect_buf.map, (size_t)indirect_total, "engine_gpu_math_indirect");
+    memset(g_backend.indirect_buf.map, 0, (size_t)indirect_total);
 
     // Bird's-eye overlay arena (32 MiB UMA / 64 MiB discrete) is allocated lazily by
     // ensure_overlay_buffer() only when an overlay image or committed ortho layer is loaded.
@@ -916,6 +924,7 @@ void backend_shutdown(VulkanContext *vk) {
 void backend_claim_frame(VkSemaphore acquire, uint64_t signal_point) {
     g_backend.acquire_sem   = acquire;
     g_backend.cur_gpu_point = signal_point;
+    gpu_exec_claim_frame(acquire, signal_point);
     backend_gpu_survey_claim_frame(acquire, signal_point);
 }
 
@@ -1028,12 +1037,12 @@ uint64_t backend_directory_bda(void) {
 }
 
 uint64_t backend_indirect_bda(void) {
-    return g_backend.initialized ? g_backend.indirect_buf.address : 0ull;
+    return g_backend.initialized ? backend_indirect_slot_bda(g_backend.indirect_slot) : 0ull;
 }
 
 VkBuffer backend_indirect_buffer(VkDeviceSize *out_base_offset) {
     if (out_base_offset != nullptr) {
-        *out_base_offset = g_backend.initialized ? g_backend.indirect_buf.offset : 0u;
+        *out_base_offset = g_backend.initialized ? backend_indirect_slot_offset(g_backend.indirect_slot) : 0u;
     }
     return g_backend.initialized ? g_backend.indirect_buf.buffer : VK_NULL_HANDLE;
 }
@@ -1049,7 +1058,11 @@ uint32_t backend_visible_leaf_count(void) {
     if (!g_backend.initialized || g_backend.indirect_hdr == nullptr) {
         return 0u;
     }
-    uint32_t vis = g_backend.indirect_hdr->draw_count;
+    // Read timeline-retired slot (frame N-3) to avoid any CPU/GPU race on the active cull slot.
+    uint32_t read_slot = (g_backend.indirect_frame_count >= 3u)
+        ? (uint32_t)((g_backend.indirect_frame_count - 3u) % k_backend_indirect_slots)
+        : 0u;
+    uint32_t vis = backend_indirect_slot_cpu(read_slot)->draw_count;
     if (vis == 0u && g_backend.gpu_hdr != nullptr) {
         return g_backend.gpu_hdr->dir.active_leaf_count;
     }

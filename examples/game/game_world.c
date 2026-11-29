@@ -1,5 +1,7 @@
 #include "game.h"
 #include "ecs/ecs.h"
+#include "scene/geom.h"
+#include "texture/relief.h"
 #include "texture/texture.h"
 #include <math.h>
 #include <stdlib.h>
@@ -14,9 +16,9 @@ enum : uint32_t {
     k_world_box_cap = 32u,
 };
 
-static uint32_t s_mesh_box     = K_SCENE_INVALID_MESH;
+static uint32_t s_mesh_bar     = K_SCENE_INVALID_MESH;
 static uint32_t s_mesh_floor   = K_SCENE_INVALID_MESH;
-static uint32_t s_mesh_pillar  = K_SCENE_INVALID_MESH;
+static uint32_t s_mesh_brazier = K_SCENE_INVALID_MESH;
 static uint32_t s_mesh_slash   = K_SCENE_INVALID_MESH;
 
 static uint32_t s_mat_floor    = 0u;
@@ -28,8 +30,14 @@ static uint32_t s_mat_slash    = 0u;
 static uint32_t s_mat_hp_bg    = 0u;
 static uint32_t s_mat_hp_fill  = 0u;
 
-static GameBox  s_boxes[k_world_box_cap];
-static uint32_t s_box_count = 0u;
+static GameBox   s_boxes[k_world_box_cap];
+static uint32_t  s_box_count = 0u;
+static EcsWorld  s_ecs;
+static EcsEntity s_brazier_ents[2] = { ECS_NULL_ENTITY, ECS_NULL_ENTITY };
+
+EcsWorld *game_world_ecs(void) {
+    return &s_ecs;
+}
 
 // ------------------------------------------------------------------ procedural meshes & textures
 
@@ -103,33 +111,105 @@ static uint32_t build_unit_box_mesh(float uv_scale) {
     return id;
 }
 
-static uint32_t build_pillar_mesh(void) {
-    enum : uint32_t { k_seg = 16u };
-    ScenePbrCorner corners[k_seg * 12u];
-    uint32_t n = 0u;
-    for (uint32_t i = 0u; i < k_seg; ++i) {
-        float a0 = (float)i * (2.0f * k_pi / (float)k_seg);
-        float a1 = (float)(i + 1u) * (2.0f * k_pi / (float)k_seg);
-        float c0 = cosf(a0), s0 = sinf(a0);
-        float c1 = cosf(a1), s1 = sinf(a1);
-        float r  = 0.5f;
-        float u0 = (float)i / (float)k_seg * 2.0f;
-        float u1 = (float)(i + 1u) / (float)k_seg * 2.0f;
-
-        ScenePbrCorner b0 = make_pbr_corner(c0 * r, s0 * r, -0.5f, c0, s0, 0.0f, -s0, c0, 0.0f, 1.0f, u0, 0.0f);
-        ScenePbrCorner b1 = make_pbr_corner(c1 * r, s1 * r, -0.5f, c1, s1, 0.0f, -s1, c1, 0.0f, 1.0f, u1, 0.0f);
-        ScenePbrCorner t1 = make_pbr_corner(c1 * r, s1 * r,  0.5f, c1, s1, 0.0f, -s1, c1, 0.0f, 1.0f, u1, 3.0f);
-        ScenePbrCorner t0 = make_pbr_corner(c0 * r, s0 * r,  0.5f, c0, s0, 0.0f, -s0, c0, 0.0f, 1.0f, u0, 3.0f);
-        corners[n++] = b0; corners[n++] = b1; corners[n++] = t1;
-        corners[n++] = b0; corners[n++] = t1; corners[n++] = t0;
-
-        // Top cap
-        ScenePbrCorner tc = make_pbr_corner(0.0f,   0.0f,   0.5f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.5f, 0.5f);
-        ScenePbrCorner ta = make_pbr_corner(c0 * r, s0 * r, 0.5f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.5f + c0 * 0.5f, 0.5f + s0 * 0.5f);
-        ScenePbrCorner tb = make_pbr_corner(c1 * r, s1 * r, 0.5f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.5f + c1 * 0.5f, 0.5f + s1 * 0.5f);
-        corners[n++] = tc; corners[n++] = ta; corners[n++] = tb;
+static uint32_t build_beveled_column_mesh(float diam, float height) {
+    // Sculpted classical arena column: stepped plinth base + smooth entasis shaft + flared capital,
+    // with exact G1 circular-arc fillets at every molding rim (zero sharp 90 deg CG corners!).
+    const float r  = 0.5f * diam;
+    const float hz = 0.5f * height;
+    const float profile[][2] = {
+        { 0.0f,        -hz             },
+        { r * 1.14f,   -hz             },
+        { r * 1.14f,   -hz + 24.0f     },
+        { r * 1.04f,   -hz + 36.0f     },
+        { r * 0.96f,   -hz + 48.0f     },
+        { r * 0.98f,    0.0f           }, // Subtle classical entasis swell at mid-shaft
+        { r * 0.90f,    hz - 48.0f     },
+        { r * 1.02f,    hz - 34.0f     },
+        { r * 1.14f,    hz - 20.0f     },
+        { r * 1.14f,    hz             },
+        { 0.0f,         hz             },
+    };
+    const SceneBevelLatheSpec lspec = {
+        .bevel_radius    = fminf(4.8f, r * 0.10f),
+        .radial_segments = 32u,
+        .bevel_segments  = 3u,
+        .u_tile          = 3.0f,
+        .v_tile          = 4.0f,
+    };
+    SceneGeomMesh gm = {0};
+    if (scene_geom_build_bevel_lathe(profile, (uint32_t)(sizeof(profile) / sizeof(profile[0])),
+                                     &lspec, &gm) != 0) {
+        return K_SCENE_INVALID_MESH;
     }
-    return scene_register_mesh_pbr(corners, n, true, true);
+    uint32_t id = scene_register_mesh_pbr(gm.corners, gm.corner_count, gm.has_uv, gm.has_tangent);
+    scene_geom_free(&gm);
+    if (id != K_SCENE_INVALID_MESH) {
+        const float ext[3] = { r, r, hz };
+        scene_set_mesh_proxy_shape(id, LIGHTING_PROXY_OBB, ext);
+    }
+    return id;
+}
+
+static uint32_t build_beveled_brazier_mesh(void) {
+    const SceneBevelCylSpec cspec = {
+        .radius          = 0.55f,
+        .height          = 1.15f,
+        .bevel_radius    = 0.23f,
+        .radial_segments = 32u,
+        .bevel_segments  = 4u,
+        .uv_world_scale  = 1.0f,
+        .center_z        = true,
+    };
+    SceneGeomMesh gm = {0};
+    if (scene_geom_build_bevel_cylinder(&cspec, &gm) != 0) {
+        return K_SCENE_INVALID_MESH;
+    }
+    uint32_t id = scene_register_mesh_pbr(gm.corners, gm.corner_count, gm.has_uv, gm.has_tangent);
+    scene_geom_free(&gm);
+    if (id != K_SCENE_INVALID_MESH) {
+        const float ext[3] = { 0.55f, 0.55f, 0.575f };
+        scene_set_mesh_proxy_shape(id, LIGHTING_PROXY_ELLIPSOID, ext);
+    }
+    return id;
+}
+
+static uint32_t get_or_build_box_mesh(float sx, float sy, float sz, bool is_pillar) {
+    // Share exact beveled mesh IDs across identical architectural dimensions (columns, steps, walls).
+    for (uint32_t i = 0u; i < s_box_count; ++i) {
+        float ex = s_boxes[i].max_v[0] - s_boxes[i].min_v[0];
+        float ey = s_boxes[i].max_v[1] - s_boxes[i].min_v[1];
+        float ez = s_boxes[i].max_v[2] - s_boxes[i].min_v[2];
+        if (s_boxes[i].is_pillar == is_pillar &&
+            fabsf(ex - sx) < 0.5f && fabsf(ey - sy) < 0.5f && fabsf(ez - sz) < 0.5f &&
+            s_boxes[i].mesh_id != K_SCENE_INVALID_MESH) {
+            return s_boxes[i].mesh_id;
+        }
+    }
+    if (is_pillar) {
+        return build_beveled_column_mesh(fminf(sx, sy), sz);
+    }
+    const float min_dim = fminf(sx, fminf(sy, sz));
+    // Physical chamfer radius (4.5..8.5 cm uniform along all 3 axes, zero aspect-ratio stretching!)
+    // flat_bottom = true seats every stone slab, step, platform & wall flush on the arena floor.
+    const float bevel_r = fminf(fmaxf(min_dim * 0.08f, 4.5f), 8.5f);
+    const SceneBevelBoxSpec bspec = {
+        .size           = { sx, sy, sz },
+        .bevel_radius   = bevel_r,
+        .bevel_segments = (sx > 1500.0f || sy > 1500.0f) ? 3u : 4u,
+        .uv_world_scale = 1.0f / 180.0f,
+        .flat_bottom    = true,
+    };
+    SceneGeomMesh gm = {0};
+    if (scene_geom_build_bevel_box(&bspec, &gm) != 0) {
+        return K_SCENE_INVALID_MESH;
+    }
+    uint32_t id = scene_register_mesh_pbr(gm.corners, gm.corner_count, gm.has_uv, gm.has_tangent);
+    scene_geom_free(&gm);
+    if (id != K_SCENE_INVALID_MESH) {
+        const float ext[3] = { 0.5f * sx, 0.5f * sy, 0.5f * sz };
+        scene_set_mesh_proxy_shape(id, LIGHTING_PROXY_OBB, ext);
+    }
+    return id;
 }
 
 static uint32_t build_slash_arc_mesh(void) {
@@ -159,121 +239,141 @@ static uint32_t build_slash_arc_mesh(void) {
     return scene_register_mesh_pbr(corners, n, true, true);
 }
 
-static uint32_t hash_u32(uint32_t x) {
-    x ^= x >> 16u;
-    x *= 0x7FEB352Du;
-    x ^= x >> 15u;
-    x *= 0x846CA68Bu;
-    x ^= x >> 16u;
-    return x;
-}
-
-static void create_arena_textures(uint32_t *out_albedo, uint32_t *out_normal) {
-    enum : uint32_t { k_dim = 256u };
-    uint8_t *alb = malloc((size_t)k_dim * k_dim * 4u);
-    uint8_t *nrm = malloc((size_t)k_dim * k_dim * 4u);
-    if (alb == nullptr || nrm == nullptr) {
-        free(alb);
-        free(nrm);
-        *out_albedo = K_TEX_WHITE_SRGB;
-        *out_normal = K_TEX_FLAT_NORMAL;
+static void upload_relief_pack(TextureReliefPack *pack, TextureReliefMaterial *out) {
+    out->tex_base = K_TEX_WHITE_SRGB;
+    out->tex_nh   = K_TEX_FLAT_NORMAL;
+    out->tex_mr   = K_TEX_WHITE_LINEAR;
+    out->tex_occ  = K_TEX_WHITE_LINEAR;
+    if (pack == nullptr || pack->dim == 0u) {
         return;
     }
-
-    // Generate crisp 4x4 sandstone-slate arena flagstones with mortar bevels + subtle grain
-    for (uint32_t y = 0u; y < k_dim; ++y) {
-        for (uint32_t x = 0u; x < k_dim; ++x) {
-            uint32_t tx = x / 64u;
-            uint32_t ty = y / 64u;
-            uint32_t lx = x & 63u;
-            uint32_t ly = y & 63u;
-            uint32_t tile_h = hash_u32(tx * 37u + ty * 101u + 7u);
-            uint32_t px_h   = hash_u32(x * 73856093u ^ y * 19349663u);
-
-            float tile_var = ((float)(tile_h & 255u) / 255.0f - 0.5f) * 0.10f;
-            float grain    = ((float)(px_h & 255u) / 255.0f - 0.5f) * 0.045f;
-            bool  checker  = ((tx + ty) & 1u) != 0u;
-
-            float base = (checker ? 0.37f : 0.31f) + tile_var + grain;
-            float r = base * 1.04f;
-            float g = base * 1.01f;
-            float b = base * 0.96f;
-
-            // Bevelled mortar groove at tile edges
-            int32_t dx_edge = (int32_t)(lx < 32u ? lx : (63u - lx));
-            int32_t dy_edge = (int32_t)(ly < 32u ? ly : (63u - ly));
-            float nx = 0.0f, ny = 0.0f, nz = 1.0f;
-            if (dx_edge < 2 || dy_edge < 2) {
-                r *= 0.42f; g *= 0.42f; b *= 0.44f;
-            } else if (dx_edge < 5 || dy_edge < 5) {
-                r *= 0.85f; g *= 0.85f; b *= 0.86f;
-                if (dx_edge < 5) nx = (lx < 32u) ? -0.45f : 0.45f;
-                if (dy_edge < 5) ny = (ly < 32u) ? -0.45f : 0.45f;
-                nz = sqrtf(fmaxf(1.0f - nx * nx - ny * ny, 0.2f));
-            }
-
-            size_t idx = ((size_t)y * k_dim + x) * 4u;
-            alb[idx + 0u] = (uint8_t)fminf(fmaxf(r * 255.0f, 0.0f), 255.0f);
-            alb[idx + 1u] = (uint8_t)fminf(fmaxf(g * 255.0f, 0.0f), 255.0f);
-            alb[idx + 2u] = (uint8_t)fminf(fmaxf(b * 255.0f, 0.0f), 255.0f);
-            alb[idx + 3u] = 255u;
-
-            nrm[idx + 0u] = (uint8_t)((nx * 0.5f + 0.5f) * 255.0f);
-            nrm[idx + 1u] = (uint8_t)((ny * 0.5f + 0.5f) * 255.0f);
-            nrm[idx + 2u] = (uint8_t)((nz * 0.5f + 0.5f) * 255.0f);
-            nrm[idx + 3u] = 255u;
-        }
+    if (pack->albedo_rgba != nullptr) {
+        uint32_t t = texture_create_rgba8(pack->albedo_rgba, pack->dim, pack->dim, true);
+        if (t != K_TEX_INVALID) out->tex_base = t;
     }
-
-    *out_albedo = texture_create_rgba8(alb, k_dim, k_dim, true);
-    *out_normal = texture_create_rgba8(nrm, k_dim, k_dim, false);
-    free(alb);
-    free(nrm);
+    if (pack->nh_rgba != nullptr) {
+        uint32_t t = texture_create_rgba8(pack->nh_rgba, pack->dim, pack->dim, false);
+        if (t != K_TEX_INVALID) out->tex_nh = t;
+    }
+    if (pack->mr_rgba != nullptr) {
+        uint32_t t = texture_create_rgba8(pack->mr_rgba, pack->dim, pack->dim, false);
+        if (t != K_TEX_INVALID) out->tex_mr = t;
+    }
+    if (pack->occ_rgba != nullptr) {
+        uint32_t t = texture_create_rgba8(pack->occ_rgba, pack->dim, pack->dim, false);
+        if (t != K_TEX_INVALID) out->tex_occ = t;
+    }
+    texture_relief_free_pack(pack);
 }
 
 static void add_box(float cx, float cy, float z_bot, float sx, float sy, float sz,
                     uint32_t mat_id, bool is_pillar) {
     if (s_box_count >= k_world_box_cap) return;
-    s_boxes[s_box_count++] = (GameBox){
+    uint32_t mid = get_or_build_box_mesh(sx, sy, sz, is_pillar);
+    uint32_t idx = s_box_count++;
+    s_boxes[idx] = (GameBox){
         .min_v     = { cx - sx * 0.5f, cy - sy * 0.5f, z_bot },
         .max_v     = { cx + sx * 0.5f, cy + sy * 0.5f, z_bot + sz },
         .mat_id    = mat_id,
+        .mesh_id   = mid,
         .is_pillar = is_pillar,
     };
+    if (mid != K_SCENE_INVALID_MESH) {
+        EcsEntity e = ecs_spawn(&s_ecs, is_pillar ? "pillar" : "box", ECS_KIND_PROP,
+                                ECS_COMP_TRANSFORM | ECS_COMP_RENDER, (int32_t)idx);
+        if (e != ECS_NULL_ENTITY) {
+            const float pos[3] = { cx, cy, z_bot + sz * 0.5f };
+            const float rot[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+            const float scl[3] = { 1.0f, 1.0f, 1.0f };
+            ecs_set_local_trs(&s_ecs, e, pos, rot, scl);
+            ecs_set_renderable(&s_ecs, e, mid, mat_id, SCENE_INST_FLAG_PBR);
+        }
+    }
 }
 
 int game_world_init(void) {
     s_box_count = 0u;
+    ecs_world_init(&s_ecs);
+    s_brazier_ents[0] = ECS_NULL_ENTITY;
+    s_brazier_ents[1] = ECS_NULL_ENTITY;
 
-    uint32_t tex_floor_alb = K_TEX_WHITE_SRGB;
-    uint32_t tex_floor_nrm = K_TEX_FLAT_NORMAL;
-    create_arena_textures(&tex_floor_alb, &tex_floor_nrm);
+    // Synthesize Level 2+ coupled PBR micro-relief packs (Albedo + NH Normal/Height + MR + Cavity AO)
+    TextureReliefPack     pack       = {0};
+    TextureReliefMaterial mat_flag   = {0};
+    TextureReliefMaterial mat_mason  = {0};
+    TextureReliefMaterial mat_metal  = {0};
+    TextureReliefMaterial mat_basalt = {0};
 
+    if (texture_relief_build_flagstone(512u, 101u, &pack) == 0) {
+        upload_relief_pack(&pack, &mat_flag);
+    }
+    if (texture_relief_build_masonry(512u, 207u, &pack) == 0) {
+        upload_relief_pack(&pack, &mat_mason);
+    }
+    if (texture_relief_build_brushed_metal(256u, 311u, true, &pack) == 0) {
+        upload_relief_pack(&pack, &mat_metal);
+    }
+    if (texture_relief_build_basalt(256u, 419u, true, &pack) == 0) {
+        upload_relief_pack(&pack, &mat_basalt);
+    }
+
+    const uint32_t k_pom_pbr_flags = PBR_MAT_FLAG_HAS_BASE_TEX | PBR_MAT_FLAG_HAS_MR_TEX |
+                                     PBR_MAT_FLAG_HAS_NORMAL | PBR_MAT_FLAG_HAS_OCC |
+                                     PBR_MAT_FLAG_HAS_TANGENTS;
+
+    // 1. Arena Flagstone Floor: deep carved mortar joints + per-slab tilt + POM + micro self-shadowing
     PbrMaterialGpu mf = texture_pbr_material_default();
-    mf.tex_base         = tex_floor_alb;
-    mf.tex_normal       = tex_floor_nrm;
-    mf.normal_scale     = 0.85f;
-    mf.roughness_factor = 0.72f;
-    mf.metallic_factor  = 0.04f;
-    mf.flags            = PBR_MAT_FLAG_HAS_BASE_TEX | PBR_MAT_FLAG_HAS_NORMAL | PBR_MAT_FLAG_HAS_TANGENTS;
+    mf.tex_base           = mat_flag.tex_base;
+    mf.tex_normal         = mat_flag.tex_nh;
+    mf.tex_mr             = mat_flag.tex_mr;
+    mf.tex_occ            = mat_flag.tex_occ;
+    mf.normal_scale       = 1.0f;
+    mf.occlusion_strength = 0.86f;
+    mf.roughness_factor   = 1.0f;
+    mf.metallic_factor    = 1.0f;
+    mf.flags              = k_pom_pbr_flags | texture_pbr_pack_pom_flags(0.023f, 0.90f);
     s_mat_floor = texture_register_material(&mf);
 
+    // 2. Temple Dais, Steps & Classical Columns: dressed travertine ashlar masonry + POM grooves
     PbrMaterialGpu ms = texture_pbr_material_default();
-    ms.base_color_factor[0] = 0.62f; ms.base_color_factor[1] = 0.57f; ms.base_color_factor[2] = 0.50f;
-    ms.roughness_factor = 0.64f;
-    ms.metallic_factor  = 0.05f;
+    ms.base_color_factor[0] = 0.80f; ms.base_color_factor[1] = 0.75f; ms.base_color_factor[2] = 0.67f;
+    ms.tex_base             = mat_mason.tex_base;
+    ms.tex_normal           = mat_mason.tex_nh;
+    ms.tex_mr               = mat_mason.tex_mr;
+    ms.tex_occ              = mat_mason.tex_occ;
+    ms.normal_scale         = 0.90f;
+    ms.occlusion_strength   = 0.80f;
+    ms.roughness_factor     = 1.0f;
+    ms.metallic_factor      = 1.0f;
+    ms.flags                = k_pom_pbr_flags | texture_pbr_pack_pom_flags(0.022f, 0.86f);
     s_mat_stone = texture_register_material(&ms);
 
+    // 3. Parkour Monoliths: machined brushed slate-steel plates with recessed seams & rivets
     PbrMaterialGpu mp = texture_pbr_material_default();
-    mp.base_color_factor[0] = 0.44f; mp.base_color_factor[1] = 0.50f; mp.base_color_factor[2] = 0.58f;
-    mp.roughness_factor = 0.48f;
-    mp.metallic_factor  = 0.18f;
+    mp.base_color_factor[0] = 0.56f; mp.base_color_factor[1] = 0.63f; mp.base_color_factor[2] = 0.72f;
+    mp.tex_base             = mat_metal.tex_base;
+    mp.tex_normal           = mat_metal.tex_nh;
+    mp.tex_mr               = mat_metal.tex_mr;
+    mp.tex_occ              = mat_metal.tex_occ;
+    mp.normal_scale         = 0.88f;
+    mp.occlusion_strength   = 0.82f;
+    mp.roughness_factor     = 1.0f;
+    mp.metallic_factor      = 0.38f;
+    mp.flags                = k_pom_pbr_flags | texture_pbr_pack_pom_flags(0.018f, 0.84f);
     s_mat_platform = texture_register_material(&mp);
 
+    // 4. Perimeter Walls & Brazier Pedestals: carved dark volcanic basalt with relief channels
     PbrMaterialGpu mw = texture_pbr_material_default();
-    mw.base_color_factor[0] = 0.24f; mw.base_color_factor[1] = 0.26f; mw.base_color_factor[2] = 0.30f;
-    mw.roughness_factor = 0.78f;
-    mw.metallic_factor  = 0.08f;
+    mw.base_color_factor[0] = 0.34f; mw.base_color_factor[1] = 0.36f; mw.base_color_factor[2] = 0.41f;
+    mw.tex_base             = mat_basalt.tex_base;
+    mw.tex_normal           = mat_basalt.tex_nh;
+    mw.tex_mr               = mat_basalt.tex_mr;
+    mw.tex_occ              = mat_basalt.tex_occ;
+    mw.normal_scale         = 0.90f;
+    mw.occlusion_strength   = 0.82f;
+    mw.roughness_factor     = 1.0f;
+    mw.metallic_factor      = 1.0f;
+    mw.flags                = k_pom_pbr_flags | texture_pbr_pack_pom_flags(0.020f, 0.85f);
     s_mat_wall = texture_register_material(&mw);
 
     PbrMaterialGpu mb = texture_pbr_material_default();
@@ -299,12 +399,12 @@ int game_world_init(void) {
     mhf.flags                = PBR_MAT_FLAG_UNLIT | PBR_MAT_FLAG_DOUBLE_SIDED;
     s_mat_hp_fill = texture_register_material(&mhf);
 
-    s_mesh_box    = build_unit_box_mesh(1.0f);
-    s_mesh_floor  = build_unit_box_mesh(18.0f);
-    s_mesh_pillar = build_pillar_mesh();
-    s_mesh_slash  = build_slash_arc_mesh();
-    if (s_mesh_box == K_SCENE_INVALID_MESH || s_mesh_floor == K_SCENE_INVALID_MESH ||
-        s_mesh_pillar == K_SCENE_INVALID_MESH || s_mesh_slash == K_SCENE_INVALID_MESH) {
+    s_mesh_bar     = build_unit_box_mesh(1.0f);
+    s_mesh_floor   = build_unit_box_mesh(18.0f);
+    s_mesh_brazier = build_beveled_brazier_mesh();
+    s_mesh_slash   = build_slash_arc_mesh();
+    if (s_mesh_bar == K_SCENE_INVALID_MESH || s_mesh_floor == K_SCENE_INVALID_MESH ||
+        s_mesh_brazier == K_SCENE_INVALID_MESH || s_mesh_slash == K_SCENE_INVALID_MESH) {
         return -1;
     }
 
@@ -338,15 +438,47 @@ int game_world_init(void) {
     add_box( k_arena_r + 60.0f, 0.0f, 0.0f, 120.0f, wlen, 150.0f, s_mat_wall, false);
     add_box(-k_arena_r - 60.0f, 0.0f, 0.0f, 120.0f, wlen, 150.0f, s_mat_wall, false);
 
+    // Arena stone floor slab (top flush at z = 0) & 2 flickering brazier beacons as ECS entities
+    {
+        const float fdim = (k_arena_r + 120.0f) * 2.0f;
+        const float fpos[3] = { 0.0f, 0.0f, -20.0f };
+        const float frot[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        const float fscl[3] = { fdim, fdim, 40.0f };
+        EcsEntity fl = ecs_spawn(&s_ecs, "arena_floor", ECS_KIND_PROP,
+                                 ECS_COMP_TRANSFORM | ECS_COMP_RENDER, -1);
+        if (fl != ECS_NULL_ENTITY) {
+            ecs_set_local_trs(&s_ecs, fl, fpos, frot, fscl);
+            ecs_set_renderable(&s_ecs, fl, s_mesh_floor, s_mat_floor, SCENE_INST_FLAG_PBR);
+        }
+
+        const float braziers[2][3] = {
+            { -310.0f, 310.0f, 165.0f },
+            {  310.0f, 310.0f, 165.0f },
+        };
+        for (int i = 0; i < 2; ++i) {
+            EcsEntity be = ecs_spawn(&s_ecs, i == 0 ? "brazier_w" : "brazier_e", ECS_KIND_PROP,
+                                     ECS_COMP_TRANSFORM | ECS_COMP_RENDER, 60 + i);
+            if (be != ECS_NULL_ENTITY) {
+                const float bscl[3] = { 24.0f, 24.0f, 24.0f };
+                ecs_set_local_trs(&s_ecs, be, braziers[i], frot, bscl);
+                ecs_set_renderable(&s_ecs, be, s_mesh_brazier, s_mat_brazier, SCENE_INST_FLAG_PBR);
+                s_brazier_ents[i] = be;
+            }
+        }
+    }
+
     return 0;
 }
 
 void game_world_shutdown(void) {
-    s_box_count   = 0u;
-    s_mesh_box    = K_SCENE_INVALID_MESH;
-    s_mesh_floor  = K_SCENE_INVALID_MESH;
-    s_mesh_pillar = K_SCENE_INVALID_MESH;
-    s_mesh_slash  = K_SCENE_INVALID_MESH;
+    ecs_world_reset(&s_ecs);
+    s_brazier_ents[0] = ECS_NULL_ENTITY;
+    s_brazier_ents[1] = ECS_NULL_ENTITY;
+    s_box_count       = 0u;
+    s_mesh_bar        = K_SCENE_INVALID_MESH;
+    s_mesh_floor      = K_SCENE_INVALID_MESH;
+    s_mesh_brazier    = K_SCENE_INVALID_MESH;
+    s_mesh_slash      = K_SCENE_INVALID_MESH;
 }
 
 void game_world_reset_entities(GamePlayer *player, GameEnemy enemies[GAME_MAX_ENEMIES]) {
@@ -748,34 +880,19 @@ void game_world_submit_render(const GamePlayer *player,
                               const GameEnemy enemies[GAME_MAX_ENEMIES],
                               const GameRigAsset *rig_asset,
                               float time_s) {
-    // 1. Arena stone floor slab (top flush at z = 0)
-    float fm[12];
-    const float fmin[3] = { -k_arena_r - 120.0f, -k_arena_r - 120.0f, -40.0f };
-    const float fmax[3] = {  k_arena_r + 120.0f,  k_arena_r + 120.0f,   0.0f };
-    mat_box(fmin, fmax, fm);
-    scene_submit_instance_pbr(s_mesh_floor, fm, s_mat_floor, SCENE_INST_FLAG_PBR, 1u);
-
-    // 2. Solid platforms, pillars, pedestals & perimeter walls
-    for (uint32_t i = 0u; i < s_box_count; ++i) {
-        float bm[12];
-        mat_box(s_boxes[i].min_v, s_boxes[i].max_v, bm);
-        uint32_t mid = s_boxes[i].is_pillar ? s_mesh_pillar : s_mesh_box;
-        scene_submit_instance_pbr(mid, bm, s_boxes[i].mat_id, SCENE_INST_FLAG_PBR, 10u + i);
-    }
-
-    // 3. Two warm flickering brazier beacons + real dynamic Point Lights (tiled PBR + Bloom!)
+    // 1-2. Arena floor, beveled platforms, classical columns, pedestals & perimeter walls
+    //      live in EcsWorld (s_ecs) and stream automatically via engine_3d_sync_ecs().
+    // 3. Two warm flickering brazier beacons (ECS scale pulse) + real dynamic Point Lights
     const float flicker = 0.92f + 0.08f * sinf(time_s * 11.3f) * cosf(time_s * 7.1f);
     const float braziers[2][3] = {
         { -310.0f, 310.0f, 165.0f },
         {  310.0f, 310.0f, 165.0f },
     };
     for (int i = 0; i < 2; ++i) {
-        float bm[12] = {0};
         float r = 24.0f * (0.96f + 0.05f * sinf(time_s * 9.0f + (float)i * 2.1f));
-        bm[0] = r; bm[3] = braziers[i][0];
-        bm[5] = r; bm[7] = braziers[i][1];
-        bm[10] = r; bm[11] = braziers[i][2];
-        scene_submit_instance_pbr(s_mesh_pillar, bm, s_mat_brazier, SCENE_INST_FLAG_PBR, 60u + (uint32_t)i);
+        if (s_brazier_ents[i] != ECS_NULL_ENTITY) {
+            ecs_set_local_scale(&s_ecs, s_brazier_ents[i], r, r, r);
+        }
 
         LightingLightGpu pt = {0};
         const float lp[3] = { braziers[i][0], braziers[i][1], braziers[i][2] + 35.0f };
@@ -835,7 +952,7 @@ void game_world_submit_render(const GamePlayer *player,
                 float bg_max[3] = { e->pos[0] + bar_w * 0.5f, e->pos[1] + 4.0f, bar_z + 5.0f };
                 float bgm[12];
                 mat_box(bg_min, bg_max, bgm);
-                scene_submit_instance_pbr(s_mesh_box, bgm, s_mat_hp_bg,
+                scene_submit_instance_pbr(s_mesh_bar, bgm, s_mat_hp_bg,
                                           SCENE_INST_FLAG_PBR | SCENE_INST_FLAG_NO_GI_PROXY,
                                           220u + i * 2u);
 
@@ -846,7 +963,7 @@ void game_world_submit_render(const GamePlayer *player,
                     float f_max[3] = { f_min[0] + fill_w,                 e->pos[1] + 5.5f, bar_z + 3.5f };
                     float fm2[12];
                     mat_box(f_min, f_max, fm2);
-                    scene_submit_instance_pbr(s_mesh_box, fm2, s_mat_hp_fill,
+                    scene_submit_instance_pbr(s_mesh_bar, fm2, s_mat_hp_fill,
                                               SCENE_INST_FLAG_PBR | SCENE_INST_FLAG_NO_GI_PROXY,
                                               221u + i * 2u);
                 }

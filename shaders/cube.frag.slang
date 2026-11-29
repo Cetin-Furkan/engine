@@ -12,6 +12,12 @@ Sampler2D g_ibl_brdf_lut;
 [[vk::binding(4, 0)]]
 Sampler2D g_gi_tex;
 
+[[vk::binding(5, 0)]]
+Sampler2D g_ssr_tex;
+
+[[vk::binding(6, 0)]]
+Sampler2D g_shadow_depth;
+
 struct PSInput {
     float4 sv_pos : SV_Position;
     [[vk::location(0)]] float3 v_nrm : TEXCOORD0;
@@ -27,5 +33,5 @@ float4 main(PSInput pin) : SV_Target0 {
     SurfaceFragment surf = { pin.v_nrm, pin.v_albedo, pin.v_emit, 0.32 };
     return float4(shade_surface_gi_shadow_ibl(
         surf, pin.sv_pos.xy, pin.v_view_z, pin.v_env_bda,
-        g_shadow_map, g_ibl_env, g_ibl_brdf_lut, g_gi_tex, pin.v_cluster_id), 1.0);
+        g_shadow_map, g_ibl_env, g_ibl_brdf_lut, g_gi_tex, g_ssr_tex, g_shadow_depth, pin.v_cluster_id), 1.0);
 }

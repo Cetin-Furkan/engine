@@ -123,6 +123,36 @@ int record_and_submit_clear(VulkanContext *vk, FrameSlot *frame, VkSemaphore acq
     }
     const EngineApp *app = engine_app();
     gpu_timer_begin_frame(vk, frame->cmd_buf, frame);
+    const bool async_prime = frame_use_async_prime_transfer(vk, frame);
+    uint64_t pre_heat_point = (app != nullptr && app->record_published != nullptr)
+        ? app->record_published()
+        : 0ull;
+    bool heat_synced_in_cmd = false;
+    if (pre_heat_point != 0ull && !async_prime &&
+        frame_state.last_acquire_signal_queue == vk->queues.graphics_queue) {
+        if (vulkan_timeline_retired(vk, acquire, pre_heat_point)) {
+            heat_synced_in_cmd = true;
+        } else {
+            VkMemoryBarrier2 heat_bar = {
+                .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                .srcStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                 VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                                 VK_PIPELINE_STAGE_2_COPY_BIT,
+                .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                .dstStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                 VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            };
+            VkDependencyInfo heat_dep = {
+                .sType              = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                .memoryBarrierCount = 1u,
+                .pMemoryBarriers    = &heat_bar,
+            };
+            vkCmdPipelineBarrier2(frame->cmd_buf, &heat_dep);
+            heat_synced_in_cmd = true;
+        }
+    }
     if (app != nullptr && app->record_compute != nullptr) {
         app->record_compute(frame->cmd_buf, heat_dt, draw_live);
     }
@@ -336,19 +366,21 @@ int record_and_submit_clear(VulkanContext *vk, FrameSlot *frame, VkSemaphore acq
         return -1;
     }
 
-    // The field the shaders read was written by an earlier submit. That
-    // submit signaled this acquire value at ALL_COMMANDS. Waiting it here
-    // is what makes the write visible. The signal stage is the whole
-    // command buffer, so a step waits at compute and a later draw waits
-    // at vertex. The bake's seed stays at 0 because that queue was idled.
+    // On cross-queue paths (async PRIME) or when an un-synced publication
+    // point is still in flight, wait on the acquire timeline semaphore.
+    // On the same graphics queue, the in-command-buffer barrier (or retired
+    // timeline fast-path) above already established visibility without an
+    // ALL_COMMANDS pipeline bubble.
     uint64_t heat_point = (app != nullptr && app->record_published != nullptr)
         ? app->record_published()
         : 0ull;
+    if (heat_synced_in_cmd && heat_point == pre_heat_point) {
+        heat_point = 0ull;
+    }
     VkPipelineStageFlags2 wait_stage =
         (app != nullptr && app->record_step_open != nullptr && app->record_step_open())
             ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
             : VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
-    bool async_prime = frame_use_async_prime_transfer(vk, frame);
     if (frame_submit_slot_commands(vk, frame, acquire, signal_point, heat_point, wait_stage) != 0) {
         frame->ts_armed = false;
         frame_state.pending_damage_full = true;

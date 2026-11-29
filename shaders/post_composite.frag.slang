@@ -12,7 +12,7 @@ struct PostCompPush {
     uint64_t exp_bda;
     uint     width;
     uint     height;
-    uint     flags;       // bit 0 = HDR AgX active, bit 1 = bloom enabled, bit 2 = auto-exposure enabled
+    uint     flags;       // bit 0 = HDR AgX active, bit 1 = bloom, bit 2 = auto-exposure, bit 3 = Rec.2020 wide gamut
     uint     frame_index;
     float    bloom_strength;
     float    manual_exposure;
@@ -57,7 +57,9 @@ float4 main(float4 frag : SV_Position) : SV_Target0 {
         exposed *= clamp(v, 0.5, 1.0);
     }
 
-    float3 agx_lin = post_agx_punchy_linear(exposed);
-    float3 final_c = post_dither_for_srgb_8bit(agx_lin, frag.xy, pc.frame_index);
+    bool   wide_gamut = (pc.flags & 8u) != 0u;
+    float3 agx_lin    = wide_gamut ? post_agx_punchy_rec2020_to_rec709_linear(exposed)
+                                   : post_agx_punchy_linear(exposed);
+    float3 final_c    = post_dither_for_srgb_8bit(agx_lin, frag.xy, pc.frame_index);
     return float4(final_c, 1.0);
 }

@@ -24,6 +24,13 @@ static const uint     k_lighting_flag_has_ibl      = 1u << 2u;
 static const uint     k_lighting_flag_has_csm      = 1u << 3u;
 static const uint     k_lighting_debug_shift       = 4u;
 static const uint     k_lighting_flag_has_gi_tex   = 1u << 8u;
+static const uint     k_lighting_tier_shift        = 9u;
+static const uint     k_lighting_tier_fast         = 0u;
+static const uint     k_lighting_tier_realistic    = 1u;
+static const uint     k_lighting_tier_cinema       = 2u;
+static const uint     k_lighting_flag_wide_gamut   = 1u << 11u;
+static const uint     k_lighting_flag_has_ssr_tex  = 1u << 12u;
+static const uint     k_lighting_flag_has_prev_hdr = 1u << 13u;
 static const uint     k_lighting_debug_lit         = 0u;
 static const uint     k_lighting_debug_albedo      = 1u;
 static const uint     k_lighting_debug_normals     = 2u;
@@ -133,7 +140,10 @@ struct LightingExtBlock {
     float    sky_sun_elev_rad;
     float    sky_sun_azim_rad;
     uint     ext_magic;
-    uint     pad[21];
+    uint     gi_tile_max;
+    uint64_t gi_tiles_bda;
+    float    ssr_rgh_thresh;
+    uint     pad[17];
 };
 
 struct LightingProxyGpu {
@@ -187,6 +197,7 @@ struct PbrSurfaceFragment {
     float  rgh;          // Perceptual roughness [0..1]
     float  metallic;     // Metallic factor [0..1]
     float  occlusion;    // Baked material AO [0..1]
+    float  micro_shadow; // Heightfield POM horizon self-shadow visibility [0..1]
     float  ior;          // KHR_materials_ior (default 1.5)
     float  clearcoat;    // KHR_materials_clearcoat strength [0..1]
     float  coat_rgh;     // Clearcoat perceptual roughness [0..1]

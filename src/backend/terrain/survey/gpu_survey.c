@@ -37,6 +37,7 @@ enum : uint32_t {
     k_mvs_retire_frames  = 4u,
     k_ind_header_bytes   = 64u,
     k_surfel_ring_slices = 2u,
+    k_surfel_ind_slots   = 4u,
 };
 
 typedef struct MvsPush {
@@ -189,6 +190,9 @@ static struct {
     DaBuffer              mvs_buf;
     TerrainSurfel2DGS    *surfel_cpu[k_surfel_ring_slices];
     uint32_t             *surfel_ind_cpu;
+    VkDeviceSize          surfel_ind_stride;
+    uint32_t              surfel_ind_slot;
+    uint64_t              surfel_ind_frames;
     GpuMvsWorkspace      *mvs_cpu;
     VkSemaphore           acquire_sem;
     uint64_t              cur_gpu_point;
@@ -222,16 +226,27 @@ static struct {
     bool                  initialized;
 } s_gs;
 
+static uint32_t *surfel_ind_slot_cpu(uint32_t slot) {
+    return (uint32_t *)((uint8_t *)s_gs.surfel_ind_cpu +
+                        (size_t)(slot % k_surfel_ind_slots) * (size_t)s_gs.surfel_ind_stride);
+}
+
+static uint64_t surfel_ind_slot_bda(uint32_t slot) {
+    return s_gs.surfel_ind_buf.address +
+           (uint64_t)(slot % k_surfel_ind_slots) * (uint64_t)s_gs.surfel_ind_stride;
+}
+
+static VkDeviceSize surfel_ind_slot_offset(uint32_t slot) {
+    return s_gs.surfel_ind_buf.offset +
+           (VkDeviceSize)(slot % k_surfel_ind_slots) * s_gs.surfel_ind_stride;
+}
+
 static uint64_t surfel_gpu_done_point(void) {
     if (s_gs.vk == nullptr || s_gs.vk->device == VK_NULL_HANDLE ||
         s_gs.acquire_sem == VK_NULL_HANDLE) {
         return UINT64_MAX;
     }
-    uint64_t done = 0ull;
-    if (vkGetSemaphoreCounterValue(s_gs.vk->device, s_gs.acquire_sem, &done) != VK_SUCCESS) {
-        return 0ull;
-    }
-    return done;
+    return vulkan_timeline_poll(s_gs.vk, s_gs.acquire_sem);
 }
 
 static bool ensure_mvs_pipeline_ready(void) {
@@ -286,7 +301,9 @@ static bool ensure_surfel_resources_ready(void) {
     }
 
     if (s_gs.surfel_ind_buf.buffer == VK_NULL_HANDLE) {
-        const VkDeviceSize ind_bytes = k_ind_header_bytes + (VkDeviceSize)s_gs.surfel_cap * sizeof(uint32_t);
+        const VkDeviceSize raw_stride = k_ind_header_bytes + (VkDeviceSize)s_gs.surfel_cap * sizeof(uint32_t);
+        const VkDeviceSize stride     = (raw_stride + 63u) & ~(VkDeviceSize)63u;
+        const VkDeviceSize ind_bytes  = stride * k_surfel_ind_slots;
         const VkBufferUsageFlags ind_usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                              VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
@@ -294,9 +311,14 @@ static bool ensure_surfel_resources_ready(void) {
             s_gs.surfel_ind_buf.map == nullptr || s_gs.surfel_ind_buf.address == 0ull) {
             return false;
         }
-        s_gs.surfel_ind_cpu = (uint32_t *)s_gs.surfel_ind_buf.map;
-        memset(s_gs.surfel_ind_cpu, 0, k_ind_header_bytes);
-        s_gs.surfel_ind_cpu[4u] = 6u;
+        s_gs.surfel_ind_cpu    = (uint32_t *)s_gs.surfel_ind_buf.map;
+        s_gs.surfel_ind_stride = stride;
+        s_gs.surfel_ind_slot   = 0u;
+        s_gs.surfel_ind_frames = 0u;
+        memset(s_gs.surfel_ind_cpu, 0, (size_t)ind_bytes);
+        for (uint32_t s = 0u; s < k_surfel_ind_slots; ++s) {
+            surfel_ind_slot_cpu(s)[4u] = 6u;
+        }
     }
 
     if (s_gs.cull_layout == VK_NULL_HANDLE) {
@@ -316,7 +338,13 @@ static bool ensure_surfel_resources_ready(void) {
         }
     }
     if (s_gs.cull_pipe == VK_NULL_HANDLE) {
-        s_gs.cull_pipe = vulkan_compute_pipeline(vk, k_cull_comp_spv, sizeof k_cull_comp_spv, s_gs.cull_layout);
+        const VulkanComputePipeEx pex = {
+            .spv                    = k_cull_comp_spv,
+            .spv_bytes              = sizeof k_cull_comp_spv,
+            .layout                 = s_gs.cull_layout,
+            .require_full_subgroups = true,
+        };
+        s_gs.cull_pipe = vulkan_compute_pipeline_ex(vk, &pex);
         if (s_gs.cull_pipe == VK_NULL_HANDLE) {
             return false;
         }
@@ -851,8 +879,9 @@ void backend_gpu_survey_record_compute(VkCommandBuffer cmd, const TerrainCullPar
         backend_gpu_survey_rebuild_surfels();
     }
 
-    if (s_gs.surfel_ind_cpu != nullptr) {
-        s_gs.visible_surfels = s_gs.surfel_ind_cpu[0u];
+    if (s_gs.surfel_ind_cpu != nullptr && s_gs.surfel_ind_frames >= 3u) {
+        uint32_t ret_slot = (uint32_t)((s_gs.surfel_ind_frames - 3u) % k_surfel_ind_slots);
+        s_gs.visible_surfels = surfel_ind_slot_cpu(ret_slot)[0u];
     }
 
     // 1. Dispatch queued tiled Slang 2026 Compute Plane-Sweep ZNCC MVS + Wendland C^2 RBF
@@ -896,7 +925,7 @@ void backend_gpu_survey_record_compute(VkCommandBuffer cmd, const TerrainCullPar
         }
     }
 
-    // 2. Dispatch deterministic subgroup WavePrefixCountBits 2DGS surfel culling
+    // 2. Dispatch multi-workgroup subgroup 2DGS surfel culling into 4-slot ring (zero HOST_READ stall!)
     const uint32_t slice = s_gs.active_slice & 1u;
     if (!s_gs.surfel_res_ready || s_gs.cull_pipe == VK_NULL_HANDLE ||
         s_gs.surfel_buf[slice].address == 0ull || s_gs.surfel_ind_buf.address == 0ull) {
@@ -904,35 +933,55 @@ void backend_gpu_survey_record_compute(VkCommandBuffer cmd, const TerrainCullPar
     }
     s_gs.surfel_gpu_point[slice] = s_gs.cur_gpu_point;
 
+    const uint32_t ind_slot = (uint32_t)(s_gs.surfel_ind_frames % k_surfel_ind_slots);
+    s_gs.surfel_ind_slot = ind_slot;
+    s_gs.surfel_ind_frames++;
+
+    uint32_t *hdr = surfel_ind_slot_cpu(ind_slot);
+    hdr[0u] = 0u;
+    hdr[1u] = 0u;
+    hdr[2u] = s_gs.surfel_count;
+    hdr[3u] = 0u;
+    hdr[4u] = 6u;
+    hdr[5u] = 0u;
+    hdr[6u] = 0u;
+    hdr[7u] = 0u;
+
+    const bool do_cull = (s_gs.enabled_2dgs && cull != nullptr && s_gs.surfel_count > 0u);
+    if (!do_cull) {
+        return;
+    }
+
     SurfelCullPush pc = {
         .surfels_bda    = s_gs.surfel_buf[slice].address,
-        .indirect_bda   = s_gs.surfel_ind_buf.address,
-        .qx             = cull != nullptr ? cull->qx : 0.0f,
-        .qy             = cull != nullptr ? cull->qy : 0.0f,
-        .qz             = cull != nullptr ? cull->qz : 0.0f,
-        .qw             = cull != nullptr ? cull->qw : 1.0f,
-        .cam_x          = cull != nullptr ? cull->cam_x : 0.0f,
-        .cam_y          = cull != nullptr ? cull->cam_y : 0.0f,
-        .cam_z          = cull != nullptr ? cull->cam_z : 0.0f,
-        .zoom           = (cull != nullptr && cull->zoom > 1.0e-5f) ? cull->zoom : 1.0f,
-        .elev_base_m    = cull != nullptr ? cull->elev_base_m : k_besparmak_elev_min,
-        .vertical_scale = (cull != nullptr && cull->vertical_scale > 0.01f) ? cull->vertical_scale : 1.15f,
-        .width          = (cull != nullptr && cull->width > 0u) ? cull->width : 1920u,
-        .height         = (cull != nullptr && cull->height > 0u) ? cull->height : 1080u,
+        .indirect_bda   = surfel_ind_slot_bda(ind_slot),
+        .qx             = cull->qx,
+        .qy             = cull->qy,
+        .qz             = cull->qz,
+        .qw             = cull->qw,
+        .cam_x          = cull->cam_x,
+        .cam_y          = cull->cam_y,
+        .cam_z          = cull->cam_z,
+        .zoom           = (cull->zoom > 1.0e-5f) ? cull->zoom : 1.0f,
+        .elev_base_m    = cull->elev_base_m,
+        .vertical_scale = (cull->vertical_scale > 0.01f) ? cull->vertical_scale : 1.15f,
+        .width          = (cull->width > 0u) ? cull->width : 1920u,
+        .height         = (cull->height > 0u) ? cull->height : 1080u,
         .surfel_count   = s_gs.surfel_count,
-        .flags          = (s_gs.enabled_2dgs && cull != nullptr) ? 1u : 0u,
+        .flags          = 1u,
     };
 
+    const uint32_t cull_wgs = (s_gs.surfel_count + 255u) / 256u;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_gs.cull_pipe);
     vkCmdPushConstants(cmd, s_gs.cull_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof pc, &pc);
-    vkCmdDispatch(cmd, 1u, 1u, 1u);
+    vkCmdDispatch(cmd, cull_wgs, 1u, 1u);
 
     VkMemoryBarrier2 cull_bar = {
         .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
         .srcStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
         .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-        .dstStageMask  = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
-        .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_HOST_READ_BIT,
+        .dstStageMask  = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+        .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
     };
     VkDependencyInfo cull_dep = {
         .sType              = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
@@ -994,7 +1043,7 @@ void backend_record_draw_surfels(VkCommandBuffer       cmd,
 
     SurfelDrawPush push = {
         .surfels_bda    = s_gs.surfel_buf[slice].address,
-        .indirect_bda   = s_gs.surfel_ind_buf.address,
+        .indirect_bda   = surfel_ind_slot_bda(s_gs.surfel_ind_slot),
         .width          = width,
         .height         = height,
         .elev_base_m    = elev_base_m,
@@ -1009,7 +1058,7 @@ void backend_record_draw_surfels(VkCommandBuffer       cmd,
                     &push);
     vkCmdDrawIndirect(cmd,
                       s_gs.surfel_ind_buf.buffer,
-                      s_gs.surfel_ind_buf.offset + 16u,
+                      surfel_ind_slot_offset(s_gs.surfel_ind_slot) + 16u,
                       1u,
                       16u);
 }
@@ -1048,7 +1097,11 @@ void backend_gpu_survey_get_stats(uint64_t *out_bda_bytes,
         *out_total_surfels = g_backend.is_v2 ? 0u : s_gs.surfel_count;
     }
     if (out_visible_surfels != nullptr) {
-        uint32_t live_vis = (s_gs.surfel_ind_cpu != nullptr) ? s_gs.surfel_ind_cpu[0u] : s_gs.visible_surfels;
+        uint32_t live_vis = s_gs.visible_surfels;
+        if (s_gs.surfel_ind_cpu != nullptr && s_gs.surfel_ind_frames >= 3u) {
+            uint32_t ret_slot = (uint32_t)((s_gs.surfel_ind_frames - 3u) % k_surfel_ind_slots);
+            live_vis = surfel_ind_slot_cpu(ret_slot)[0u];
+        }
         *out_visible_surfels = (s_gs.enabled_2dgs && !g_backend.is_v2) ? live_vis : 0u;
     }
     if (out_mvs_dispatches != nullptr) {

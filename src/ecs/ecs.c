@@ -25,9 +25,12 @@ void ecs_world_init(EcsWorld *w) {
         w->slot_gen[i]        = 1u;
         // LIFO free-list: pop slot 0 first for cache-friendly low indices
         w->free_list[i]       = (ECS_MAX_ENTITIES - 1u) - i;
+        w->render_mesh_id[i]  = ECS_INVALID_MESH;
     }
-    w->free_count = ECS_MAX_ENTITIES;
-    w->topo_dirty = true;
+    w->free_count      = ECS_MAX_ENTITIES;
+    w->topo_dirty      = true;
+    w->gpu_sync_epoch  = 1u;
+    w->gpu_full_resync = true;
 }
 
 void ecs_world_reset(EcsWorld *w) {
@@ -43,14 +46,21 @@ void ecs_world_reset(EcsWorld *w) {
         }
         saved_gen[i] = g;
     }
+    uint32_t next_epoch = w->gpu_sync_epoch + 1u;
+    if (next_epoch == 0u) {
+        next_epoch = 1u;
+    }
     memset(w, 0, sizeof *w);
     for (uint32_t i = 0u; i < ECS_MAX_ENTITIES; ++i) {
         w->sparse_to_dense[i] = ECS_INVALID_DENSE;
         w->slot_gen[i]        = saved_gen[i];
         w->free_list[i]       = (ECS_MAX_ENTITIES - 1u) - i;
+        w->render_mesh_id[i]  = ECS_INVALID_MESH;
     }
-    w->free_count = ECS_MAX_ENTITIES;
-    w->topo_dirty = true;
+    w->free_count      = ECS_MAX_ENTITIES;
+    w->topo_dirty      = true;
+    w->gpu_sync_epoch  = next_epoch;
+    w->gpu_full_resync = true;
 }
 
 bool ecs_alive(const EcsWorld *w, EcsEntity e) {
@@ -126,6 +136,16 @@ EcsEntity ecs_spawn(EcsWorld *w, const char *name, EcsKind kind,
     w->world_sphere[dense][0]   = 0.0f; w->world_sphere[dense][1] = 0.0f;
     w->world_sphere[dense][2]   = 0.0f; w->world_sphere[dense][3] = 84.0f;
 
+    w->render_mesh_id[dense]     = ECS_INVALID_MESH;
+    w->render_pbr_mat_id[dense]  = 0u;
+    w->render_flags[dense]       = 0u;
+    w->render_deform_slot[dense] = 0u;
+    w->render_skin_slot[dense]   = 0u;
+    w->render_visible[dense]     = 1u;
+    w->gpu_dirty[dense]          = 1u;
+    w->gpu_full_resync           = true;
+    w->gpu_sync_epoch++;
+
     w->topo_dirty = true;
     return e;
 }
@@ -165,6 +185,14 @@ static void move_dense_slot(EcsWorld *w, uint32_t dst, uint32_t src) {
     memcpy(w->world_aabb_min[dst], w->world_aabb_min[src], sizeof(w->world_aabb_min[dst]));
     memcpy(w->world_aabb_max[dst], w->world_aabb_max[src], sizeof(w->world_aabb_max[dst]));
     memcpy(w->world_sphere[dst],   w->world_sphere[src],   sizeof(w->world_sphere[dst]));
+
+    w->render_mesh_id[dst]     = w->render_mesh_id[src];
+    w->render_pbr_mat_id[dst]  = w->render_pbr_mat_id[src];
+    w->render_flags[dst]       = w->render_flags[src];
+    w->render_deform_slot[dst] = w->render_deform_slot[src];
+    w->render_skin_slot[dst]   = w->render_skin_slot[src];
+    w->render_visible[dst]     = w->render_visible[src];
+    w->gpu_dirty[dst]          = 1u;
 
     w->sparse_to_dense[entity_slot(moved_e)] = dst;
 }
@@ -206,6 +234,10 @@ void ecs_destroy(EcsWorld *w, EcsEntity e) {
     if (w->free_count < ECS_MAX_ENTITIES) {
         w->free_list[w->free_count++] = slot;
     }
+    w->render_mesh_id[last] = ECS_INVALID_MESH;
+    w->gpu_dirty[last]      = 0u;
+    w->gpu_full_resync      = true;
+    w->gpu_sync_epoch++;
     w->topo_dirty = true;
 }
 
@@ -296,4 +328,35 @@ void ecs_set_local_bounds_box(EcsWorld *w, EcsEntity e,
     w->local_rad[d]  = fmaxf(sqrtf(ex[0] * ex[0] + ex[1] * ex[1] + ex[2] * ex[2]), k_min_ext);
     w->comp_mask[d] |= ECS_COMP_BOUNDS;
     w->dirty[d]     |= (uint8_t)ECS_DIRTY_WORLD;
+}
+
+void ecs_set_renderable(EcsWorld *w, EcsEntity e, uint32_t mesh_id,
+                        uint32_t pbr_mat_id, uint32_t flags) {
+    uint32_t d = ecs_dense_index(w, e);
+    if (d == ECS_INVALID_DENSE) {
+        return;
+    }
+    w->render_mesh_id[d]    = mesh_id;
+    w->render_pbr_mat_id[d] = pbr_mat_id;
+    w->render_flags[d]      = flags;
+    if (mesh_id != ECS_INVALID_MESH) {
+        w->comp_mask[d] |= ECS_COMP_RENDER;
+    } else {
+        w->comp_mask[d] &= ~ECS_COMP_RENDER;
+    }
+    w->gpu_dirty[d] = 1u;
+    w->gpu_sync_epoch++;
+}
+
+void ecs_set_visible(EcsWorld *w, EcsEntity e, bool visible) {
+    uint32_t d = ecs_dense_index(w, e);
+    if (d == ECS_INVALID_DENSE) {
+        return;
+    }
+    uint8_t v = visible ? 1u : 0u;
+    if (w->render_visible[d] != v) {
+        w->render_visible[d] = v;
+        w->gpu_dirty[d]      = 1u;
+        w->gpu_sync_epoch++;
+    }
 }

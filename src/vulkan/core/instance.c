@@ -246,8 +246,9 @@ VulkanResult vulkan_instance_create(VulkanContext *ctx) {
     const char *enabled_extensions[4] = {0};
     uint32_t    enabled_extension_count = 0;
 #if defined(ENGINE_DEBUG)
-    bool enable_debug_utils = false;
-    bool enable_val_features = false;
+    bool enable_debug_utils    = false;
+    bool enable_val_features   = false;
+    bool enable_layer_settings = false;
     const char *debug_utils_ext = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
     if (is_extension_supported(debug_utils_ext) ||
         (enable_validation && is_layer_extension_supported(validation_layer, debug_utils_ext))) {
@@ -260,6 +261,13 @@ VulkanResult vulkan_instance_create(VulkanContext *ctx) {
          is_layer_extension_supported(validation_layer, val_feat_ext))) {
         enabled_extensions[enabled_extension_count++] = val_feat_ext;
         enable_val_features = true;
+    }
+    const char *layer_set_ext = VK_EXT_LAYER_SETTINGS_EXTENSION_NAME;
+    if (enable_validation &&
+        (is_extension_supported(layer_set_ext) ||
+         is_layer_extension_supported(validation_layer, layer_set_ext))) {
+        enabled_extensions[enabled_extension_count++] = layer_set_ext;
+        enable_layer_settings = true;
     }
 #endif
 
@@ -279,6 +287,21 @@ VulkanResult vulkan_instance_create(VulkanContext *ctx) {
     VkValidationFeatureEnableEXT       val_enables[4]    = {0};
     VkValidationFeaturesEXT            val_features      = {
         .sType = VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT,
+    };
+    const VkBool32                     gpuav_ind_disp_off = VK_FALSE;
+    VkLayerSettingEXT                  layer_settings[1]  = {
+        {
+            .pLayerName   = validation_layer,
+            .pSettingName = "gpuav_indirect_dispatches_buffers",
+            .type         = VK_LAYER_SETTING_TYPE_BOOL32_EXT,
+            .valueCount   = 1u,
+            .pValues      = &gpuav_ind_disp_off,
+        },
+    };
+    VkLayerSettingsCreateInfoEXT       layer_settings_ci = {
+        .sType        = VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT,
+        .settingCount = 1u,
+        .pSettings    = layer_settings,
     };
     if (enable_debug_utils) {
         setup_debug_messenger_create_info(&debug_create_info);
@@ -300,9 +323,26 @@ VulkanResult vulkan_instance_create(VulkanContext *ctx) {
             val_features.enabledValidationFeatureCount  = feat_count;
             val_features.pEnabledValidationFeatures     = val_enables;
             instance_info.pNext                         = &val_features;
-            printf("[Vulkan Debug] Khronos validation features: SyncVal=%s, GPU-AV=%s\n",
+
+            // Khronos VVL 1.4.350.1 GPU-AV's DispatchValidationShader state-restore
+            // corrupts push-descriptor bindings on vkCmdDispatchIndirect (dereferencing
+            // sentinel 0x1 inside Mesa ANV anv_CmdDispatchIndirect). Disable only
+            // gpuav_indirect_dispatches_buffers by default (opt-in via
+            // ENGINE_GPUAV_INDIRECT_DISPATCH=1 or VK_LAYER_GPUAV_INDIRECT_DISPATCHES_BUFFERS)
+            // so full GPU-AV shader instrumentation, OOB BDA, shared-memory race, and
+            // indirect-draw validation remain active in debug builds.
+            bool ind_disp_disabled = false;
+            if (want_gpuav && enable_layer_settings &&
+                getenv("VK_LAYER_GPUAV_INDIRECT_DISPATCHES_BUFFERS") == nullptr &&
+                !debug_env_toggle("ENGINE_GPUAV_INDIRECT_DISPATCH", false)) {
+                layer_settings_ci.pNext = instance_info.pNext;
+                instance_info.pNext     = &layer_settings_ci;
+                ind_disp_disabled       = true;
+            }
+            printf("[Vulkan Debug] Khronos validation features: SyncVal=%s, GPU-AV=%s%s\n",
                    want_syncval ? "on" : "off",
-                   want_gpuav ? "on" : "off");
+                   want_gpuav ? "on" : "off",
+                   ind_disp_disabled ? " (indirect-dispatch-buf-check=off)" : "");
         }
     }
 #endif

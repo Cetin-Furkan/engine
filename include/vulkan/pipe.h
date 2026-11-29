@@ -32,7 +32,25 @@ typedef struct VulkanGfxPipe {
     bool                         custom_depth_compare;
     bool                         depth_bias_enable;
     const VkSpecializationInfo  *frag_spec;
+    // Optional multi-attachment & Vulkan 1.4 dynamicRenderingLocalRead metadata (zero-init safe).
+    uint32_t                                  extra_color_count;
+    VkFormat                                  extra_color_formats[3];
+    const VkRenderingAttachmentLocationInfo  *local_read_locations;
+    const VkRenderingInputAttachmentIndexInfo *local_read_inputs;
 } VulkanGfxPipe;
+
+// Vulkan 1.4 extended compute pipeline descriptor with subgroup size control
+// (VkPipelineShaderStageRequiredSubgroupSizeCreateInfo + REQUIRE_FULL_SUBGROUPS)
+// and optional specialization constants.
+typedef struct VulkanComputePipeEx {
+    const void                 *spv;
+    size_t                      spv_bytes;
+    VkPipelineLayout            layout;
+    const VkSpecializationInfo *spec;
+    uint32_t                    required_subgroup_size;      // 0 = driver default
+    bool                        require_full_subgroups;      // VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT
+    bool                        allow_varying_subgroup_size; // VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT
+} VulkanComputePipeEx;
 
 // One armed graphics situation. Created lazily on first bind and cached in the
 // shared device pipeline bank + disk VkPipelineCache.
@@ -50,6 +68,9 @@ typedef struct VulkanGfxLive {
 
 [[nodiscard]] VkPipeline vulkan_compute_pipeline(VulkanContext *vk, const void *spv,
                                                  size_t bytes, VkPipelineLayout layout);
+
+[[nodiscard]] VkPipeline vulkan_compute_pipeline_ex(const VulkanContext *vk,
+                                                    const VulkanComputePipeEx *desc);
 
 void vulkan_gfx_arm(VulkanGfxLive *live, const VulkanGfxPipe *info, VkFormat format,
                     const VkSpecializationInfo *spec);

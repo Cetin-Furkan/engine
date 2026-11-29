@@ -184,7 +184,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
     float3 world_pos = lighting_view_to_world(hdr, view_pos) + world_nrm * (1.5 * px_w);
 
     bool   ground_probe = (hdr.has_ground != 0u && hdr.terrain_dir_bda == 0ull &&
-                           (anchor.alb_flags >> 24u) == 3u && world_nrm.z > 0.5);
+                           ((anchor.alb_flags >> 24u) & 0x3u) == 3u && world_nrm.z > 0.5);
     float3 rd      = hrc_world_ray_dir_jit(c, dir_m, uint2(probe_x, probe_y), hdr.frame_index, ground_probe);
     float  t_start = 0.0;
     float  t_end   = 0.0;

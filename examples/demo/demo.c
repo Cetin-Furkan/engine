@@ -1,6 +1,8 @@
 #include "chrome/gpu.h"
 #include "backend/backend.h"
 #include "engine/app.h"
+#include "engine/runtime3d.h"
+#include "gpu/exec.h"
 #include "vulkan/bda.h"
 #include "frame/camera.h"
 #include "frame/cube.h"
@@ -39,7 +41,6 @@
 #include <linux/input-event-codes.h>
 #include <malloc.h>
 #include <math.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,306 +54,67 @@
 // Tab cycles 3D, 2D, and Hybrid. The engine knows none of these names;
 // it only calls the EngineApp hooks below on its io_uring thread.
 
-// ---------------------------------------------------------------- targets
+// ---------------------------------------------------------------- runtime & targets
 
-// The engine copies EngineTargets by value (a resize installs a fresh
-// slot's handles into the shown slot), so ownership cannot hang off the
-// EngineTargets address. Entries are keyed by the depth image handle,
-// which survives the copy. Poisoned entries (image zeroed on destroy)
-// keep a stale handle from ever matching a recycled one.
-enum : uint32_t { k_target_cap = 16 };
+static Engine3DRuntime s_rt             = {0};
+static bool            s_prepare_live   = true;
+static RingCqeFn       s_forward_cqe    = nullptr;
+static void           *s_forward_user   = nullptr;
 
-typedef struct TargetEntry {
-    PassDepth    depth;
-    PassCoverage coverage;
-    PassHdr      hdr;
-    uint32_t     width;
-    uint32_t     height;
-    uint32_t     generation;
-    bool         used;
-} TargetEntry;
-
-static TargetEntry s_targets[k_target_cap];
-static uint32_t    s_target_generation = 1;
-static bool        s_prepare_live      = true;
-static RgGraph     s_rg                = {0};
-static uint32_t    s_rg_frame_slot     = 0u;
-static bool        s_rg_open           = false;
-static uint64_t    s_post_last_ns      = 0u;
-static RingCqeFn   s_forward_cqe       = nullptr;
-static void       *s_forward_user      = nullptr;
-
-enum : uint64_t {
-    k_ud_blend_pidfd  = 0x424C4E4400000101ull,
-    k_ud_blend_cancel = 0x424C4E4400000102ull,
-};
-
-// Monitors a headless Blender child's pidfd via raw io_uring IORING_OP_POLL_ADD on
-// the live engine ring so Wayland xdg_wm_base.ping/pong and signalfd remain active.
-static int demo_wait_pidfd(int pidfd, uint32_t timeout_ms, void *user) {
+static bool demo_pidfd_should_abort(void *user) {
     (void)user;
-    RingContext *r = ring_get_context();
-    if (r == nullptr || !r->is_initialized || pidfd < 0) {
-        return -ENOTSUP;
-    }
     WaylandContext *wl = wayland_get_context();
-    RingCqeFn cb      = (r->default_cqe_fn != nullptr) ? r->default_cqe_fn : s_forward_cqe;
-    void     *cb_user = (r->default_cqe_fn != nullptr) ? r->default_cqe_user : s_forward_user;
-
     if (wl != nullptr && !wl->failed && !wl->recv_armed) {
         (void)wayland_ensure_recv(wl);
     }
+    return wl != nullptr && (wl->noted_signal || wl->toplevel_closed || wl->failed);
+}
 
-    struct io_uring_sqe *sqe = ring_sqe(r);
-    if (sqe == nullptr) {
-        unsigned flush_n = ring_submit(r);
-        if (flush_n > 0u) {
-            (void)ring_enter(r, flush_n, 0u, -1);
-        }
-        sqe = ring_sqe(r);
-        if (sqe == nullptr) {
-            return -ENOSPC;
-        }
-    }
-    sqe->opcode        = IORING_OP_POLL_ADD;
-    sqe->fd            = pidfd;
-    sqe->poll32_events = (uint32_t)POLLIN;
-    sqe->user_data     = k_ud_blend_pidfd;
-
-    bool     poll_armed      = true;
-    bool     cancel_sent     = false;
-    bool     cancel_done     = false;
-    bool     saw_signal      = false;
-    int      outcome         = 0;
-    uint64_t deadline_ns     = ring_mono_ns() + (uint64_t)timeout_ms * 1000000ull;
-    uint64_t cancel_deadline = 0ull;
-
-    for (;;) {
-        struct io_uring_cqe cqe;
-        while (ring_peek(r, &cqe)) {
-            if (cqe.user_data == k_ud_blend_pidfd) {
-                poll_armed = false;
-                if (outcome == 0 && cqe.res < 0 && cqe.res != -ECANCELED) {
-                    outcome = cqe.res;
-                }
-            } else if (cqe.user_data == k_ud_blend_cancel) {
-                cancel_done = true;
-            } else {
-                if (cqe.user_data == ENG_UD_SIGNAL) {
-                    saw_signal = true;
-                }
-                if (cb != nullptr) {
-                    cb(&cqe, cb_user);
-                } else if (wl != nullptr) {
-                    wayland_on_cqe(wl, &cqe);
-                }
-            }
-        }
-
-        if (!poll_armed && (!cancel_sent || cancel_done)) {
-            return outcome;
-        }
-
-        uint64_t now = ring_mono_ns();
-        if (cancel_sent && now >= cancel_deadline) {
-            return outcome != 0 ? outcome : -ETIMEDOUT;
-        }
-
-        bool abort_now = saw_signal ||
-                         (wl != nullptr && (wl->noted_signal || wl->toplevel_closed || wl->failed));
-        if (poll_armed && !cancel_sent && (abort_now || now >= deadline_ns)) {
-            outcome = abort_now ? -ECANCELED : -ETIMEDOUT;
-            struct io_uring_sqe *csqe = ring_sqe(r);
-            if (csqe != nullptr) {
-                csqe->opcode       = IORING_OP_ASYNC_CANCEL;
-                csqe->cancel_flags = IORING_ASYNC_CANCEL_ALL;
-                csqe->addr         = k_ud_blend_pidfd;
-                csqe->user_data    = k_ud_blend_cancel;
-                cancel_sent        = true;
-                cancel_deadline    = now + 1000000000ull;
-            }
-        }
-
-        if (!cancel_sent && wl != nullptr && !wl->failed && !wl->recv_armed) {
-            (void)wayland_ensure_recv(wl);
-        }
-
-        int wait_ms = 100;
-        if (!cancel_sent) {
-            uint64_t rem_ns = (deadline_ns > now) ? (deadline_ns - now) : 0ull;
-            if (rem_ns < 100000000ull) {
-                wait_ms = (int)((rem_ns + 999999ull) / 1000000ull);
-                if (wait_ms < 1) {
-                    wait_ms = 1;
-                }
-            }
-        }
-
-        unsigned sub = ring_submit(r);
-        int rc = ring_enter(r, sub, 1u, wait_ms);
-        if (rc < 0 && rc != -EINTR && rc != -ETIME) {
-            if (!poll_armed) {
-                return outcome;
-            }
-            if (!cancel_sent) {
-                outcome = rc;
-                struct io_uring_sqe *csqe = ring_sqe(r);
-                if (csqe != nullptr) {
-                    csqe->opcode       = IORING_OP_ASYNC_CANCEL;
-                    csqe->cancel_flags = IORING_ASYNC_CANCEL_ALL;
-                    csqe->addr         = k_ud_blend_pidfd;
-                    csqe->user_data    = k_ud_blend_cancel;
-                    cancel_sent        = true;
-                    cancel_deadline    = ring_mono_ns() + 500000000ull;
-                } else {
-                    return outcome;
-                }
-            } else {
-                return outcome != 0 ? outcome : rc;
-            }
+static void demo_pidfd_side_cqe(const struct io_uring_cqe *cqe, void *user) {
+    (void)user;
+    RingContext *r = ring_get_context();
+    RingCqeFn cb      = (r != nullptr && r->default_cqe_fn != nullptr) ? r->default_cqe_fn : s_forward_cqe;
+    void     *cb_user = (r != nullptr && r->default_cqe_fn != nullptr) ? r->default_cqe_user : s_forward_user;
+    if (cb != nullptr) {
+        cb(cqe, cb_user);
+    } else {
+        WaylandContext *wl = wayland_get_context();
+        if (wl != nullptr) {
+            wayland_on_cqe(wl, cqe);
         }
     }
 }
 
-static TargetEntry *target_find_by_depth(VkImage depth_image) {
-    if (depth_image == VK_NULL_HANDLE) {
-        return nullptr;
-    }
-    for (uint32_t i = 0; i < k_target_cap; ++i) {
-        if (s_targets[i].used && s_targets[i].depth.image == depth_image) {
-            return &s_targets[i];
-        }
-    }
-    return nullptr;
-}
-
-static TargetEntry *target_find(const EngineTargets *targets) {
-    if (targets == nullptr || targets->depth_image == VK_NULL_HANDLE) {
-        return nullptr;
-    }
-    return target_find_by_depth(targets->depth_image);
+static int demo_wait_pidfd(int pidfd, uint32_t timeout_ms, void *user) {
+    (void)user;
+    return ring_wait_pidfd(ring_get_context(), pidfd, timeout_ms,
+                           demo_pidfd_side_cqe, nullptr,
+                           demo_pidfd_should_abort, nullptr);
 }
 
 static int demo_create_targets(VulkanContext *vk, EngineTargets *targets,
                                uint32_t width, uint32_t height) {
-    if (vk == nullptr || targets == nullptr) {
-        return -1;
-    }
-    TargetEntry *entry = target_find(targets);
-    if (entry == nullptr) {
-        for (uint32_t i = 0; i < k_target_cap; ++i) {
-            if (!s_targets[i].used) {
-                entry = &s_targets[i];
-                break;
-            }
-        }
-    }
-    if (entry == nullptr) {
-        fprintf(stderr, "[Demo] No free render-target slot\n");
-        return -1;
-    }
-    if (pass_depth_create(vk, &entry->depth, width, height) != 0 ||
-        pass_coverage_create(vk, &entry->coverage, width, height) != 0 ||
-        pass_hdr_create(vk, &entry->hdr, width, height) != 0) {
-        pass_depth_destroy(vk, &entry->depth);
-        pass_coverage_destroy(vk, &entry->coverage);
-        pass_hdr_destroy(vk, &entry->hdr);
-        entry->used = false;
-        *targets = (EngineTargets){0};
-        return -1;
-    }
-    entry->width      = width;
-    entry->height     = height;
-    entry->generation = s_target_generation++;
-    if (s_target_generation == 0) {
-        s_target_generation = 1;
-    }
-    entry->used = true;
-    targets->depth_image     = entry->depth.image;
-    targets->depth_view      = entry->depth.view;
-    targets->coverage_image  = entry->coverage.image;
-    targets->coverage_view   = entry->coverage.view;
-    targets->hdr_image       = entry->hdr.image;
-    targets->hdr_view        = entry->hdr.view;
-    targets->depth_format    = pass_depth_format();
-    targets->hdr_format      = pass_hdr_format();
-    targets->samples         = pass_raster_samples();
-    targets->reverse_z       = true;
-    return 0;
+    return engine_3d_create_targets(&s_rt, vk, targets, width, height);
 }
 
 static void demo_destroy_targets(VulkanContext *vk, EngineTargets *targets) {
-    if (targets == nullptr) {
-        return;
-    }
-    TargetEntry *entry = target_find(targets);
-    if (entry != nullptr) {
-        pass_depth_destroy(vk, &entry->depth);
-        pass_coverage_destroy(vk, &entry->coverage);
-        pass_hdr_destroy(vk, &entry->hdr);
-        entry->used = false;
-        // Poison: a copied EngineTargets still naming these handles must
-        // not match a future entry that recycles the same image handle
-        // with a different generation. Handles are zeroed by destroy.
-    }
-    *targets = (EngineTargets){0};
+    engine_3d_destroy_targets(&s_rt, vk, targets);
 }
 
 // ------------------------------------------------------------------- bench
 
-static uint32_t s_bench_target      = 0u;
-static uint32_t s_bench_frames      = 0u;
-static uint32_t s_bench_samples     = 0u;
-static uint64_t s_bench_last_seq    = 0u;
-static uint64_t s_bench_sum_tot_ns  = 0u;
-static uint64_t s_bench_sum_comp_ns = 0u;
-static uint64_t s_bench_sum_rend_ns = 0u;
-static uint64_t s_bench_min_tot_ns  = UINT64_MAX;
-static uint64_t s_bench_max_tot_ns  = 0u;
-static uint64_t s_bench_t0_ns       = 0u;
-static bool     s_bench_live_draw   = false;
-static bool     s_bench_done        = false;
-
-static void read_proc_rss_kib(uint64_t *out_rss_kib, uint64_t *out_hwm_kib) {
-    uint64_t rss = 0u;
-    uint64_t hwm = 0u;
-    FILE *fp = fopen("/proc/self/status", "r");
-    if (fp != nullptr) {
-        char line[256];
-        while (fgets(line, sizeof line, fp) != nullptr) {
-            unsigned long long v = 0ull;
-            if (sscanf(line, "VmRSS: %llu kB", &v) == 1) {
-                rss = (uint64_t)v;
-            } else if (sscanf(line, "VmHWM: %llu kB", &v) == 1) {
-                hwm = (uint64_t)v;
-            }
-        }
-        fclose(fp);
-    }
-    if (out_rss_kib != nullptr) {
-        *out_rss_kib = rss;
-    }
-    if (out_hwm_kib != nullptr) {
-        *out_hwm_kib = hwm;
-    }
-}
+static EngineBenchAccum s_bench           = {0};
+static bool             s_bench_live_draw = false;
 
 static void emit_bench_summary(uint32_t width, uint32_t height, uint64_t modifier) {
-    uint64_t now_ns = ring_mono_ns();
-    double wall_ms = (s_bench_t0_ns != 0u && now_ns > s_bench_t0_ns)
-        ? ((double)(now_ns - s_bench_t0_ns) / 1000000.0)
-        : 0.0;
-    double avg_tot  = s_bench_samples > 0u ? ((double)s_bench_sum_tot_ns / (1000.0 * s_bench_samples)) : 0.0;
-    double avg_comp = s_bench_samples > 0u ? ((double)s_bench_sum_comp_ns / (1000.0 * s_bench_samples)) : 0.0;
-    double avg_rend = s_bench_samples > 0u ? ((double)s_bench_sum_rend_ns / (1000.0 * s_bench_samples)) : 0.0;
-    double min_tot  = s_bench_min_tot_ns == UINT64_MAX ? 0.0 : ((double)s_bench_min_tot_ns / 1000.0);
-    double max_tot  = (double)s_bench_max_tot_ns / 1000.0;
+    EngineBenchSummary bsum = {0};
+    engine_bench_summary(&s_bench, ring_mono_ns(), &bsum);
 
     BdaStats bda = {0};
     bda_get_stats(&bda);
     uint64_t depth_pool_bytes = 0u;
     uint64_t cover_pool_bytes = 0u;
-    pass_pool_stats(&depth_pool_bytes, &cover_pool_bytes);
+    engine_3d_target_pool_stats(&s_rt, &depth_pool_bytes, &cover_pool_bytes);
     BackendBenchStats bstat = {0};
     backend_get_bench_stats(&bstat);
     SceneBenchStats sstat = {0};
@@ -365,6 +127,8 @@ static void emit_bench_summary(uint32_t width, uint32_t height, uint64_t modifie
     post_get_stats(&post_st);
     TextureBenchStats tstat = {0};
     texture_get_stats(&tstat);
+    GpuExecStats gxst = {0};
+    gpu_exec_get_stats(&gxst);
     RgProfileSnapshot rg_prof = {0};
     rg_get_profile(&rg_prof);
     char rg_buf[512];
@@ -382,9 +146,6 @@ static void emit_bench_summary(uint32_t width, uint32_t height, uint64_t modifie
     bool visbuf_on = scene_visbuf_active();
     bool phys_on   = physics_gpu_active();
     bool gs_on     = backend_2dgs_active();
-    uint64_t rss_kib = 0u;
-    uint64_t hwm_kib = 0u;
-    read_proc_rss_kib(&rss_kib, &hwm_kib);
     uint32_t objects = 0u;
     uint32_t verts = 0u;
     world_stats(&objects, &verts);
@@ -402,16 +163,16 @@ static void emit_bench_summary(uint32_t width, uint32_t height, uint64_t modifie
            "tiles_res=%u/%u stream_loads=%u uring_us=%llu uring_boot_us=%llu async_cqes=%u fixed_buf_reads=%u zero_copy_uma=%u "
            "2dgs=%u surfels=%u/%u surfel_kib=%.1f mvs_gpu=%u "
            "scene_slab_kib=%.1f meshlets=%u/%u(p1=%u,p2=%u,cone=%u,frust=%u,hiz=%u) visbuf=%u hiz_pass=%u "
-           "gi=%u gi_oracle=%u gi_res=%ux%u gi_rays=%u gi_proxies=%u gi_mib=%.2f ibl=%u csm=%u lights=%u "
+           "gi=%u gi_oracle=%u gi_res=%ux%u gi_rays=%u gi_proxies=%u gi_mib=%.2f ibl=%u csm=%u lights=%u tier=%u ssr=%u ssr_mib=%.2f "
            "phys_gpu=%u phys_iters=%u phys_verts=%u phys_cons=%u phys_colors=%u phys_disp=%u phys_kib=%.1f "
-           "hdr=%s bloom=%u auto_exp=%u exp_scale=%.2f post_mib=%.2f rg_us=%u rg_passes=\"%s\" "
+           "gpu_exec=%u/%u hdr=%s bloom=%u auto_exp=%u exp_scale=%.2f post_mib=%.2f rg_us=%u rg_passes=\"%s\" "
            "ecs_ents=%u ecs_hier=%u dbg_view=\"%s\" tex_cnt=%u pbr_mats=%u tex_mib=%.2f "
            "rss_mib=%.2f hwm_mib=%.2f objs=%u verts=%u mod=0x%llx gpu=\"%s\" profile=\"%s\"\n",
            world_selected_id(),
            width, height,
-           (uint32_t)pass_raster_samples(),
-           s_bench_frames, s_bench_samples, wall_ms,
-           avg_tot, min_tot, max_tot, avg_comp, avg_rend,
+           (uint32_t)engine_3d_samples(&s_rt),
+           bsum.frames, bsum.samples, bsum.wall_ms,
+           bsum.avg_tot_us, bsum.min_tot_us, bsum.max_tot_us, bsum.avg_comp_us, bsum.avg_rend_us,
            (double)(depth_pool_bytes + cover_pool_bytes) / (1024.0 * 1024.0),
            (double)depth_pool_bytes / (1024.0 * 1024.0),
            (double)cover_pool_bytes / (1024.0 * 1024.0),
@@ -448,6 +209,9 @@ static void emit_bench_summary(uint32_t width, uint32_t height, uint64_t modifie
            lstat.ibl_ready ? 1u : 0u,
            lstat.csm_cascades,
            lstat.active_lights,
+           (uint32_t)lstat.active_tier + 1u,
+           lstat.ssr_active ? 1u : 0u,
+           (double)lstat.ssr_vram_bytes / (1024.0 * 1024.0),
            (phys_on && pstat.gpu_enabled) ? 1u : 0u,
            pstat.iterations,
            pstat.active_verts,
@@ -455,6 +219,7 @@ static void emit_bench_summary(uint32_t width, uint32_t height, uint64_t modifie
            pstat.num_colors,
            pstat.dispatches_frame,
            (double)pstat.bda_bytes / 1024.0,
+           gxst.last_frame_insts, gxst.last_frame_batches,
            hdr_fmt_str,
            post_st.bloom_enabled ? 1u : 0u,
            post_st.auto_exposure_enabled ? 1u : 0u,
@@ -465,8 +230,8 @@ static void emit_bench_summary(uint32_t width, uint32_t height, uint64_t modifie
            ecs_ents, ecs_hier, dbg_name,
            tstat.texture_count, tstat.material_count,
            (double)tstat.vram_bytes / (1024.0 * 1024.0),
-           (double)rss_kib / 1024.0,
-           (double)hwm_kib / 1024.0,
+           (double)bsum.rss_kib / 1024.0,
+           (double)bsum.hwm_kib / 1024.0,
            objects, verts,
            (unsigned long long)modifier,
            vk != nullptr ? vk->device_info.name : "unknown",
@@ -592,7 +357,7 @@ static int demo_configure(int argc, char **argv) {
             return 1;
         }
         if (strcmp(a, "--bench") == 0) {
-            s_bench_target = 90u;
+            engine_bench_init(&s_bench, 90u, 10u);
             frame_set_bench_mode(true);
             continue;
         }
@@ -603,7 +368,7 @@ static int demo_configure(int argc, char **argv) {
                 fprintf(stderr, "[Engine] Invalid --bench frame count '%s' (expected 10..100000)\n", a + 8);
                 return -1;
             }
-            s_bench_target = (uint32_t)n;
+            engine_bench_init(&s_bench, (uint32_t)n, 10u);
             frame_set_bench_mode(true);
             continue;
         }
@@ -713,16 +478,11 @@ static int demo_init(VulkanContext *vk, RingCqeFn forward_cqe, void *forward_use
     s_forward_user = forward_user;
     gltf_blend_set_wait_hook(demo_wait_pidfd, nullptr);
     world_apply_policy();
-    rg_init(vk);
-    if (post_init(vk) != 0 ||
-        gizmo_gpu_init(vk) != 0 ||
-        pass_init(vk) != 0 ||
-        lighting_init(vk) != 0 ||
-        physics_init(vk) != 0 ||
-        texture_init(vk) != 0 ||
-        scene_init(vk, pass_hdr_format(), pass_depth_format(), pass_raster_samples()) != 0 ||
-        chrome_gpu_bind_pass(vk, pass_depth_format(), pass_raster_samples()) != 0 ||
-        cube_init(vk) != 0 || solid_init(vk) != 0 || shape_init(vk) != 0 ||
+    if (engine_3d_init(&s_rt, vk, ENGINE_3D_FULL) != 0) {
+        return -1;
+    }
+    pass_bind_runtime(&s_rt);
+    if (cube_init(vk) != 0 || solid_init(vk) != 0 || shape_init(vk) != 0 ||
         plane_init(vk) != 0 || material_init(vk) != 0 ||
         plot_init(vk, forward_cqe, forward_user) != 0 ||
         mesh_init(vk, forward_cqe, forward_user) != 0 ||
@@ -739,7 +499,7 @@ static void demo_shutdown(VulkanContext *vk) {
     s_forward_cqe  = nullptr;
     s_forward_user = nullptr;
     human_stream_reset();
-    if (s_bench_target == 0u) {
+    if (s_bench.target_frames == 0u) {
         (void)world_save();
         (void)sheet_save();
     }
@@ -755,14 +515,8 @@ static void demo_shutdown(VulkanContext *vk) {
     shape_shutdown(vk);
     solid_shutdown(vk);
     cube_shutdown(vk);
-    scene_shutdown(vk);
-    texture_shutdown(vk);
-    physics_shutdown(vk);
-    lighting_shutdown(vk);
-    gizmo_gpu_shutdown(vk);
-    post_shutdown(vk);
-    rg_shutdown(vk);
-    pass_shutdown(vk);
+    pass_bind_runtime(nullptr);
+    engine_3d_shutdown(&s_rt, vk);
 }
 
 static void demo_record_compute(VkCommandBuffer cmd, uint32_t heat_dt, bool live) {
@@ -771,25 +525,17 @@ static void demo_record_compute(VkCommandBuffer cmd, uint32_t heat_dt, bool live
 }
 
 static void demo_prepare_draw(VkCommandBuffer cmd, VkImage depth_image) {
-    rg_begin_frame(&s_rg, s_rg_frame_slot);
-    s_rg_open = true;
+    RgGraph *rg = engine_3d_begin_graph(&s_rt);
     plot_prepare(cmd);
-    const TargetEntry *entry = target_find_by_depth(depth_image);
-    if (entry != nullptr) {
-        world_prepare_draw(&s_rg, cmd, entry->width, entry->height, s_prepare_live);
+    uint32_t w = 0u, h = 0u;
+    if (engine_3d_find_target_size(&s_rt, depth_image, &w, &h)) {
+        world_prepare_draw(&s_rt, rg, cmd, w, h, s_prepare_live);
     }
 }
 
 static void demo_claim_frame(VkSemaphore acquire, uint64_t signal_point) {
-    // Rewind this frame's timeline-guarded quarter of the transient bump.
-    bda_transient_begin_frame(acquire, signal_point);
-    rg_claim_frame(acquire, signal_point);
-    lighting_claim_frame(acquire, signal_point);
+    engine_3d_claim_frame(&s_rt, acquire, signal_point);
     backend_claim_frame(acquire, signal_point);
-    physics_claim_frame(acquire, signal_point);
-    texture_claim_frame(acquire, signal_point);
-    scene_claim_frame(acquire, signal_point);
-    post_claim_frame(acquire, signal_point);
     cube_bind_acquire(acquire);
     shape_begin(acquire, signal_point);
     text_begin(acquire, signal_point);
@@ -797,11 +543,7 @@ static void demo_claim_frame(VkSemaphore acquire, uint64_t signal_point) {
 }
 
 static void demo_release_frame(uint64_t signal_point) {
-    bda_transient_abort_frame(signal_point);
-    rg_abort_frame(signal_point);
-    s_rg_open = false;
-    physics_abort_frame(signal_point);
-    scene_abort_frame(signal_point);
+    engine_3d_abort_frame(&s_rt, signal_point);
     shape_release(signal_point);
     text_release(signal_point);
     plot_release(signal_point);
@@ -809,13 +551,9 @@ static void demo_release_frame(uint64_t signal_point) {
 
 static void demo_draw(VkCommandBuffer cmd, uint32_t width, uint32_t height, bool live) {
     s_bench_live_draw = live;
-    if (s_rg_open) {
-        rg_begin_external_pass(&s_rg, cmd, "SceneHDR", RG_PASS_SCENE);
-    }
+    engine_3d_begin_scene_pass(&s_rt, cmd);
     world_draw(cmd, width, height, live);
-    if (s_rg_open) {
-        rg_end_external_pass(&s_rg, cmd);
-    }
+    engine_3d_end_scene_pass(&s_rt, cmd);
 }
 
 static void demo_post_process(VkCommandBuffer cmd, uint32_t slot_index,
@@ -823,42 +561,13 @@ static void demo_post_process(VkCommandBuffer cmd, uint32_t slot_index,
                               VkImage swap_image, VkImageView swap_view, VkFormat swap_format,
                               uint32_t width, uint32_t height,
                               bool unified_internal, bool unified_swap) {
-    if (!s_rg_open) {
-        rg_begin_frame(&s_rg, slot_index);
-        s_rg_open = true;
-    }
-
-    uint64_t now_ns = ring_mono_ns();
-    float dt_s = 1.0f / 60.0f;
-    if (s_post_last_ns != 0u && now_ns > s_post_last_ns) {
-        double raw = (double)(now_ns - s_post_last_ns) * 1.0e-9;
-        if (raw < 0.001) raw = 0.001;
-        if (raw > 0.100) raw = 0.100;
-        dt_s = (float)raw;
-    }
-    s_post_last_ns = now_ns;
-
-    const VkImageLayout hdr_lay = unified_internal
-        ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    RgResHandle hdr_res = rg_import_image(&s_rg, "SceneHDR", hdr_image,
-                                          VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u,
-                                          hdr_lay, nullptr, unified_internal);
-    rg_set_prior_access(&s_rg, hdr_res,
-                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                        VK_PIPELINE_STAGE_2_NONE);
-    RgResHandle swap_res = rg_import_image(&s_rg, "Swapchain", swap_image,
-                                           VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u,
-                                           VK_IMAGE_LAYOUT_UNDEFINED, nullptr, unified_swap);
-
     const bool hdr_active = (world_selected_id() != 0u) && (policy_mode() != MODE_2D) &&
                             (lighting_debug_view() == LIGHTING_DEBUG_LIT);
-    post_add_graph_passes(&s_rg, hdr_res, hdr_view, swap_res, swap_view, swap_format,
-                          width, height, hdr_active, hdr_active, dt_s);
-    rg_flush(&s_rg, cmd);
-    rg_end_frame(&s_rg);
-    s_rg_open = false;
-    s_rg_frame_slot = (s_rg_frame_slot + 1u) & 3u;
+    engine_3d_post_process(&s_rt, cmd, slot_index,
+                           hdr_image, hdr_view,
+                           swap_image, swap_view, swap_format,
+                           width, height,
+                           unified_internal, unified_swap, hdr_active);
 }
 
 static void demo_draw_overlay(VkCommandBuffer cmd, uint32_t width, uint32_t height,
@@ -886,33 +595,10 @@ static void demo_draw_overlay(VkCommandBuffer cmd, uint32_t width, uint32_t heig
 
     bool is_live_scene = s_bench_live_draw;
     s_bench_live_draw = false;
-    if (s_bench_target > 0u && !s_bench_done && is_live_scene) {
-        if (s_bench_frames == 0u) {
-            s_bench_t0_ns = ring_mono_ns();
-        }
-        s_bench_frames++;
-        if (s_bench_frames > 10u) {
-            uint64_t comp_ns = 0u;
-            uint64_t rend_ns = 0u;
-            uint64_t tot_ns  = 0u;
-            uint64_t seq     = 0u;
-            frame_gpu_raw_ns(&comp_ns, &rend_ns, &tot_ns, &seq);
-            if (seq != s_bench_last_seq && tot_ns > 0u) {
-                s_bench_last_seq = seq;
-                s_bench_sum_tot_ns  += tot_ns;
-                s_bench_sum_comp_ns += comp_ns;
-                s_bench_sum_rend_ns += rend_ns;
-                if (tot_ns < s_bench_min_tot_ns) {
-                    s_bench_min_tot_ns = tot_ns;
-                }
-                if (tot_ns > s_bench_max_tot_ns) {
-                    s_bench_max_tot_ns = tot_ns;
-                }
-                s_bench_samples++;
-            }
-        }
-        if (s_bench_frames >= s_bench_target) {
-            s_bench_done = true;
+    if (s_bench.target_frames > 0u && !s_bench.done && is_live_scene) {
+        uint64_t comp_ns = 0u, rend_ns = 0u, tot_ns = 0u, seq = 0u;
+        frame_gpu_raw_ns(&comp_ns, &rend_ns, &tot_ns, &seq);
+        if (engine_bench_tick(&s_bench, ring_mono_ns(), comp_ns, rend_ns, tot_ns, seq)) {
             emit_bench_summary(width, height, modifier);
             (void)kill(getpid(), SIGTERM);
         }
@@ -934,7 +620,7 @@ static bool demo_advance(uint32_t time_ms, const FrameStep *step) {
     if (world_advance(time_ms)) {
         moved = true;
     }
-    if (s_bench_target > 0u && !s_bench_done) {
+    if (s_bench.target_frames > 0u && !s_bench.done) {
         uint32_t wid = world_selected_id();
         if (wid == 8u) {
             // Deterministic LOD 0 -> LOD 4 zoom + pan sweep to exercise io_uring SSD tile streaming
@@ -997,7 +683,7 @@ static uint8_t demo_route_key(uint32_t key) {
     }
     if ((key >= KEY_F1 && key <= KEY_F12) || key == KEY_0 || key == KEY_SPACE ||
         key == KEY_K || key == KEY_KP0 || key == KEY_Y || key == KEY_H ||
-        key == KEY_7 || key == KEY_8 || key == KEY_9) {
+        key == KEY_7 || key == KEY_8 || key == KEY_9 || key == KEY_GRAVE) {
         return ENGINE_KEY_TAP;
     }
     if (terrain_is_active()) {
@@ -1056,6 +742,10 @@ static bool demo_key(uint32_t key, EngineKeyContext *ctx) {
     }
     if (key == KEY_9) {
         return demo_shift_down() ? post_toggle_auto_exposure() : post_toggle_bloom();
+    }
+    if (key == KEY_GRAVE) {
+        (void)lighting_cycle_tier();
+        return true;
     }
     if (key == KEY_F11) {
         return demo_shift_down() ? world_gizmo_toggle_debug_draw() : hud_toggle_profiler();
@@ -1282,7 +972,7 @@ static bool demo_key(uint32_t key, EngineKeyContext *ctx) {
 }
 
 static bool demo_camera_active(void) {
-    if (s_bench_target > 0u && !s_bench_done) {
+    if (s_bench.target_frames > 0u && !s_bench.done) {
         return true;
     }
     if (terrain_is_active() && !demo_shift_down()) {
@@ -1315,6 +1005,7 @@ static const EngineApp s_app = {
             "7 toggles Oriented 2D Gaussian Splatting (2DGS) geodetic surfels in World 8. "
             "8 toggles GPU Augmented Vertex Block Descent (AVBD) physics compute. "
             "9 toggles Physically-Based Bloom (Shift+9 toggles 256-Bin Histogram Auto-Exposure). "
+            "` (grave/tilde) cycles Render Quality Tiers (Level 1 Fast / Level 2 Realistic Live / Level 3 Cinema). "
             "F11 toggles the Render Graph per-pass GPU microsecond profiler overlay (Shift+F11 or B toggles 3D AABB/Hierarchy/Triad overlays). "
             "F12 cycles GPU Debug Views (Albedo/Normals/Roughness/Depth/GI/AO/Shadow/Meshlets/CSM Cascades; Shift+F12 resets to Lit). "
             "[ / ] rotate the Physical Sky Sun azimuth (Shift+[ / ] adjust elevation), ' cycles Sky/IBL presets, ; spawns a gizmo-movable Point Light (Shift+; spawns a Spot Light). "

@@ -224,6 +224,9 @@ static void test_minimal_symbol_and_library_purity(const char *minimal_bin) {
             "texture_",
             "gltf_",
             "json_",
+            "gpu_exec_",
+            "engine_3d_",
+            "engine_bench_",
             "scene_init",
             "scene_shutdown",
             "scene_upload",
@@ -510,7 +513,7 @@ int main(void) {
     if (build_rc == 0) {
         uint32_t engine_spv  = count_spv_in_dir("build/truth_clean_release/gen");
         uint32_t minimal_spv = count_spv_in_dir("build/truth_clean_release/gen_minimal");
-        CHECK(engine_spv == 53u);
+        CHECK(engine_spv == 56u);
         CHECK(minimal_spv == 2u);
 
         char spv_needle[64];

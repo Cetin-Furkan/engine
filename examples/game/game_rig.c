@@ -1,5 +1,6 @@
 #include "game.h"
 #include "ecs/ecs.h"
+#include "scene/geom.h"
 #include "texture/texture.h"
 #include <ctype.h>
 #include <math.h>
@@ -310,6 +311,8 @@ int game_rig_load(const char *path, GameRigAsset *out) {
     float min_y =  1.0e9f;
     float max_y = -1.0e9f;
     float max_diag = 1.0f;
+    uint32_t raw_tris = 0u;
+    uint32_t smooth_tris = 0u;
 
     for (uint32_t ni = 0u; ni < ncnt; ++ni) {
         int32_t mi = a.nodes[ni].mesh_index;
@@ -333,15 +336,40 @@ int game_rig_load(const char *path, GameRigAsset *out) {
             float dz = gp->local_max[2] - gp->local_min[2];
             float diag = sqrtf(dx * dx + dy * dy + dz * dz);
             if (diag > max_diag) max_diag = diag;
+            raw_tris += gp->corner_count / 3u;
+
+            // Level 2+ Curvature-Adaptive Skinned PN-Triangle Refinement:
+            // Preserves artist-authored smooth normals via Vlachos quadratic normal interpolation
+            // (zero Red-Green seam lines!) while curving silhouettes & viscoelastic glutes smoothly.
+            const uint32_t *src_skin = (gp->has_skin && gp->skin_packed != nullptr) ? gp->skin_packed : nullptr;
+            const SceneSmoothSpec sspec = {
+                .crease_angle_deg   = 52.0f,
+                .min_curve_deg      = 8.5f,
+                .min_edge_len       = fmaxf(diag * 0.0085f, 0.014f),
+                .curvature_strength = 0.85f,
+                .iterations         = 1u,
+                .max_output_tris    = 30000u,
+                .recompute_normals  = false,
+                .normal_area_power  = 1.0f,
+            };
+            SceneGeomMesh refined = {0};
+            const bool have_ref = (scene_geom_refine_pn_smooth(gp->corners, src_skin, gp->corner_count,
+                                                               &sspec, &refined) == 0 &&
+                                   refined.corners != nullptr && refined.corner_count >= 3u);
+            const ScenePbrCorner *reg_corners = have_ref ? refined.corners      : gp->corners;
+            const uint32_t       *reg_skin    = have_ref ? refined.skin_packed  : src_skin;
+            const uint32_t        reg_count   = have_ref ? refined.corner_count : gp->corner_count;
+            smooth_tris += reg_count / 3u;
 
             uint32_t mesh_id = K_SCENE_INVALID_MESH;
-            if (gp->has_skin && gp->skin_packed != nullptr) {
-                mesh_id = scene_register_mesh_skinned_pbr(gp->corners, gp->skin_packed,
-                                                          gp->corner_count, gp->has_uvs, gp->has_tangents);
+            if (gp->has_skin && reg_skin != nullptr) {
+                mesh_id = scene_register_mesh_skinned_pbr(reg_corners, reg_skin,
+                                                          reg_count, gp->has_uvs, gp->has_tangents || have_ref);
             } else {
-                mesh_id = scene_register_mesh_pbr(gp->corners, gp->corner_count,
-                                                  gp->has_uvs, gp->has_tangents);
+                mesh_id = scene_register_mesh_pbr(reg_corners, reg_count,
+                                                  gp->has_uvs, gp->has_tangents || have_ref);
             }
+            scene_geom_free(&refined);
             if (mesh_id == K_SCENE_INVALID_MESH) {
                 continue;
             }
@@ -426,8 +454,8 @@ int game_rig_load(const char *path, GameRigAsset *out) {
     resolve_clip_map(out);
     out->loaded = true;
 
-    printf("[GameRig] Loaded '%s': %u nodes, %u prims, %u skins (%u bones), %u anims (scale=%.1f, elastic_joints=%d/%d/%d/%d)\n",
-           path, out->node_count, out->prim_count, out->skin_count,
+    printf("[GameRig] Loaded '%s': %u nodes, %u prims, %u->%u PN-smooth tris, %u skins (%u bones), %u anims (scale=%.1f, elastic_joints=%d/%d/%d/%d)\n",
+           path, out->node_count, out->prim_count, raw_tris, smooth_tris, out->skin_count,
            (out->skin_count > 0u && out->skins != nullptr) ? out->skins[0].joint_count : 0u,
            out->anim_count, (double)out->unit_scale,
            out->hips_joint, out->spine_joint, out->thigh_l_joint, out->thigh_r_joint);

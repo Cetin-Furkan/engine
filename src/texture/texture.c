@@ -9,6 +9,7 @@
 enum : uint32_t {
     k_tex_pending_cap = 256u,
     k_tex_retire_cap  = 256u,
+    k_tex_flush_chunk = 64u,
 };
 
 typedef struct TextureSlot {
@@ -31,6 +32,7 @@ typedef struct TexturePendingUpload {
     uint32_t height;
     uint32_t mip_levels;
     uint64_t signal_point;
+    bool     host_copied; // Mip 0 uploaded via Vulkan 1.4 HostImageCopy; only GPU mip-blits remain
     bool     recorded;
     bool     in_use;
 } TexturePendingUpload;
@@ -48,6 +50,8 @@ static bool                  s_ready          = false;
 static bool                  s_gpu_ready      = false;
 static bool                  s_srgb_blit_ok   = false;
 static bool                  s_unorm_blit_ok  = false;
+static bool                  s_srgb_hic_ok    = false;
+static bool                  s_unorm_hic_ok   = false;
 
 static VkDescriptorSetLayout s_bindless_dsl   = VK_NULL_HANDLE;
 static VkDescriptorPool      s_bindless_pool  = VK_NULL_HANDLE;
@@ -75,9 +79,21 @@ static bool point_retired(uint64_t pt) {
     if (s_vk == nullptr || s_vk->device == VK_NULL_HANDLE || s_timeline_sem == VK_NULL_HANDLE) {
         return false;
     }
-    uint64_t done = 0u;
-    return vkGetSemaphoreCounterValue(s_vk->device, s_timeline_sem, &done) == VK_SUCCESS &&
-           done >= pt;
+    return vulkan_timeline_retired(s_vk, s_timeline_sem, pt);
+}
+
+static bool point_retired_cached(VulkanContext *vk, uint64_t pt, uint64_t *io_done, bool *io_polled) {
+    if (pt == 0u) {
+        return true;
+    }
+    if (*io_done >= pt) {
+        return true;
+    }
+    if (!*io_polled && vk != nullptr && s_timeline_sem != VK_NULL_HANDLE) {
+        *io_done   = vulkan_timeline_poll(vk, s_timeline_sem);
+        *io_polled = true;
+    }
+    return *io_done >= pt;
 }
 
 static void destroy_img_handles(VulkanContext *vk, VkImage img, VkDeviceMemory mem, VkImageView view) {
@@ -96,11 +112,13 @@ static void destroy_img_handles(VulkanContext *vk, VkImage img, VkDeviceMemory m
 }
 
 static void reap_retired(VulkanContext *vk, bool force_all) {
+    uint64_t done   = (!force_all && vk != nullptr) ? vulkan_timeline_cached(vk, s_timeline_sem) : 0u;
+    bool     polled = false;
     for (uint32_t i = 0u; i < k_tex_retire_cap; ++i) {
         if (!s_retired[i].active) {
             continue;
         }
-        if (force_all || point_retired(s_retired[i].retire_point)) {
+        if (force_all || point_retired_cached(vk, s_retired[i].retire_point, &done, &polled)) {
             destroy_img_handles(vk, s_retired[i].image, s_retired[i].memory, s_retired[i].view);
             s_retired[i] = (TextureRetiredImg){0};
         }
@@ -110,7 +128,9 @@ static void reap_retired(VulkanContext *vk, bool force_all) {
         if (!up->in_use) {
             continue;
         }
-        if (force_all || (up->recorded && up->signal_point != 0u && point_retired(up->signal_point))) {
+        if (force_all ||
+            (up->recorded && up->signal_point != 0u &&
+             point_retired_cached(vk, up->signal_point, &done, &polled))) {
             da_buffer_destroy(vk, &up->stage);
             *up = (TexturePendingUpload){0};
         }
@@ -202,37 +222,31 @@ static void write_bindless_image(uint32_t slot, VkImageView view) {
     vkUpdateDescriptorSets(s_vk->device, 1u, &write, 0u, nullptr);
 }
 
-static bool probe_blit_support(VulkanContext *vk, VkFormat fmt) {
-    VkFormatProperties2 props = { .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2 };
-    vkGetPhysicalDeviceFormatProperties2(vk->physical_device, fmt, &props);
+static void probe_format_support(VulkanContext *vk, VkFormat fmt,
+                                 bool *out_blit_ok, bool *out_hic_ok) {
+    VkFormatProperties3 props3 = {
+        .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3,
+    };
+    VkFormatProperties2 props2 = {
+        .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+        .pNext = (vk->device_info.api_version >= VK_API_VERSION_1_3) ? &props3 : nullptr,
+    };
+    vkGetPhysicalDeviceFormatProperties2(vk->physical_device, fmt, &props2);
     const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
                                       VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
                                       VK_FORMAT_FEATURE_BLIT_SRC_BIT |
                                       VK_FORMAT_FEATURE_BLIT_DST_BIT;
-    return (props.formatProperties.optimalTilingFeatures & need) == need;
+    *out_blit_ok = (props2.formatProperties.optimalTilingFeatures & need) == need;
+    *out_hic_ok  = vk->device_info.supports_host_image_copy &&
+                   vk->dispatch.vkTransitionImageLayout != nullptr &&
+                   vk->dispatch.vkCopyMemoryToImage != nullptr &&
+                   (props3.optimalTilingFeatures & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT) != 0u;
 }
 
-static int upload_slot_rgba8(uint32_t slot, const uint8_t *rgba, uint32_t w, uint32_t h, bool srgb) {
-    if (s_vk == nullptr || rgba == nullptr || w == 0u || h == 0u || slot >= K_TEX_MAX_IMAGES) {
-        return -1;
-    }
-    reap_retired(s_vk, false);
-
-    int pend_idx = -1;
-    for (uint32_t i = 0u; i < k_tex_pending_cap; ++i) {
-        if (!s_pending[i].in_use) {
-            pend_idx = (int)i;
-            break;
-        }
-    }
-    if (pend_idx < 0) {
-        return -1;
-    }
-
-    const VkFormat fmt      = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-    const bool     can_blit = srgb ? s_srgb_blit_ok : s_unorm_blit_ok;
-    const uint32_t mips     = compute_mip_levels(w, h, can_blit);
-
+static bool create_texture_image(VulkanContext *vk, VkFormat fmt, uint32_t w, uint32_t h,
+                                 uint32_t mips, VkImageUsageFlags usage,
+                                 VkImage *out_image, VkDeviceMemory *out_mem,
+                                 VkImageView *out_view, uint64_t *out_vram_bytes) {
     VkImageCreateInfo img_ci = {
         .sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType     = VK_IMAGE_TYPE_2D,
@@ -242,42 +256,41 @@ static int upload_slot_rgba8(uint32_t slot, const uint8_t *rgba, uint32_t w, uin
         .arrayLayers   = 1u,
         .samples       = VK_SAMPLE_COUNT_1_BIT,
         .tiling        = VK_IMAGE_TILING_OPTIMAL,
-        .usage         = VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                         VK_IMAGE_USAGE_SAMPLED_BIT |
-                         (mips > 1u ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u),
+        .usage         = usage,
         .sharingMode   = VK_SHARING_MODE_EXCLUSIVE,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
     VkImage image = VK_NULL_HANDLE;
-    if (vkCreateImage(s_vk->device, &img_ci, nullptr, &image) != VK_SUCCESS) {
-        return -1;
+    if (vkCreateImage(vk->device, &img_ci, nullptr, &image) != VK_SUCCESS) {
+        return false;
     }
 
+    // Re-query per-image memory requirements (mandatory when identicalMemoryTypeRequirements is false).
     VkImageMemoryRequirementsInfo2 req_in = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
         .image = image,
     };
     VkMemoryRequirements2 reqs = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
-    vkGetImageMemoryRequirements2(s_vk->device, &req_in, &reqs);
+    vkGetImageMemoryRequirements2(vk->device, &req_in, &reqs);
 
     uint32_t mem_type = 0u;
-    if (vulkan_find_memory_type(s_vk, reqs.memoryRequirements.memoryTypeBits,
+    if (vulkan_find_memory_type(vk, reqs.memoryRequirements.memoryTypeBits,
                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &mem_type) != VULKAN_SUCCESS) {
-        vkDestroyImage(s_vk->device, image, nullptr);
-        return -1;
+        vkDestroyImage(vk->device, image, nullptr);
+        return false;
     }
 
     VkMemoryPriorityAllocateInfoEXT prio = {0};
     VkMemoryAllocateInfo alloc_ci = {
         .sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .pNext           = vulkan_chain_memory_priority(s_vk, &prio, 0.75f, nullptr),
+        .pNext           = vulkan_chain_memory_priority(vk, &prio, 0.75f, nullptr),
         .allocationSize  = reqs.memoryRequirements.size,
         .memoryTypeIndex = mem_type,
     };
     VkDeviceMemory mem = VK_NULL_HANDLE;
-    if (vkAllocateMemory(s_vk->device, &alloc_ci, nullptr, &mem) != VK_SUCCESS) {
-        vkDestroyImage(s_vk->device, image, nullptr);
-        return -1;
+    if (vkAllocateMemory(vk->device, &alloc_ci, nullptr, &mem) != VK_SUCCESS) {
+        vkDestroyImage(vk->device, image, nullptr);
+        return false;
     }
     VkBindImageMemoryInfo bind = {
         .sType        = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
@@ -285,10 +298,9 @@ static int upload_slot_rgba8(uint32_t slot, const uint8_t *rgba, uint32_t w, uin
         .memory       = mem,
         .memoryOffset = 0u,
     };
-    if (vkBindImageMemory2(s_vk->device, 1u, &bind) != VK_SUCCESS) {
-        vkDestroyImage(s_vk->device, image, nullptr);
-        vkFreeMemory(s_vk->device, mem, nullptr);
-        return -1;
+    if (vkBindImageMemory2(vk->device, 1u, &bind) != VK_SUCCESS) {
+        destroy_img_handles(vk, image, mem, VK_NULL_HANDLE);
+        return false;
     }
 
     VkImageViewCreateInfo view_ci = {
@@ -305,21 +317,191 @@ static int upload_slot_rgba8(uint32_t slot, const uint8_t *rgba, uint32_t w, uin
         },
     };
     VkImageView view = VK_NULL_HANDLE;
-    if (vkCreateImageView(s_vk->device, &view_ci, nullptr, &view) != VK_SUCCESS) {
-        destroy_img_handles(s_vk, image, mem, VK_NULL_HANDLE);
-        return -1;
+    if (vkCreateImageView(vk->device, &view_ci, nullptr, &view) != VK_SUCCESS) {
+        destroy_img_handles(vk, image, mem, VK_NULL_HANDLE);
+        return false;
     }
 
-    VkDeviceSize byte_count = (VkDeviceSize)w * (VkDeviceSize)h * 4ull;
-    DaBuffer stage = {0};
-    if (da_buffer_create(s_vk, byte_count,
-                         VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                         true, &stage) != 0 || stage.map == nullptr) {
-        da_buffer_destroy(s_vk, &stage);
-        destroy_img_handles(s_vk, image, mem, view);
+    *out_image      = image;
+    *out_mem        = mem;
+    *out_view       = view;
+    *out_vram_bytes = reqs.memoryRequirements.size;
+    return true;
+}
+
+static bool host_upload_mip0(VulkanContext *vk, VkImage image, const uint8_t *rgba,
+                             uint32_t w, uint32_t h, uint32_t mips, bool unified) {
+    const VkImageLayout dst_layout = unified ? VK_IMAGE_LAYOUT_GENERAL
+                                             : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const VkImageLayout xfer_src   = unified ? VK_IMAGE_LAYOUT_GENERAL
+                                             : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    const VkImageLayout xfer_dst   = unified ? VK_IMAGE_LAYOUT_GENERAL
+                                             : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    const VkImageLayout mip0_layout = (mips == 1u) ? dst_layout : xfer_src;
+
+    VkHostImageLayoutTransitionInfo transitions[2];
+    uint32_t tr_count = 0u;
+    if (mips == 1u || unified) {
+        transitions[tr_count++] = (VkHostImageLayoutTransitionInfo){
+            .sType     = VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO,
+            .image     = image,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = mip0_layout,
+            .subresourceRange = {
+                .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
+                .baseMipLevel   = 0u,
+                .levelCount     = mips,
+                .baseArrayLayer = 0u,
+                .layerCount     = 1u,
+            },
+        };
+    } else {
+        transitions[tr_count++] = (VkHostImageLayoutTransitionInfo){
+            .sType     = VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO,
+            .image     = image,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = xfer_src,
+            .subresourceRange = {
+                .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
+                .baseMipLevel   = 0u,
+                .levelCount     = 1u,
+                .baseArrayLayer = 0u,
+                .layerCount     = 1u,
+            },
+        };
+        transitions[tr_count++] = (VkHostImageLayoutTransitionInfo){
+            .sType     = VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO,
+            .image     = image,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = xfer_dst,
+            .subresourceRange = {
+                .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
+                .baseMipLevel   = 1u,
+                .levelCount     = mips - 1u,
+                .baseArrayLayer = 0u,
+                .layerCount     = 1u,
+            },
+        };
+    }
+    if (vk->dispatch.vkTransitionImageLayout(vk->device, tr_count, transitions) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkMemoryToImageCopy region = {
+        .sType             = VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY,
+        .pHostPointer      = rgba,
+        .memoryRowLength   = 0u,
+        .memoryImageHeight = 0u,
+        .imageSubresource  = {
+            .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
+            .mipLevel       = 0u,
+            .baseArrayLayer = 0u,
+            .layerCount     = 1u,
+        },
+        .imageOffset = { .x = 0, .y = 0, .z = 0 },
+        .imageExtent = { .width = w, .height = h, .depth = 1u },
+    };
+    VkCopyMemoryToImageInfo copy_info = {
+        .sType          = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO,
+        .flags          = 0u,
+        .dstImage       = image,
+        .dstImageLayout = mip0_layout,
+        .regionCount    = 1u,
+        .pRegions       = &region,
+    };
+    return vk->dispatch.vkCopyMemoryToImage(vk->device, &copy_info) == VK_SUCCESS;
+}
+
+static int upload_slot_rgba8(uint32_t slot, const uint8_t *rgba, uint32_t w, uint32_t h, bool srgb) {
+    if (s_vk == nullptr || rgba == nullptr || w == 0u || h == 0u || slot >= K_TEX_MAX_IMAGES) {
         return -1;
     }
-    memcpy(stage.map, rgba, (size_t)byte_count);
+    reap_retired(s_vk, false);
+
+    const VkFormat fmt      = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+    const bool     can_blit = srgb ? s_srgb_blit_ok : s_unorm_blit_ok;
+    const uint32_t mips     = compute_mip_levels(w, h, can_blit);
+    const bool     unified  = s_vk->device_info.supports_unified_image_layouts;
+
+    const bool fmt_hic_ok = srgb ? s_srgb_hic_ok : s_unorm_hic_ok;
+    const bool layout_hic_ok = unified
+        ? s_vk->device_info.host_copy_dst_general
+        : (mips == 1u
+            ? s_vk->device_info.host_copy_dst_shader_read_only
+            : (s_vk->device_info.host_copy_dst_transfer_src &&
+               s_vk->device_info.host_copy_dst_transfer_dst));
+    bool use_hic = fmt_hic_ok && layout_hic_ok;
+
+    // 1-mip Vulkan 1.4 HostImageCopy completes synchronously on CPU with zero
+    // staging buffers and zero pending GPU upload slots.
+    int pend_idx = -1;
+    if (!use_hic || mips > 1u) {
+        for (uint32_t i = 0u; i < k_tex_pending_cap; ++i) {
+            if (!s_pending[i].in_use) {
+                pend_idx = (int)i;
+                break;
+            }
+        }
+        if (pend_idx < 0) {
+            return -1;
+        }
+    }
+
+    VkImage        image      = VK_NULL_HANDLE;
+    VkDeviceMemory mem        = VK_NULL_HANDLE;
+    VkImageView    view       = VK_NULL_HANDLE;
+    uint64_t       vram_bytes = 0u;
+
+    if (use_hic) {
+        VkImageUsageFlags hic_usage = VK_IMAGE_USAGE_HOST_TRANSFER_BIT |
+                                      VK_IMAGE_USAGE_SAMPLED_BIT |
+                                      (mips > 1u
+                                          ? (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+                                          : 0u);
+        if (create_texture_image(s_vk, fmt, w, h, mips, hic_usage,
+                                 &image, &mem, &view, &vram_bytes)) {
+            if (!host_upload_mip0(s_vk, image, rgba, w, h, mips, unified)) {
+                destroy_img_handles(s_vk, image, mem, view);
+                image = VK_NULL_HANDLE;
+                mem   = VK_NULL_HANDLE;
+                view  = VK_NULL_HANDLE;
+                use_hic = false;
+            }
+        } else {
+            use_hic = false;
+        }
+    }
+
+    DaBuffer stage = {0};
+    if (!use_hic) {
+        if (pend_idx < 0) {
+            for (uint32_t i = 0u; i < k_tex_pending_cap; ++i) {
+                if (!s_pending[i].in_use) {
+                    pend_idx = (int)i;
+                    break;
+                }
+            }
+            if (pend_idx < 0) {
+                return -1;
+            }
+        }
+        VkImageUsageFlags stage_usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                        VK_IMAGE_USAGE_SAMPLED_BIT |
+                                        (mips > 1u ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u);
+        if (!create_texture_image(s_vk, fmt, w, h, mips, stage_usage,
+                                  &image, &mem, &view, &vram_bytes)) {
+            return -1;
+        }
+        VkDeviceSize byte_count = (VkDeviceSize)w * (VkDeviceSize)h * 4ull;
+        if (da_buffer_create(s_vk, byte_count,
+                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                             true, &stage) != 0 || stage.map == nullptr) {
+            da_buffer_destroy(s_vk, &stage);
+            destroy_img_handles(s_vk, image, mem, view);
+            return -1;
+        }
+        memcpy(stage.map, rgba, (size_t)byte_count);
+    }
 
     s_slots[slot] = (TextureSlot){
         .image        = image,
@@ -328,25 +510,28 @@ static int upload_slot_rgba8(uint32_t slot, const uint8_t *rgba, uint32_t w, uin
         .width        = w,
         .height       = h,
         .mip_levels   = mips,
-        .vram_bytes   = reqs.memoryRequirements.size,
+        .vram_bytes   = vram_bytes,
         .retire_point = 0u,
         .srgb         = srgb,
         .in_use       = true,
     };
     s_active_count++;
-    s_active_vram += reqs.memoryRequirements.size;
+    s_active_vram += vram_bytes;
     s_active_mips += mips;
 
-    s_pending[pend_idx] = (TexturePendingUpload){
-        .slot         = slot,
-        .stage        = stage,
-        .width        = w,
-        .height       = h,
-        .mip_levels   = mips,
-        .signal_point = 0u,
-        .recorded     = false,
-        .in_use       = true,
-    };
+    if (!use_hic || mips > 1u) {
+        s_pending[pend_idx] = (TexturePendingUpload){
+            .slot         = slot,
+            .stage        = stage,
+            .width        = w,
+            .height       = h,
+            .mip_levels   = mips,
+            .signal_point = 0u,
+            .host_copied  = use_hic,
+            .recorded     = false,
+            .in_use       = true,
+        };
+    }
 
     write_bindless_image(slot, view);
     return 0;
@@ -372,8 +557,8 @@ bool texture_ensure_ready(void) {
     }
     VulkanContext *vk = s_vk;
 
-    s_srgb_blit_ok  = probe_blit_support(vk, VK_FORMAT_R8G8B8A8_SRGB);
-    s_unorm_blit_ok = probe_blit_support(vk, VK_FORMAT_R8G8B8A8_UNORM);
+    probe_format_support(vk, VK_FORMAT_R8G8B8A8_SRGB,  &s_srgb_blit_ok,  &s_srgb_hic_ok);
+    probe_format_support(vk, VK_FORMAT_R8G8B8A8_UNORM, &s_unorm_blit_ok, &s_unorm_hic_ok);
 
     // 1. Create bindless descriptor set layout (Set 1: 1024 sampled images + 18 samplers)
     VkDescriptorSetLayoutBinding bindings[2] = {
@@ -500,9 +685,9 @@ bool texture_ensure_ready(void) {
     mats[0] = texture_pbr_material_default();
     s_mat_cursor = 1u;
 
-    // 5. Queue built-in 1x1 fallback textures (slots 0..2)
-    static const uint8_t k_white[4]       = { 255u, 255u, 255u, 255u };
-    static const uint8_t k_flat_normal[4] = { 128u, 128u, 255u, 255u };
+    // 5. Upload built-in 1x1 fallback textures (slots 0..2; zero-staging via HostImageCopy when available)
+    static const alignas(4) uint8_t k_white[4]       = { 255u, 255u, 255u, 255u };
+    static const alignas(4) uint8_t k_flat_normal[4] = { 128u, 128u, 255u, 255u };
     if (upload_slot_rgba8(K_TEX_WHITE_SRGB,   k_white,       1u, 1u, true)  != 0 ||
         upload_slot_rgba8(K_TEX_WHITE_LINEAR, k_white,       1u, 1u, false) != 0 ||
         upload_slot_rgba8(K_TEX_FLAT_NORMAL,  k_flat_normal, 1u, 1u, false) != 0) {
@@ -512,8 +697,13 @@ bool texture_ensure_ready(void) {
 
     s_slot_cursor = K_TEX_FIRST_USER;
     s_gpu_ready   = true;
-    printf("[Texture] Vulkan 1.4 Bindless PBR heap armed (%u tex slots, %u samplers, %u BDA materials, aniso=%.0fx).\n",
-           K_TEX_MAX_IMAGES, K_TEX_SAMPLER_COUNT, K_TEX_MAX_MATERIALS, (double)max_aniso);
+    const bool hic_active = (s_srgb_hic_ok || s_unorm_hic_ok) &&
+                            (vk->device_info.supports_unified_image_layouts
+                                ? vk->device_info.host_copy_dst_general
+                                : vk->device_info.host_copy_dst_shader_read_only);
+    printf("[Texture] Vulkan 1.4 Bindless PBR heap armed (%u tex slots, %u samplers, %u BDA materials, aniso=%.0fx, HostImageCopy=%s).\n",
+           K_TEX_MAX_IMAGES, K_TEX_SAMPLER_COUNT, K_TEX_MAX_MATERIALS, (double)max_aniso,
+           hic_active ? "on" : "off");
     fflush(stdout);
     return true;
 }
@@ -555,6 +745,8 @@ void texture_shutdown(VulkanContext *vk) {
     s_active_mips   = 0u;
     s_timeline_sem  = VK_NULL_HANDLE;
     s_cur_signal_pt = 0u;
+    s_srgb_hic_ok   = false;
+    s_unorm_hic_ok  = false;
     s_gpu_ready     = false;
     s_ready         = false;
     s_vk            = nullptr;
@@ -711,6 +903,26 @@ void texture_reset_scene_assets(void) {
     s_mat_cursor = 1u;
 }
 
+static int32_t mip_extent_dim(uint32_t base, uint32_t level) {
+    if (level >= 32u) {
+        return 1;
+    }
+    uint32_t d = base >> level;
+    return d > 1u ? (int32_t)d : 1;
+}
+
+static void emit_image_barriers(VkCommandBuffer cmd, const VkImageMemoryBarrier2 *bars, uint32_t count) {
+    if (count == 0u) {
+        return;
+    }
+    VkDependencyInfo dep = {
+        .sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .imageMemoryBarrierCount = count,
+        .pImageMemoryBarriers    = bars,
+    };
+    vkCmdPipelineBarrier2(cmd, &dep);
+}
+
 void texture_flush_uploads(VkCommandBuffer cmd) {
     if (!s_gpu_ready || cmd == VK_NULL_HANDLE) {
         return;
@@ -723,6 +935,8 @@ void texture_flush_uploads(VkCommandBuffer cmd) {
     const VkImageLayout xfer_src   = unified ? VK_IMAGE_LAYOUT_GENERAL
                                              : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 
+    uint32_t batch[k_tex_pending_cap];
+    uint32_t batch_count = 0u;
     for (uint32_t i = 0u; i < k_tex_pending_cap; ++i) {
         TexturePendingUpload *up = &s_pending[i];
         if (!up->in_use || up->recorded) {
@@ -730,65 +944,101 @@ void texture_flush_uploads(VkCommandBuffer cmd) {
         }
         TextureSlot *sl = &s_slots[up->slot];
         if (!sl->in_use || sl->image == VK_NULL_HANDLE) {
-            up->recorded     = true;
-            up->signal_point = s_cur_signal_pt;
+            if (up->host_copied) {
+                *up = (TexturePendingUpload){0};
+            } else {
+                up->recorded     = true;
+                up->signal_point = s_cur_signal_pt;
+            }
             continue;
         }
+        batch[batch_count++] = i;
+    }
+    if (batch_count == 0u) {
+        return;
+    }
 
-        // 1. Transition all mips UNDEFINED -> TRANSFER_DST (or GENERAL)
-        VkImageMemoryBarrier2 to_dst = {
-            .sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            .srcStageMask        = VK_PIPELINE_STAGE_2_NONE,
-            .srcAccessMask       = VK_ACCESS_2_NONE,
-            .dstStageMask        = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-            .dstAccessMask       = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            .oldLayout           = VK_IMAGE_LAYOUT_UNDEFINED,
-            .newLayout           = xfer_dst,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image               = sl->image,
-            .subresourceRange    = {
-                .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-                .baseMipLevel   = 0u,
-                .levelCount     = up->mip_levels,
-                .baseArrayLayer = 0u,
-                .layerCount     = 1u,
-            },
-        };
-        VkDependencyInfo dep = {
-            .sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-            .imageMemoryBarrierCount = 1u,
-            .pImageMemoryBarriers    = &to_dst,
-        };
-        vkCmdPipelineBarrier2(cmd, &dep);
+    for (uint32_t base = 0u; base < batch_count; base += k_tex_flush_chunk) {
+        uint32_t chunk_n = batch_count - base;
+        if (chunk_n > k_tex_flush_chunk) {
+            chunk_n = k_tex_flush_chunk;
+        }
 
-        // 2. Copy mip 0 from staging buffer
-        VkBufferImageCopy2 copy_reg = {
-            .sType            = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-            .bufferOffset     = up->stage.offset,
-            .imageSubresource = {
-                .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-                .mipLevel       = 0u,
-                .baseArrayLayer = 0u,
-                .layerCount     = 1u,
-            },
-            .imageExtent = { .width = up->width, .height = up->height, .depth = 1u },
-        };
-        VkCopyBufferToImageInfo2 copy_info = {
-            .sType          = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
-            .srcBuffer      = up->stage.buffer,
-            .dstImage       = sl->image,
-            .dstImageLayout = xfer_dst,
-            .regionCount    = 1u,
-            .pRegions       = &copy_reg,
-        };
-        vkCmdCopyBufferToImage2(cmd, &copy_info);
+        VkImageMemoryBarrier2 bars[k_tex_flush_chunk * 2u];
+        uint32_t max_mips = 1u;
 
-        // 3. Generate mip levels 1..N-1 via hardware linear vkCmdBlitImage2
-        int32_t mip_w = (int32_t)up->width;
-        int32_t mip_h = (int32_t)up->height;
-        for (uint32_t m = 1u; m < up->mip_levels; ++m) {
-            VkImageMemoryBarrier2 prev_to_src = {
+        // 1a. Staging-only textures: batch UNDEFINED -> xfer_dst across chunk
+        uint32_t n_bar = 0u;
+        for (uint32_t k = 0u; k < chunk_n; ++k) {
+            TexturePendingUpload *up = &s_pending[batch[base + k]];
+            if (up->mip_levels > max_mips) {
+                max_mips = up->mip_levels;
+            }
+            if (up->host_copied) {
+                continue;
+            }
+            TextureSlot *sl = &s_slots[up->slot];
+            bars[n_bar++] = (VkImageMemoryBarrier2){
+                .sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask        = VK_PIPELINE_STAGE_2_NONE,
+                .srcAccessMask       = VK_ACCESS_2_NONE,
+                .dstStageMask        = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                .dstAccessMask       = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                .oldLayout           = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout           = xfer_dst,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image               = sl->image,
+                .subresourceRange    = {
+                    .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .baseMipLevel   = 0u,
+                    .levelCount     = up->mip_levels,
+                    .baseArrayLayer = 0u,
+                    .layerCount     = 1u,
+                },
+            };
+        }
+        emit_image_barriers(cmd, bars, n_bar);
+
+        // 1b. Staging-only textures: copy mip 0 from staging buffers back-to-back
+        for (uint32_t k = 0u; k < chunk_n; ++k) {
+            TexturePendingUpload *up = &s_pending[batch[base + k]];
+            if (up->host_copied) {
+                continue;
+            }
+            TextureSlot *sl = &s_slots[up->slot];
+            VkBufferImageCopy2 copy_reg = {
+                .sType            = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+                .bufferOffset     = up->stage.offset,
+                .imageSubresource = {
+                    .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .mipLevel       = 0u,
+                    .baseArrayLayer = 0u,
+                    .layerCount     = 1u,
+                },
+                .imageExtent = { .width = up->width, .height = up->height, .depth = 1u },
+            };
+            VkCopyBufferToImageInfo2 copy_info = {
+                .sType          = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+                .srcBuffer      = up->stage.buffer,
+                .dstImage       = sl->image,
+                .dstImageLayout = xfer_dst,
+                .regionCount    = 1u,
+                .pRegions       = &copy_reg,
+            };
+            vkCmdCopyBufferToImage2(cmd, &copy_info);
+        }
+
+        // 1c. Staging-only multi-mip textures: transition mip 0 xfer_dst -> xfer_src
+        //     (HostImageCopy textures already landed mip 0 directly in xfer_src on CPU!)
+        n_bar = 0u;
+        for (uint32_t k = 0u; k < chunk_n; ++k) {
+            TexturePendingUpload *up = &s_pending[batch[base + k]];
+            if (up->host_copied || up->mip_levels <= 1u) {
+                continue;
+            }
+            TextureSlot *sl = &s_slots[up->slot];
+            bars[n_bar++] = (VkImageMemoryBarrier2){
                 .sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
                 .srcStageMask        = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                 .srcAccessMask       = VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -801,105 +1051,147 @@ void texture_flush_uploads(VkCommandBuffer cmd) {
                 .image               = sl->image,
                 .subresourceRange    = {
                     .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-                    .baseMipLevel   = m - 1u,
+                    .baseMipLevel   = 0u,
                     .levelCount     = 1u,
                     .baseArrayLayer = 0u,
                     .layerCount     = 1u,
                 },
             };
-            VkDependencyInfo prev_dep = {
-                .sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-                .imageMemoryBarrierCount = 1u,
-                .pImageMemoryBarriers    = &prev_to_src,
-            };
-            vkCmdPipelineBarrier2(cmd, &prev_dep);
+        }
+        emit_image_barriers(cmd, bars, n_bar);
 
-            int32_t next_w = mip_w > 1 ? (mip_w >> 1) : 1;
-            int32_t next_h = mip_h > 1 ? (mip_h >> 1) : 1;
-            VkImageBlit2 blit_reg = {
-                .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
-                .srcSubresource = {
-                    .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-                    .mipLevel       = m - 1u,
-                    .baseArrayLayer = 0u,
-                    .layerCount     = 1u,
-                },
-                .srcOffsets = { { 0, 0, 0 }, { mip_w, mip_h, 1 } },
-                .dstSubresource = {
-                    .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-                    .mipLevel       = m,
-                    .baseArrayLayer = 0u,
-                    .layerCount     = 1u,
-                },
-                .dstOffsets = { { 0, 0, 0 }, { next_w, next_h, 1 } },
-            };
-            VkBlitImageInfo2 blit_info = {
-                .sType          = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
-                .srcImage       = sl->image,
-                .srcImageLayout = xfer_src,
-                .dstImage       = sl->image,
-                .dstImageLayout = xfer_dst,
-                .regionCount    = 1u,
-                .pRegions       = &blit_reg,
-                .filter         = VK_FILTER_LINEAR,
-            };
-            vkCmdBlitImage2(cmd, &blit_info);
-            mip_w = next_w;
-            mip_h = next_h;
+        // 2. Generate mip levels 1..max_mips-1 with ONE batched barrier per mip level
+        for (uint32_t m = 1u; m < max_mips; ++m) {
+            if (m >= 2u) {
+                n_bar = 0u;
+                for (uint32_t k = 0u; k < chunk_n; ++k) {
+                    TexturePendingUpload *up = &s_pending[batch[base + k]];
+                    if (m >= up->mip_levels) {
+                        continue;
+                    }
+                    TextureSlot *sl = &s_slots[up->slot];
+                    bars[n_bar++] = (VkImageMemoryBarrier2){
+                        .sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                        .srcStageMask        = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                        .srcAccessMask       = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        .dstStageMask        = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                        .dstAccessMask       = VK_ACCESS_2_TRANSFER_READ_BIT,
+                        .oldLayout           = xfer_dst,
+                        .newLayout           = xfer_src,
+                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .image               = sl->image,
+                        .subresourceRange    = {
+                            .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
+                            .baseMipLevel   = m - 1u,
+                            .levelCount     = 1u,
+                            .baseArrayLayer = 0u,
+                            .layerCount     = 1u,
+                        },
+                    };
+                }
+                emit_image_barriers(cmd, bars, n_bar);
+            }
+
+            for (uint32_t k = 0u; k < chunk_n; ++k) {
+                TexturePendingUpload *up = &s_pending[batch[base + k]];
+                if (m >= up->mip_levels) {
+                    continue;
+                }
+                TextureSlot *sl = &s_slots[up->slot];
+                const int32_t src_w = mip_extent_dim(up->width,  m - 1u);
+                const int32_t src_h = mip_extent_dim(up->height, m - 1u);
+                const int32_t dst_w = mip_extent_dim(up->width,  m);
+                const int32_t dst_h = mip_extent_dim(up->height, m);
+                VkImageBlit2 blit_reg = {
+                    .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+                    .srcSubresource = {
+                        .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
+                        .mipLevel       = m - 1u,
+                        .baseArrayLayer = 0u,
+                        .layerCount     = 1u,
+                    },
+                    .srcOffsets = { { 0, 0, 0 }, { src_w, src_h, 1 } },
+                    .dstSubresource = {
+                        .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
+                        .mipLevel       = m,
+                        .baseArrayLayer = 0u,
+                        .layerCount     = 1u,
+                    },
+                    .dstOffsets = { { 0, 0, 0 }, { dst_w, dst_h, 1 } },
+                };
+                VkBlitImageInfo2 blit_info = {
+                    .sType          = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
+                    .srcImage       = sl->image,
+                    .srcImageLayout = xfer_src,
+                    .dstImage       = sl->image,
+                    .dstImageLayout = xfer_dst,
+                    .regionCount    = 1u,
+                    .pRegions       = &blit_reg,
+                    .filter         = VK_FILTER_LINEAR,
+                };
+                vkCmdBlitImage2(cmd, &blit_info);
+            }
         }
 
-        // 4. Final transition to shader sampled read
-        VkImageMemoryBarrier2 fin_bars[2];
-        uint32_t n_fin = 0u;
-        if (up->mip_levels > 1u) {
-            fin_bars[n_fin++] = (VkImageMemoryBarrier2){
+        // 3. Final batched transition to shader sampled read across all chunk textures
+        n_bar = 0u;
+        for (uint32_t k = 0u; k < chunk_n; ++k) {
+            TexturePendingUpload *up = &s_pending[batch[base + k]];
+            TextureSlot *sl = &s_slots[up->slot];
+            if (up->mip_levels > 1u) {
+                bars[n_bar++] = (VkImageMemoryBarrier2){
+                    .sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                    .srcStageMask        = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    .srcAccessMask       = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    .dstStageMask        = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                    .dstAccessMask       = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                    .oldLayout           = xfer_src,
+                    .newLayout           = dst_layout,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image               = sl->image,
+                    .subresourceRange    = {
+                        .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
+                        .baseMipLevel   = 0u,
+                        .levelCount     = up->mip_levels - 1u,
+                        .baseArrayLayer = 0u,
+                        .layerCount     = 1u,
+                    },
+                };
+            }
+            bars[n_bar++] = (VkImageMemoryBarrier2){
                 .sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
                 .srcStageMask        = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                .srcAccessMask       = VK_ACCESS_2_TRANSFER_READ_BIT,
+                .srcAccessMask       = VK_ACCESS_2_TRANSFER_WRITE_BIT,
                 .dstStageMask        = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                 .dstAccessMask       = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                .oldLayout           = xfer_src,
+                .oldLayout           = xfer_dst,
                 .newLayout           = dst_layout,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .image               = sl->image,
                 .subresourceRange    = {
                     .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-                    .baseMipLevel   = 0u,
-                    .levelCount     = up->mip_levels - 1u,
+                    .baseMipLevel   = up->mip_levels - 1u,
+                    .levelCount     = 1u,
                     .baseArrayLayer = 0u,
                     .layerCount     = 1u,
                 },
             };
         }
-        fin_bars[n_fin++] = (VkImageMemoryBarrier2){
-            .sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            .srcStageMask        = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-            .srcAccessMask       = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            .dstStageMask        = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-            .dstAccessMask       = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-            .oldLayout           = xfer_dst,
-            .newLayout           = dst_layout,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image               = sl->image,
-            .subresourceRange    = {
-                .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-                .baseMipLevel   = up->mip_levels - 1u,
-                .levelCount     = 1u,
-                .baseArrayLayer = 0u,
-                .layerCount     = 1u,
-            },
-        };
-        VkDependencyInfo fin_dep = {
-            .sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-            .imageMemoryBarrierCount = n_fin,
-            .pImageMemoryBarriers    = fin_bars,
-        };
-        vkCmdPipelineBarrier2(cmd, &fin_dep);
+        emit_image_barriers(cmd, bars, n_bar);
 
-        up->recorded     = true;
-        up->signal_point = s_cur_signal_pt;
+        // 4. Retire stage-less HostImageCopy entries immediately; keep staging buffers until timeline retires
+        for (uint32_t k = 0u; k < chunk_n; ++k) {
+            TexturePendingUpload *up = &s_pending[batch[base + k]];
+            if (up->host_copied) {
+                *up = (TexturePendingUpload){0};
+            } else {
+                up->recorded     = true;
+                up->signal_point = s_cur_signal_pt;
+            }
+        }
     }
 }
 

@@ -163,9 +163,13 @@ static const uint64_t k_slot_off_cmds2     = 262272ull;
 static const uint64_t k_slot_off_rejected  = 524416ull;
 static const uint64_t k_slot_off_work      = 589952ull;
 static const uint64_t k_slot_off_blend     = 655488ull;
-static const uint64_t k_slot_off_instances = 671872ull;
-static const uint64_t k_slot_off_deform    = 721024ull;
-static const uint64_t k_slot_off_skin      = 734336ull;
+static const uint64_t k_slot_off_instances   = 671872ull;
+static const uint64_t k_slot_off_deform      = 721024ull;
+static const uint64_t k_slot_off_skin        = 734336ull;
+static const uint64_t k_slot_off_shadow_vps  = 746816ull;
+static const uint64_t k_slot_off_shadow_sun  = 747072ull;
+static const uint64_t k_slot_off_shadow_cmds = 747136ull;
+static const uint64_t k_slot_shadow_stride   = 262144ull; // 16384 * 16B per cascade
 
 float2 scene_sign_not_zero(float2 v) {
     return float2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);

@@ -45,10 +45,27 @@ VisVSOut main(uint vert_id : SV_VulkanVertexID, uint vulkan_inst_id : SV_VulkanI
         return out;
     }
 
+    SceneInstance     inst = ((SceneInstance *)(pc.cull_slot_bda + k_slot_off_instances))[inst_id];
+
+    // MSAA Depth Pre-Pass solid filters (draw_flags bit 1 = solid single-sided + flipped;
+    // draw_flags bit 2 = solid two-sided; skips alpha-mask cutouts cleanly in vertex stage).
+    if ((pc.draw_flags & 2u) != 0u) {
+        if ((inst.flags & (k_scene_flag_alpha_mask | k_scene_flag_two_sided)) != 0u) {
+            return out;
+        }
+        if ((inst.flags & k_scene_flag_flip_winding) != 0u && corner != 0u) {
+            corner = 3u - corner;
+        }
+    } else if ((pc.draw_flags & 4u) != 0u) {
+        if ((inst.flags & k_scene_flag_alpha_mask) != 0u ||
+            (inst.flags & k_scene_flag_two_sided) == 0u) {
+            return out;
+        }
+    }
+
     uint packed_tri = ((uint *)pc.triangles_bda)[ml.tri_offset + prim_id];
     uint local_v    = (packed_tri >> (corner * 8u)) & 0xFFu;
     ScenePackedVertex pv   = ((ScenePackedVertex *)pc.vertices_bda)[ml.vert_offset + local_v];
-    SceneInstance     inst = ((SceneInstance *)(pc.cull_slot_bda + k_slot_off_instances))[inst_id];
 
     out.sv_pos       = scene_transform_pos_only(pv, ml, inst, pc.cull_slot_bda, pc.view, pc.width, pc.height);
     out.vis_id       = scene_visbuf_pack_id(inst_id, meshlet_id, prim_id);

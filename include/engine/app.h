@@ -82,6 +82,23 @@ typedef struct EngineKeyContext {
     RingCqeFn              reload_cqe;
 } EngineKeyContext;
 
+// Cleanly requests loop exit from a key hook without writing EngineKeyContext
+// internals directly.
+static inline void engine_request_quit(EngineKeyContext *ctx, const char *why) {
+    if (ctx == nullptr) {
+        return;
+    }
+    if (ctx->run_rc != nullptr) {
+        *ctx->run_rc = 0;
+    }
+    if (ctx->why != nullptr) {
+        *ctx->why = (why != nullptr) ? why : "quit";
+    }
+    if (ctx->stop != nullptr) {
+        *ctx->stop = true;
+    }
+}
+
 // Hook contract:
 //   - 7 [REQUIRED] hooks define a complete interactive hosted program:
 //     init, shutdown, draw, advance, busy, click, key.

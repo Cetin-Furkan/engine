@@ -228,6 +228,7 @@ int frame_boot(void) {
             frame_state.prime_acquire_sync = VK_NULL_HANDLE;
         }
         if (frame_state.prime_ready_sem != VK_NULL_HANDLE) {
+            vulkan_timeline_invalidate(vk, frame_state.prime_ready_sem);
             vkDestroySemaphore(vk->device, frame_state.prime_ready_sem, nullptr);
             frame_state.prime_ready_sem = VK_NULL_HANDLE;
         }
@@ -236,6 +237,7 @@ int frame_boot(void) {
             frame_state.acquire_sync = VK_NULL_HANDLE;
         }
         if (frame_state.acquire != VK_NULL_HANDLE) {
+            vulkan_timeline_invalidate(vk, frame_state.acquire);
             vkDestroySemaphore(vk->device, frame_state.acquire, nullptr);
             frame_state.acquire = VK_NULL_HANDLE;
         }

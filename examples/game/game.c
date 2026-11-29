@@ -1,6 +1,6 @@
 #include "game.h"
-#include "chrome/gpu.h"
 #include "ecs/ecs.h"
+#include "engine/runtime3d.h"
 #include "frame/frame.h"
 #include "gltf/gltf.h"
 #include "graph/graph.h"
@@ -49,6 +49,8 @@ typedef struct GameSkyPush {
     float    persp;
     float    qx, qy, qz, qw;
     float    sun_x, sun_y, sun_z, turbidity;
+    uint32_t flags;
+    uint32_t pad0, pad1, pad2;
 } GameSkyPush;
 
 typedef struct GameHudVert {
@@ -63,7 +65,7 @@ typedef struct GameHudPush {
     uint32_t fb_h;
 } GameHudPush;
 
-static_assert(sizeof(GameSkyPush) == 48u, "GameSkyPush must be 48 bytes");
+static_assert(sizeof(GameSkyPush) == 64u, "GameSkyPush must be 64 bytes");
 static_assert(sizeof(GameHudVert) == 32u, "GameHudVert must be 32 bytes");
 static_assert(sizeof(GameHudPush) == 16u, "GameHudPush must be 16 bytes");
 
@@ -74,15 +76,11 @@ static constexpr float k_fov_tan  = 0.5317094316614788f; // tan(28 deg) -> 56 de
 // ------------------------------------------------------------------ state
 
 static VulkanContext   *s_vk             = nullptr;
+static Engine3DRuntime  s_rt             = {0};
 static VkPipelineLayout s_sky_layout     = VK_NULL_HANDLE;
 static VulkanGfxLive    s_sky_pipe       = {0};
 static VkPipelineLayout s_hud_layout     = VK_NULL_HANDLE;
 static VulkanGfxLive    s_hud_pipe       = {0};
-
-static RgGraph          s_rg             = {0};
-static uint32_t         s_rg_slot        = 0u;
-static bool             s_rg_open        = false;
-static uint64_t         s_post_last_ns   = 0u;
 
 static char             s_char_path[512] = "examples/game/assets/human.glb";
 static GameRigAsset     s_rig_asset      = {0};
@@ -103,14 +101,7 @@ static uint32_t         s_view_w         = 1280u;
 static uint32_t         s_view_h         = 688u;
 
 // Optional benchmark mode (--bench=<frames>)
-static uint32_t         s_bench_target   = 0u;
-static uint32_t         s_bench_frames   = 0u;
-static uint32_t         s_bench_samples  = 0u;
-static uint64_t         s_bench_last_seq = 0u;
-static uint64_t         s_bench_sum_ns   = 0u;
-static uint64_t         s_bench_min_ns   = UINT64_MAX;
-static uint64_t         s_bench_max_ns   = 0u;
-static bool             s_bench_done     = false;
+static EngineBenchAccum s_bench          = {0};
 
 static float clampf(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
@@ -277,6 +268,7 @@ static void draw_sky(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
     float sun[3];
     lighting_sun_dir_from_angles(elev, azim, sun);
 
+    const bool wide_gamut = lighting_tier_is_wide_gamut() && (lighting_debug_view() == LIGHTING_DEBUG_LIT);
     GameSkyPush push = {
         .width     = width,
         .height    = height,
@@ -285,6 +277,7 @@ static void draw_sky(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
         .qx        = q[0], .qy = q[1], .qz = q[2], .qw = q[3],
         .sun_x     = sun[0], .sun_y = sun[1], .sun_z = sun[2],
         .turbidity = 2.4f,
+        .flags     = wide_gamut ? 1u : 0u,
     };
     vulkan_cmd_push(cmd, s_sky_layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof push, &push);
     vkCmdDraw(cmd, 3u, 1u, 0u, 0u);
@@ -418,7 +411,7 @@ static int game_configure(int argc, char **argv) {
         } else if (strncmp(argv[i], "--bench=", 8) == 0) {
             unsigned long v = strtoul(argv[i] + 8, nullptr, 10);
             if (v >= 10ul && v <= 10000ul) {
-                s_bench_target = (uint32_t)v;
+                engine_bench_init(&s_bench, (uint32_t)v, 10u);
             }
         }
     }
@@ -433,14 +426,7 @@ static int game_init(VulkanContext *vk, RingCqeFn forward_cqe, void *forward_use
     }
     s_vk = vk;
 
-    rg_init(vk);
-    if (post_init(vk) != 0 ||
-        game_targets_init(vk) != 0 ||
-        lighting_init(vk) != 0 ||
-        texture_init(vk) != 0 ||
-        scene_init(vk, game_targets_hdr_format(), game_targets_depth_format(),
-                   game_targets_samples()) != 0 ||
-        chrome_gpu_bind_pass(vk, game_targets_depth_format(), game_targets_samples()) != 0) {
+    if (engine_3d_init(&s_rt, vk, ENGINE_3D_STANDARD) != 0) {
         return -1;
     }
 
@@ -456,6 +442,7 @@ static int game_init(VulkanContext *vk, RingCqeFn forward_cqe, void *forward_use
         .pPushConstantRanges    = &sky_pr,
     };
     if (vkCreatePipelineLayout(vk->device, &sky_lci, nullptr, &s_sky_layout) != VK_SUCCESS) {
+        engine_3d_shutdown(&s_rt, vk);
         return -1;
     }
     VulkanGfxPipe sky_p = {
@@ -464,15 +451,15 @@ static int game_init(VulkanContext *vk, RingCqeFn forward_cqe, void *forward_use
         .frag          = k_sky_frag_spv,
         .frag_bytes    = sizeof k_sky_frag_spv,
         .layout        = s_sky_layout,
-        .depth_format  = game_targets_depth_format(),
-        .samples       = game_targets_samples(),
+        .depth_format  = engine_3d_depth_format(&s_rt),
+        .samples       = engine_3d_samples(&s_rt),
         .cull          = VK_CULL_MODE_NONE,
         .depth_test    = VK_TRUE,
         .depth_write   = VK_FALSE,
         .depth_compare = VK_COMPARE_OP_EQUAL,
         .blend         = VK_FALSE,
     };
-    vulkan_gfx_arm(&s_sky_pipe, &sky_p, game_targets_hdr_format(), nullptr);
+    vulkan_gfx_arm(&s_sky_pipe, &sky_p, engine_3d_hdr_format(&s_rt), nullptr);
 
     // Create 2D Overlay HUD graphics pipeline (1x B8G8R8A8_SRGB pass, alpha blended)
     VkPushConstantRange hud_pr = {
@@ -486,6 +473,10 @@ static int game_init(VulkanContext *vk, RingCqeFn forward_cqe, void *forward_use
         .pPushConstantRanges    = &hud_pr,
     };
     if (vkCreatePipelineLayout(vk->device, &hud_lci, nullptr, &s_hud_layout) != VK_SUCCESS) {
+        vulkan_gfx_disarm(vk, &s_sky_pipe);
+        vkDestroyPipelineLayout(vk->device, s_sky_layout, nullptr);
+        s_sky_layout = VK_NULL_HANDLE;
+        engine_3d_shutdown(&s_rt, vk);
         return -1;
     }
     VulkanGfxPipe hud_p = {
@@ -529,6 +520,15 @@ static int game_load(void) {
     return 0;
 }
 
+static int game_create_targets(VulkanContext *vk, EngineTargets *targets,
+                               uint32_t width, uint32_t height) {
+    return engine_3d_create_targets(&s_rt, vk, targets, width, height);
+}
+
+static void game_destroy_targets(VulkanContext *vk, EngineTargets *targets) {
+    engine_3d_destroy_targets(&s_rt, vk, targets);
+}
+
 static void game_shutdown(VulkanContext *vk) {
     VulkanContext *ctx = vk != nullptr ? vk : s_vk;
     s_mouse_captured = false;
@@ -544,40 +544,26 @@ static void game_shutdown(VulkanContext *vk) {
     s_hud_layout = VK_NULL_HANDLE;
     s_sky_layout = VK_NULL_HANDLE;
 
-    scene_shutdown(ctx);
-    texture_shutdown(ctx);
-    lighting_shutdown(ctx);
-    post_shutdown(ctx);
-    rg_shutdown(ctx);
-    game_targets_shutdown(ctx);
+    engine_3d_shutdown(&s_rt, ctx);
     s_vk = nullptr;
 }
 
 static void game_claim_frame(VkSemaphore acquire, uint64_t signal_point) {
-    bda_transient_begin_frame(acquire, signal_point);
-    rg_claim_frame(acquire, signal_point);
-    lighting_claim_frame(acquire, signal_point);
-    texture_claim_frame(acquire, signal_point);
-    scene_claim_frame(acquire, signal_point);
-    post_claim_frame(acquire, signal_point);
+    engine_3d_claim_frame(&s_rt, acquire, signal_point);
 }
 
 static void game_release_frame(uint64_t signal_point) {
-    bda_transient_abort_frame(signal_point);
-    rg_abort_frame(signal_point);
-    s_rg_open = false;
-    scene_abort_frame(signal_point);
+    engine_3d_abort_frame(&s_rt, signal_point);
 }
 
 static void game_prepare_draw(VkCommandBuffer cmd, VkImage depth_image) {
     uint32_t w = s_view_w;
     uint32_t h = s_view_h;
-    (void)game_targets_find_size(depth_image, &w, &h);
+    (void)engine_3d_find_target_size(&s_rt, depth_image, &w, &h);
     s_view_w = w;
     s_view_h = h;
 
-    rg_begin_frame(&s_rg, s_rg_slot);
-    s_rg_open = true;
+    RgGraph *rg = engine_3d_begin_graph(&s_rt);
 
     texture_flush_uploads(cmd);
 
@@ -603,27 +589,24 @@ static void game_prepare_draw(VkCommandBuffer cmd, VkImage depth_image) {
     };
     scene_begin_frame(w, h, &sv);
     game_world_submit_render(&s_player, s_enemies, &s_rig_asset, s_time_s);
+    (void)engine_3d_sync_ecs(&s_rt, game_world_ecs(), true);
 
     s_prep_ctx = (GamePrepCtx){ .width = w, .height = h };
-    rg_add_pass(&s_rg, "SceneCull", RG_PASS_COMPUTE, nullptr, 0u, exec_game_scene_cull, &s_prep_ctx);
-    rg_add_pass(&s_rg, "ShadowMap", RG_PASS_SHADOW,  nullptr, 0u, exec_game_shadow_map, &s_prep_ctx);
-    rg_flush(&s_rg, cmd);
+    rg_add_pass(rg, "SceneCull", RG_PASS_COMPUTE, nullptr, 0u, exec_game_scene_cull, &s_prep_ctx);
+    rg_add_pass(rg, "ShadowMap", RG_PASS_SHADOW,  nullptr, 0u, exec_game_shadow_map, &s_prep_ctx);
+    rg_flush(rg, cmd);
 
-    lighting_prepare(&s_rg, w, h);
-    rg_flush(&s_rg, cmd);
+    lighting_prepare(rg, w, h);
+    rg_flush(rg, cmd);
 }
 
 static void game_draw(VkCommandBuffer cmd, uint32_t width, uint32_t height, bool live) {
     (void)live;
-    if (s_rg_open) {
-        rg_begin_external_pass(&s_rg, cmd, "SceneHDR", RG_PASS_SCENE);
-    }
+    engine_3d_begin_scene_pass(&s_rt, cmd);
     scene_draw_opaque(cmd, width, height);
     draw_sky(cmd, width, height);
     scene_draw_translucent(cmd, width, height);
-    if (s_rg_open) {
-        rg_end_external_pass(&s_rg, cmd);
-    }
+    engine_3d_end_scene_pass(&s_rt, cmd);
 }
 
 static void game_post_process(VkCommandBuffer cmd, uint32_t slot_index,
@@ -631,38 +614,12 @@ static void game_post_process(VkCommandBuffer cmd, uint32_t slot_index,
                               VkImage swap_image, VkImageView swap_view, VkFormat swap_format,
                               uint32_t width, uint32_t height,
                               bool unified_internal, bool unified_swap) {
-    if (!s_rg_open) {
-        rg_begin_frame(&s_rg, slot_index);
-        s_rg_open = true;
-    }
-    uint64_t now_ns = ring_mono_ns();
-    float dt_s = 1.0f / 60.0f;
-    if (s_post_last_ns != 0u && now_ns > s_post_last_ns) {
-        double raw = (double)(now_ns - s_post_last_ns) * 1.0e-9;
-        dt_s = clampf((float)raw, 0.001f, 0.100f);
-    }
-    s_post_last_ns = now_ns;
-
-    const VkImageLayout hdr_lay = unified_internal
-        ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    RgResHandle hdr_res = rg_import_image(&s_rg, "SceneHDR", hdr_image,
-                                          VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u,
-                                          hdr_lay, nullptr, unified_internal);
-    rg_set_prior_access(&s_rg, hdr_res,
-                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                        VK_PIPELINE_STAGE_2_NONE);
-    RgResHandle swap_res = rg_import_image(&s_rg, "Swapchain", swap_image,
-                                           VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u,
-                                           VK_IMAGE_LAYOUT_UNDEFINED, nullptr, unified_swap);
-
     const bool hdr_active = (lighting_debug_view() == LIGHTING_DEBUG_LIT);
-    post_add_graph_passes(&s_rg, hdr_res, hdr_view, swap_res, swap_view, swap_format,
-                          width, height, hdr_active, hdr_active, dt_s);
-    rg_flush(&s_rg, cmd);
-    rg_end_frame(&s_rg);
-    s_rg_open = false;
-    s_rg_slot = (s_rg_slot + 1u) & 3u;
+    engine_3d_post_process(&s_rt, cmd, slot_index,
+                           hdr_image, hdr_view,
+                           swap_image, swap_view, swap_format,
+                           width, height,
+                           unified_internal, unified_swap, hdr_active);
 }
 
 static void game_draw_overlay(VkCommandBuffer cmd, uint32_t width, uint32_t height,
@@ -672,42 +629,26 @@ static void game_draw_overlay(VkCommandBuffer cmd, uint32_t width, uint32_t heig
     (void)format; (void)depth_format; (void)samples; (void)frame_ms; (void)have_stamp; (void)modifier;
     draw_hud(cmd, width, height);
 
-    if (s_bench_target > 0u && !s_bench_done) {
-        s_bench_frames++;
-        if (s_bench_frames > 10u) {
-            uint64_t comp_ns = 0u, rend_ns = 0u, tot_ns = 0u, seq = 0u;
-            frame_gpu_raw_ns(&comp_ns, &rend_ns, &tot_ns, &seq);
-            if (seq != s_bench_last_seq && tot_ns > 0u) {
-                s_bench_last_seq = seq;
-                s_bench_sum_ns += tot_ns;
-                if (tot_ns < s_bench_min_ns) s_bench_min_ns = tot_ns;
-                if (tot_ns > s_bench_max_ns) s_bench_max_ns = tot_ns;
-                s_bench_samples++;
-            }
-        }
-        if (s_bench_frames >= s_bench_target) {
-            s_bench_done = true;
-            double avg_ms = s_bench_samples > 0u ? ((double)s_bench_sum_ns / (1.0e6 * s_bench_samples)) : 0.0;
-            double min_ms = s_bench_min_ns == UINT64_MAX ? 0.0 : ((double)s_bench_min_ns / 1.0e6);
-            double max_ms = (double)s_bench_max_ns / 1.0e6;
-            uint64_t rss_kib = 0u;
-            FILE *fp = fopen("/proc/self/status", "r");
-            if (fp != nullptr) {
-                char line[256];
-                while (fgets(line, sizeof line, fp) != nullptr) {
-                    unsigned long long v = 0ull;
-                    if (sscanf(line, "VmRSS: %llu kB", &v) == 1) { rss_kib = (uint64_t)v; break; }
-                }
-                fclose(fp);
-            }
+    if (s_bench.target_frames > 0u && !s_bench.done) {
+        uint64_t comp_ns = 0u, rend_ns = 0u, tot_ns = 0u, seq = 0u;
+        frame_gpu_raw_ns(&comp_ns, &rend_ns, &tot_ns, &seq);
+        uint64_t now_ns = ring_mono_ns();
+        if (engine_bench_tick(&s_bench, now_ns, comp_ns, rend_ns, tot_ns, seq)) {
+            EngineBenchSummary bs = {0};
+            engine_bench_summary(&s_bench, now_ns, &bs);
             RgProfileSnapshot prof = {0};
             rg_get_profile(&prof);
-            printf("[GameBench] res=%ux%u msaa=%ux visbuf=%u frames=%u samples=%u "
+            LightingBenchStats lstat = {0};
+            lighting_get_stats(&lstat);
+            printf("[GameBench] res=%ux%u msaa=%ux visbuf=%u tier=%u ssr=%u frames=%u samples=%u "
                    "gpu_ms(avg=%.2f,min=%.2f,max=%.2f) rg_us=%u rss_mib=%.2f\n",
-                   width, height, (uint32_t)game_targets_samples(),
+                   width, height, (uint32_t)engine_3d_samples(&s_rt),
                    scene_visbuf_active() ? 1u : 0u,
-                   s_bench_frames, s_bench_samples,
-                   avg_ms, min_ms, max_ms, prof.total_us, (double)rss_kib / 1024.0);
+                   (uint32_t)lstat.active_tier + 1u,
+                   lstat.ssr_active ? 1u : 0u,
+                   bs.frames, bs.samples,
+                   bs.avg_tot_us / 1000.0, bs.min_tot_us / 1000.0, bs.max_tot_us / 1000.0,
+                   prof.total_us, (double)bs.rss_kib / 1024.0);
             fflush(stdout);
             (void)kill(getpid(), SIGTERM);
         }
@@ -757,7 +698,7 @@ static bool game_advance(uint32_t time_ms, const FrameStep *step) {
                      (pointer_key_down(KEY_A) || pointer_key_down(KEY_LEFT)  ? 1.0f : 0.0f);
     bool  want_sprint = pointer_key_down(KEY_LEFTSHIFT) || pointer_key_down(KEY_RIGHTSHIFT);
 
-    if (s_bench_target > 0u) {
+    if (s_bench.target_frames > 0u) {
         in_fwd      = 1.0f;
         s_cam_yaw   = wrap_angle(s_cam_yaw + 0.55f * dt_s);
         want_sprint = (fmodf(s_time_s, 3.0f) > 1.5f);
@@ -937,20 +878,12 @@ static bool game_key(uint32_t key, EngineKeyContext *ctx) {
             s_mouse_captured = false;
             return true;
         }
-        if (ctx != nullptr) {
-            if (ctx->run_rc != nullptr) *ctx->run_rc = 0;
-            if (ctx->why != nullptr)    *ctx->why    = "quit key";
-            if (ctx->stop != nullptr)   *ctx->stop   = true;
-        }
+        engine_request_quit(ctx, "quit key");
         return false;
     }
     if (key == KEY_Q) {
         s_mouse_captured = false;
-        if (ctx != nullptr) {
-            if (ctx->run_rc != nullptr) *ctx->run_rc = 0;
-            if (ctx->why != nullptr)    *ctx->why    = "quit key";
-            if (ctx->stop != nullptr)   *ctx->stop   = true;
-        }
+        engine_request_quit(ctx, "quit key");
         return false;
     }
     if (key == KEY_SPACE) {
@@ -998,6 +931,19 @@ static bool game_key(uint32_t key, EngineKeyContext *ctx) {
         lighting_cycle_sky_preset();
         return true;
     }
+    if (key == KEY_1 || key == KEY_2 || key == KEY_3) {
+        LightingRenderTier t = (key == KEY_1) ? LIGHTING_TIER_FAST
+                             : (key == KEY_2) ? LIGHTING_TIER_REALISTIC
+                                              : LIGHTING_TIER_CINEMA;
+        lighting_set_tier(t);
+        printf("[Game] Render Tier: %s\n", lighting_tier_name(t));
+        fflush(stdout);
+        return true;
+    }
+    if (key == KEY_GRAVE) {
+        (void)lighting_cycle_tier();
+        return true;
+    }
     if (key == KEY_9) {
         (void)post_toggle_bloom();
         return true;
@@ -1022,6 +968,7 @@ static uint8_t game_route_key(uint32_t evdev_key) {
         case KEY_E: case KEY_F: case KEY_G: case KEY_R:
         case KEY_ESC: case KEY_Q:
         case KEY_Y: case KEY_H: case KEY_APOSTROPHE: case KEY_9: case KEY_F12:
+        case KEY_1: case KEY_2: case KEY_3: case KEY_GRAVE:
             return ENGINE_KEY_TAP;
         default:
             return ENGINE_KEY_IGNORE;
@@ -1039,8 +986,8 @@ static const EngineApp s_game_app = {
     .init            = game_init,
     .shutdown        = game_shutdown,
     .load            = game_load,
-    .create_targets  = game_targets_create,
-    .destroy_targets = game_targets_destroy,
+    .create_targets  = game_create_targets,
+    .destroy_targets = game_destroy_targets,
     .prepare_draw    = game_prepare_draw,
     .claim_frame     = game_claim_frame,
     .draw            = game_draw,

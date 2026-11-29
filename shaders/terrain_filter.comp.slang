@@ -2,15 +2,27 @@
 // RelPtr2D block offsets and computes 3x3 Scharr surface gradients, Laplacian
 // ridge/canyon curvature, and 4-direction horizon ambient occlusion into the
 // alpha channel of imagery_rgba8.
+// Supports both single-tile dispatch and autonomous batched 3D/indirect dispatch
+// (slot_index == 0xFFFFFFFFu => wg.z indexes TerrainFilterJob[] at rel_tile_ptr).
 
 import terrain_math;
 
-struct FilterPush {
-    uint64_t dir_bda;
+struct TerrainFilterJob {
     uint64_t rel_tile_ptr;
     float    sample_spacing_m;
     uint     slot_index;
     uint     pad0;
+    uint     pad1;
+    uint     pad2;
+    uint     pad3;
+};
+
+struct FilterPush {
+    uint64_t dir_bda;
+    uint64_t rel_tile_ptr;     // Single tile RelPtr2D OR BDA of TerrainFilterJob[] when batched
+    float    sample_spacing_m;
+    uint     slot_index;       // 0xFFFFFFFFu = batched 3D/indirect mode (wg.z = job index)
+    uint     job_count;
     uint     pad1;
 };
 
@@ -20,14 +32,28 @@ groupshared uint s_ao[8][8];
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
+void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
     uint ax = tid.x;
     uint ay = tid.y;
     if (ax >= k_ao_dim || ay >= k_ao_dim || pc.dir_bda == 0ull || pc.rel_tile_ptr == 0ull) {
         return;
     }
 
-    uint64_t tile_bda = relptr2d_resolve_gpu(pc.dir_bda, pc.rel_tile_ptr);
+    uint64_t rel_ptr   = pc.rel_tile_ptr;
+    float    spacing_m = pc.sample_spacing_m;
+    if (pc.slot_index == 0xFFFFFFFFu) {
+        if (wg.z >= pc.job_count) {
+            return;
+        }
+        TerrainFilterJob job = ((TerrainFilterJob *)pc.rel_tile_ptr)[wg.z];
+        rel_ptr   = job.rel_tile_ptr;
+        spacing_m = job.sample_spacing_m;
+        if (rel_ptr == 0ull) {
+            return;
+        }
+    }
+
+    uint64_t tile_bda = relptr2d_resolve_gpu(pc.dir_bda, rel_ptr);
     if (tile_bda == 0ull) {
         return;
     }
@@ -51,7 +77,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
     float h12 = tile_load_height_m(tile_bda, sx, yp);
     float h22 = tile_load_height_m(tile_bda, xp, yp);
 
-    float step_m = max(pc.sample_spacing_m, 1.0);
+    float step_m = max(spacing_m, 1.0);
     // 3x3 Scharr operator for rotationally invariant elevation gradient
     float dzdx = ((3.0 * h20 + 10.0 * h21 + 3.0 * h22) - (3.0 * h00 + 10.0 * h01 + 3.0 * h02)) / (32.0 * step_m);
     float dzdy = ((3.0 * h02 + 10.0 * h12 + 3.0 * h22) - (3.0 * h00 + 10.0 * h10 + 3.0 * h20)) / (32.0 * step_m);

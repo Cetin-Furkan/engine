@@ -2,6 +2,8 @@
 #include <math.h>
 #include <stdbit.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 static int s_failures = 0;
 
@@ -361,6 +363,77 @@ static void test_sky_ibl_csm_and_lights(void) {
     }
 }
 
+static void test_render_tier_architecture(void) {
+    // 1. Validate all 3 tier config tables (Fast L1, Realistic L2, Cinema L3)
+    const LightingTierConfig *c_fast = lighting_tier_config(LIGHTING_TIER_FAST);
+    const LightingTierConfig *c_real = lighting_tier_config(LIGHTING_TIER_REALISTIC);
+    const LightingTierConfig *c_cine = lighting_tier_config(LIGHTING_TIER_CINEMA);
+    CHECK(c_fast != nullptr && c_real != nullptr && c_cine != nullptr, "all 3 tier configs non-null");
+
+    CHECK(c_fast->tier == LIGHTING_TIER_FAST &&
+          !c_fast->wide_gamut_rec2020 && !c_fast->enable_eon_diffuse &&
+          !c_fast->enable_f82_ms_ggx && !c_fast->enable_pcss &&
+          !c_fast->enable_contact_sh && !c_fast->enable_ssr &&
+          !c_fast->enable_prev_hdr_gi && c_fast->ssr_max_steps == 0u,
+          "Level 1 Fast disables all heavy frontier features cleanly");
+
+    CHECK(c_real->tier == LIGHTING_TIER_REALISTIC &&
+          c_real->wide_gamut_rec2020 && c_real->enable_eon_diffuse &&
+          c_real->enable_f82_ms_ggx && c_real->enable_specular_aa &&
+          c_real->enable_area_spec && c_real->enable_pcss &&
+          c_real->enable_contact_sh && c_real->enable_bent_cone_so &&
+          c_real->enable_ssr && c_real->enable_prev_hdr_gi &&
+          c_real->prefer_scene_hiz && c_real->ssr_max_steps >= 16u &&
+          c_real->ssr_roughness_max > 0.5f && c_real->pcss_sun_angle > 0.5f,
+          "Level 2 Realistic enables all 7 frontier lighting & reflection features");
+
+    CHECK(c_cine->tier == LIGHTING_TIER_CINEMA &&
+          c_cine->wide_gamut_rec2020 && c_cine->enable_ssr &&
+          c_cine->ssr_max_steps >= c_real->ssr_max_steps &&
+          c_cine->pcss_sun_angle >= c_real->pcss_sun_angle,
+          "Level 3 Cinema meets or exceeds Level 2 budgets");
+
+    // Out-of-range clamp safety
+    CHECK(lighting_tier_config((LightingRenderTier)99u)->tier == LIGHTING_TIER_REALISTIC,
+          "out-of-range tier config clamps safely to Realistic");
+    CHECK(strcmp(lighting_tier_name(LIGHTING_TIER_FAST), lighting_tier_name(LIGHTING_TIER_REALISTIC)) != 0,
+          "distinct human-readable tier names");
+
+    // 2. Live switching + wrap-around cycling + wide-gamut query
+    lighting_set_tier(LIGHTING_TIER_FAST);
+    CHECK(lighting_get_tier() == LIGHTING_TIER_FAST && !lighting_tier_is_wide_gamut(),
+          "set Fast clears wide_gamut");
+    CHECK(lighting_cycle_tier() == LIGHTING_TIER_REALISTIC && lighting_tier_is_wide_gamut(),
+          "cycle Fast -> Realistic enables Rec.2020 wide_gamut");
+    CHECK(lighting_cycle_tier() == LIGHTING_TIER_CINEMA && lighting_tier_is_wide_gamut(),
+          "cycle Realistic -> Cinema keeps Rec.2020 wide_gamut");
+    CHECK(lighting_cycle_tier() == LIGHTING_TIER_FAST && !lighting_tier_is_wide_gamut(),
+          "cycle Cinema wraps cleanly back to Fast");
+
+    // 3. ENGINE_QUALITY env parsing (1|2|3|fast|realistic|cinema|unset default)
+    unsetenv("ENGINE_QUALITY");
+    lighting_tier_init_from_env();
+    CHECK(lighting_get_tier() == LIGHTING_TIER_REALISTIC, "unset ENGINE_QUALITY defaults to Level 2 Realistic");
+
+    setenv("ENGINE_QUALITY", "1", 1);
+    lighting_tier_init_from_env();
+    CHECK(lighting_get_tier() == LIGHTING_TIER_FAST, "ENGINE_QUALITY=1 selects Level 1 Fast");
+
+    setenv("ENGINE_QUALITY", "cinema", 1);
+    lighting_tier_init_from_env();
+    CHECK(lighting_get_tier() == LIGHTING_TIER_CINEMA, "ENGINE_QUALITY=cinema selects Level 3 Cinema");
+
+    setenv("ENGINE_QUALITY", "fast", 1);
+    lighting_tier_init_from_env();
+    CHECK(lighting_get_tier() == LIGHTING_TIER_FAST, "ENGINE_QUALITY=fast selects Level 1 Fast");
+
+    setenv("ENGINE_QUALITY", "2", 1);
+    lighting_tier_init_from_env();
+    CHECK(lighting_get_tier() == LIGHTING_TIER_REALISTIC, "ENGINE_QUALITY=2 selects Level 2 Realistic");
+
+    unsetenv("ENGINE_QUALITY");
+}
+
 int main(void) {
     CHECK(lighting_self_check(), "lighting_self_check()");
     test_fp16_and_rgb9e5_codecs();
@@ -370,11 +443,12 @@ int main(void) {
     test_rotated_proxy_ray_oracles();
     test_scene_geom_abi_layout();
     test_sky_ibl_csm_and_lights();
+    test_render_tier_architecture();
 
     if (s_failures != 0) {
         fprintf(stderr, "[test_lighting] %d assertion(s) failed!\n", s_failures);
         return 1;
     }
-    printf("[test_lighting] All 2026 SSILVB, Split HRC, Compute IBL/Sky, 4-Cascade CSM & Multi-Light tests passed!\n");
+    printf("[test_lighting] All 2026 SSILVB, Split HRC, Compute IBL/Sky, 4-Cascade CSM, Multi-Light & 3-Tier Quality tests passed!\n");
     return 0;
 }

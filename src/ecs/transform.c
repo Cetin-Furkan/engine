@@ -793,11 +793,20 @@ void ecs_propagate_transforms(EcsWorld *w) {
         ecs_mat3x4_decompose(w->world_m[d], w->world_pos[d], w->world_rot[d], w->world_scl[d]);
         update_world_bounds(w, d);
 
-        w->dirty[d] = ECS_DIRTY_NONE;
-        updated[d]  = true;
+        w->dirty[d]     = ECS_DIRTY_NONE;
+        w->gpu_dirty[d] = 1u;
+        updated[d]      = true;
+        if (writes < ECS_MAX_ENTITIES) {
+            w->dirty_dense[writes]    = d;
+            w->dirty_entities[writes] = w->dense_entity[d];
+        }
         writes++;
     }
+    w->dirty_count      = writes;
     w->propagate_writes = writes;
+    if (writes > 0u) {
+        w->gpu_sync_epoch++;
+    }
 }
 
 bool ecs_get_world_matrix(const EcsWorld *w, EcsEntity e, float out_m[12]) {

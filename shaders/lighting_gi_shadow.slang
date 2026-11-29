@@ -27,6 +27,67 @@ bool lighting_sample_gi_tex(
     return true;
 }
 
+// Fast 2x2 bilinear BDA GI + AO fetch without bent-normal unpacking (for continuous heightfields/terrain).
+bool lighting_sample_gi_fast(
+    uint64_t   env_bda,
+    float2     sv_pos_xy,
+    out float  out_ao,
+    out float3 out_indirect_rgb)
+{
+    out_ao           = 1.0;
+    out_indirect_rgb = float3(0.0);
+    if (env_bda == 0ull) {
+        return false;
+    }
+    LightingFrameHeader *hdr = (LightingFrameHeader *)(env_bda + k_lighting_header_offset);
+    if (hdr->magic != k_lighting_magic || hdr->gi_enabled == 0u) {
+        return false;
+    }
+    uint64_t gi_bda = ((hdr->scene_flags & k_lighting_flag_filt_in_gbuf) != 0u)
+                    ? hdr->gbuf_bda
+                    : hdr->gi_curr_bda;
+    uint gi_w = hdr->gi_width;
+    uint gi_h = hdr->gi_height;
+    if (gi_bda == 0ull || gi_w == 0u || gi_h == 0u) {
+        return false;
+    }
+    float2 inv_wh = float2(1.0 / max(float(hdr->full_width), 1.0),
+                           1.0 / max(float(hdr->full_height), 1.0));
+    float2 tc   = clamp(sv_pos_xy * inv_wh, float2(0.0), float2(1.0)) * float2(float(gi_w), float(gi_h)) - float2(0.5);
+    int2   base = int2(floor(tc));
+    float2 f    = tc - float2(base);
+    int2   max_c = int2(int(gi_w) - 1, int(gi_h) - 1);
+    LightingGiTexel *grid = (LightingGiTexel *)gi_bda;
+
+    float  w_sum   = 0.0;
+    float  ao_sum  = 0.0;
+    float3 irr_sum = float3(0.0);
+
+    [unroll]
+    for (int dy = 0; dy <= 1; ++dy) {
+        [unroll]
+        for (int dx = 0; dx <= 1; ++dx) {
+            int2 p = clamp(base + int2(dx, dy), int2(0), max_c);
+            LightingGiTexel tex = grid[uint(p.y) * gi_w + uint(p.x)];
+            if (tex.view_z <= -1.0e19) {
+                continue;
+            }
+            float w = (dx == 0 ? (1.0 - f.x) : f.x) * (dy == 0 ? (1.0 - f.y) : f.y);
+            w = max(w, 0.01);
+            w_sum   += w;
+            ao_sum  += (float(tex.ao_conf_u16 & 0xFFFFu) * (1.0 / 65535.0)) * w;
+            irr_sum += lighting_unpack_rgb9e5_gpu(tex.irr_rgb9e5) * w;
+        }
+    }
+    if (w_sum <= 1.0e-5) {
+        return false;
+    }
+    float inv_w      = 1.0 / w_sum;
+    out_ao           = clamp(lerp(1.0, ao_sum * inv_w, hdr->ao_strength), 0.0, 1.0);
+    out_indirect_rgb = max(irr_sum * inv_w * hdr->gi_intensity, float3(0.0));
+    return true;
+}
+
 bool lighting_sample_gi(
     uint64_t   env_bda,
     float2     sv_pos_xy,
@@ -321,8 +382,6 @@ float lighting_sample_shadow_csm_bda(
                                 min(suv.y - uvb.y, uvb.w - suv.y));
             if (edge_d > 0.0 && suv.z > 0.0001 && suv.z < 0.9999) {
                 out_cascade_idx = c;
-                // 5-tap IGN Vogel PCF on UMA (2048^2) & distant cascades (20 HW PCF samples/px!),
-                // full 9-tap IGN Vogel PCF on Discrete 4096^2 hero cascade 0.
                 float inv_sr     = sb->inv_shadow_res;
                 bool  use_hi_pcf = (c == 0u && inv_sr < 0.0004);
                 float vis0 = use_hi_pcf
@@ -331,7 +390,6 @@ float lighting_sample_shadow_csm_bda(
                 float q_span = max(uvb.z - uvb.x, 0.01);
                 float blend_band = q_span * clamp(ext->csm_blend_frac, 0.04, 0.25);
 
-                // Smoothly blend into next coarser cascade near quadrant edge to hide cascade transitions
                 if (edge_d < blend_band) {
                     if (c + 1u < cnt) {
                         uint   c1      = c + 1u;
@@ -373,6 +431,104 @@ float lighting_sample_shadow_csm_bda(
     float vis = lighting_sample_pcf_quad(shadow_map, suv, float4(0.0, 0.0, 1.0, 1.0), filter_r, phi0);
     float border_fade = smoothstep(0.0, 0.04, edge_d);
     return lerp(1.0, vis, border_fade);
+}
+
+// Level 2/3 True Blocker-Search PCSS over the 4-Cascade 2x2 Stabilized CSM Atlas:
+// Uses zero-VRAM raw depth alias `shadow_depth` (binding 6) for IGN Vogel blocker search
+// (with instant return 1.0 early-out on sunlit pixels!) and variable-penumbra hardware PCF!
+float lighting_sample_shadow_csm_pcss_bda(
+    uint64_t        env_bda,
+    Sampler2DShadow shadow_map,
+    Sampler2D       shadow_depth,
+    float3          world_pos,
+    float3          world_nrm,
+    float2          sv_pos_xy,
+    float           sun_scale,
+    bool            is_cinema,
+    out uint        out_cascade_idx)
+{
+    out_cascade_idx = 0u;
+    if (env_bda == 0ull) {
+        return 1.0;
+    }
+    LightingShadowBlock *sb = (LightingShadowBlock *)(env_bda + k_lighting_shadow_offset);
+    if (sb->shadow_enabled == 0u) {
+        return 1.0;
+    }
+    float ndl = dot(world_nrm, sb->sun_dir);
+    if (ndl <= 0.001) {
+        return 0.0;
+    }
+
+    float ign      = frac(52.9829189 * frac(dot(sv_pos_xy, float2(0.06711056, 0.00583715))));
+    float phi0     = ign * 6.28318530718;
+    float inv_sr   = sb->inv_shadow_res;
+    float filter_r = inv_sr * 2.20;
+
+    LightingExtBlock *ext = (LightingExtBlock *)(env_bda + k_lighting_ext_offset);
+    if (ext->ext_magic == k_lighting_ext_magic && ext->csm_count > 0u) {
+        uint cnt = min(ext->csm_count, 4u);
+        for (uint c = 0u; c < cnt; ++c) {
+            float  b      = ext->csm_bias[c];
+            float3 biased = world_pos + world_nrm * (b * (1.55 - 0.85 * ndl));
+            float4 wp     = float4(biased, 1.0);
+            uint   r0     = c * 4u;
+            float3 suv    = float3(
+                dot(ext->csm_vp[r0 + 0u], wp),
+                dot(ext->csm_vp[r0 + 1u], wp),
+                dot(ext->csm_vp[r0 + 2u], wp));
+            float4 uvb    = ext->csm_uv_bounds[c];
+            float  edge_d = min(min(suv.x - uvb.x, uvb.z - suv.x),
+                                min(suv.y - uvb.y, uvb.w - suv.y));
+            if (edge_d > 0.0 && suv.z > 0.0001 && suv.z < 0.9999) {
+                out_cascade_idx = c;
+                float3 row0 = ext->csm_vp[r0 + 0u].xyz;
+                float3 row1 = ext->csm_vp[r0 + 1u].xyz;
+                float3 row2 = ext->csm_vp[r0 + 2u].xyz;
+                float  nr0  = dot(world_nrm, row0) / max(dot(row0, row0), 1.0e-12);
+                float  nr1  = dot(world_nrm, row1) / max(dot(row1, row1), 1.0e-12);
+                float  nr2  = dot(world_nrm, row2) / max(dot(row2, row2), 1.0e-12);
+                float  den  = (nr2 < 0.0) ? min(nr2, -0.22 / max(length(row2), 1.0e-6))
+                                          : max(nr2,  0.22 / max(length(row2), 1.0e-6));
+                float2 dz_duv = float2(-nr0 / den, -nr1 / den);
+
+                float vis0 = (c <= 1u)
+                    ? shadows_eval_pcss_quad(shadow_map, shadow_depth, suv, uvb, dz_duv, inv_sr, phi0, sun_scale, c == 0u, is_cinema)
+                    : lighting_sample_pcf5_quad(shadow_map, suv, uvb, filter_r, phi0);
+
+                float q_span     = max(uvb.z - uvb.x, 0.01);
+                float blend_band = q_span * clamp(ext->csm_blend_frac, 0.04, 0.25);
+                if (edge_d < blend_band) {
+                    if (c + 1u < cnt) {
+                        uint   c1      = c + 1u;
+                        float  b1      = ext->csm_bias[c1];
+                        float3 biased1 = world_pos + world_nrm * (b1 * (1.55 - 0.85 * ndl));
+                        float4 wp1     = float4(biased1, 1.0);
+                        uint   r1      = c1 * 4u;
+                        float3 suv1    = float3(
+                            dot(ext->csm_vp[r1 + 0u], wp1),
+                            dot(ext->csm_vp[r1 + 1u], wp1),
+                            dot(ext->csm_vp[r1 + 2u], wp1));
+                        float4 uvb1    = ext->csm_uv_bounds[c1];
+                        if (suv1.x > uvb1.x && suv1.x < uvb1.z && suv1.y > uvb1.y && suv1.y < uvb1.w &&
+                            suv1.z > 0.0001 && suv1.z < 0.9999) {
+                            float vis1 = lighting_sample_pcf5_quad(shadow_map, suv1, uvb1, filter_r, phi0);
+                            float t_bl = smoothstep(0.0, blend_band, edge_d);
+                            return lerp(vis1, vis0, t_bl);
+                        }
+                    } else {
+                        float border_fade = smoothstep(0.0, blend_band, edge_d);
+                        return lerp(1.0, vis0, border_fade);
+                    }
+                }
+                return vis0;
+            }
+        }
+        out_cascade_idx = cnt - 1u;
+        return 1.0;
+    }
+
+    return lighting_sample_shadow_csm_bda(env_bda, shadow_map, world_pos, world_nrm, sv_pos_xy, out_cascade_idx);
 }
 
 // Reconstruct world position and evaluate hardware 4-cascade CSM visibility in one shared helper

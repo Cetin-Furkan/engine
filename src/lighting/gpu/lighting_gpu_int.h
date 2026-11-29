@@ -45,7 +45,8 @@ typedef struct LightingGraphCtx {
 typedef struct LightingGpuState {
     VulkanContext        *vk;
 
-    // Unified Set 0 Push Descriptor Layout (binding 1=ShadowAtlas, 2=IblEnv, 3=BrdfLut, 4=GiTex)
+    // Unified Set 0 Push Descriptor Layout:
+    //   binding 1=ShadowAtlas, 2=IblEnv, 3=BrdfLut, 4=GiTex, 5=SsrTex/PrevHdr, 6=ShadowDepthRaw
     VkDescriptorSetLayout shadow_dsl;
 
     // GI compute pipelines & hardware-tiled RGBA16F GI output texture (1-tap bilinear in SceneHDR!)
@@ -77,12 +78,14 @@ typedef struct LightingGpuState {
     VkDeviceMemory        shadow_dummy_mem;
     VkImageView           shadow_dummy_view;
     VkSampler             shadow_sampler;
+    VkSampler             shadow_raw_sampler;
     VkImageLayout         shadow_layout;
     VkImageLayout         shadow_dummy_layout;
     uint32_t              shadow_dim;
     bool                  shadow_ready;
     bool                  shadow_dummy_ready;
     bool                  shadow_rendered;
+    bool                  csm_plan_ready;
     LightingShadowBlock   shadow_cpu;
     LightingExtBlock      ext_cpu;
     LightingCsmPlan       csm_plan;
@@ -153,10 +156,11 @@ typedef struct LightingGpuState {
     LightingLightGpu      lights[K_LIGHTING_MAX_LIGHTS];
     uint32_t              light_count;
 
-    // GI / Oracle / Debug runtime state
+    // GI / Oracle / Debug / Render Tier runtime state
     bool                  gi_user_on;
     bool                  gi_frame_live;
     LightingDebugView     debug_view;
+    LightingRenderTier    last_applied_tier;
     uint32_t              oracle_mode;
     uint32_t              frame_index;
     uint32_t              ping_index;
@@ -179,6 +183,8 @@ typedef struct LightingGpuState {
     VkDeviceSize          off_gbuf;
     VkDeviceSize          off_hrc;
     VkDeviceSize          off_gi[2];
+    VkDeviceSize          off_tiles;
+    uint32_t              gi_tile_max;
 
     LightingCameraParams  curr_cam;
     LightingCameraParams  prev_cam;
@@ -229,5 +235,17 @@ void          lt_ibl_prepare_graph(RgGraph *g, bool allow_bake);
 // 16x16 Screen-Tile 128-Bit Compute Light Culler module (light_cull.c)
 bool          lt_light_cull_prepare(RgGraph *g, uint32_t width, uint32_t height, uint64_t env_bda);
 void          lt_light_cull_shutdown(VulkanContext *vk);
+
+// Bounded-VNDF Hi-Z SSR + prev_hdr 5-Mip Karis Feedback module (ssr/ssr_pass.c)
+void          lt_ssr_claim_frame(VulkanContext *vk);
+void          lt_ssr_invalidate_history(void);
+void          lt_ssr_ensure_fallback_in_graph(RgGraph *g);
+bool          lt_ssr_has_valid_prev_hdr(uint32_t width, uint32_t height);
+bool          lt_ssr_prepare_graph(RgGraph *g, RgResHandle gi_gbuf_res,
+                                   uint32_t width, uint32_t height,
+                                   uint32_t gi_w, uint32_t gi_h, uint64_t env_bda);
+void          lt_ssr_get_prev_hdr_descriptor(VkImageView *out_view, VkSampler *out_sampler, VkImageLayout *out_layout);
+void          lt_ssr_shutdown(VulkanContext *vk);
+uint64_t      lt_ssr_vram_bytes(void);
 
 #endif /* ENGINE_LIGHTING_GPU_INT_H */

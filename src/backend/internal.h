@@ -8,6 +8,8 @@
 
 enum : uint32_t {
     k_backend_cell_ring_cap           = 16u,
+    k_backend_indirect_slots          = 4u,
+    k_backend_filter_batch_cap        = 64u,
     k_backend_overlay_max_dim         = 2048u,
     k_backend_overlay_live_bytes      = k_backend_overlay_max_dim * k_backend_overlay_max_dim * 4u,
     k_backend_overlay_arena_bytes     = 48u * 1024u * 1024u,
@@ -21,14 +23,35 @@ enum : uint32_t {
     k_backend_bda_bytes = k_gmpack_header_bytes + k_gmpack_gpu_slot_cap * k_epack_tile_bytes,
 };
 
+typedef struct TerrainFilterJob {
+    uint64_t rel_tile_ptr;
+    float    sample_spacing_m;
+    uint32_t slot_index;
+    uint32_t pad[4];
+} TerrainFilterJob;
+
+static_assert(sizeof(TerrainFilterJob) == 32u, "TerrainFilterJob must be 32 bytes");
+
+typedef struct TerrainFilterBatchSlot {
+    alignas(64) VkDispatchIndirectCommand dispatch_cmd;
+    uint32_t                              pad_hdr[13];
+    TerrainFilterJob                      jobs[k_backend_filter_batch_cap];
+} TerrainFilterBatchSlot;
+
+static_assert(offsetof(TerrainFilterBatchSlot, jobs) == 64u, "TerrainFilterBatchSlot::jobs offset");
+
 typedef struct BackendState {
     VulkanContext         *vk;
     DaBuffer               bda_buf;
     DaBuffer               indirect_buf;
+    DaBuffer               filter_batch_buf;
     DaBuffer               overlay_buf;
     GpuMathArchiveHeader  *gpu_hdr;
     EpackTileBlock        *gpu_tiles;
     GpuMathIndirectBuffer *indirect_hdr;
+    uint32_t               indirect_slot;
+    uint64_t               indirect_frame_count;
+    uint32_t               filter_batch_slot;
     uint32_t              *overlay_gpu_pixels;
     uint32_t              *overlay_cpu_pixels;
     uint32_t               overlay_w;
@@ -104,6 +127,20 @@ static inline uint32_t backend_slot_cap(void) {
     return (g_backend.slot_cap >= 16u && g_backend.slot_cap <= k_gmpack_gpu_slot_cap)
         ? g_backend.slot_cap
         : k_gmpack_gpu_slot_cap;
+}
+
+static inline GpuMathIndirectBuffer *backend_indirect_slot_cpu(uint32_t slot) {
+    return g_backend.indirect_hdr + (slot % k_backend_indirect_slots);
+}
+
+static inline uint64_t backend_indirect_slot_bda(uint32_t slot) {
+    return g_backend.indirect_buf.address +
+           (uint64_t)(slot % k_backend_indirect_slots) * sizeof(GpuMathIndirectBuffer);
+}
+
+static inline VkDeviceSize backend_indirect_slot_offset(uint32_t slot) {
+    return g_backend.indirect_buf.offset +
+           (VkDeviceSize)(slot % k_backend_indirect_slots) * sizeof(GpuMathIndirectBuffer);
 }
 
 // math/gpu/directory.c

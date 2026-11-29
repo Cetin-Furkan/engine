@@ -428,6 +428,8 @@ int bda_system_init(VulkanContext *vk) {
     VkDeviceSize transient_bytes = uma ? (2ull * 1024ull * 1024ull) : (4ull * 1024ull * 1024ull);
     VkBufferUsageFlags transient_usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                         VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                         VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                                          VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                                          VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
@@ -575,9 +577,7 @@ void bda_transient_begin_frame(VkSemaphore acquire, uint64_t signal_point) {
     uint64_t prev_pt = s_bda_sys.transient_point[slot];
     if (acquire != VK_NULL_HANDLE && prev_pt != 0u &&
         s_bda_sys.vk != nullptr && s_bda_sys.vk->device != VK_NULL_HANDLE) {
-        uint64_t done = 0u;
-        VkResult r = vkGetSemaphoreCounterValue(s_bda_sys.vk->device, acquire, &done);
-        if (r != VK_SUCCESS || done < prev_pt) {
+        if (!vulkan_timeline_retired(s_bda_sys.vk, acquire, prev_pt)) {
             s_bda_sys.transient_slice_busy = true;
             return;
         }

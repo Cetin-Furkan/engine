@@ -62,6 +62,16 @@ typedef struct GpuCandidate {
     bool                             supports_timeline;
     bool                             supports_maintenance5;
     bool                             supports_maintenance6;
+    bool                             supports_maintenance4;
+    bool                             supports_subgroup_size_control;
+    bool                             supports_compute_full_subgroups;
+    bool                             supports_shader_integer_dot_product;
+    bool                             supports_index_type_uint8;
+    bool                             supports_dynamic_rendering_unused_attachments;
+    bool                             supports_shader_maximal_reconvergence;
+    bool                             supports_shader_fma_f16;
+    bool                             supports_shader_fma_f32;
+    bool                             supports_shader_fma_f64;
     bool                             supports_push_descriptors;
     bool                             supports_bindless_textures;
     bool                             supports_host_image_copy;
@@ -107,6 +117,19 @@ typedef struct GpuCandidate {
     uint64_t                         dedicated_vram_bytes;
     bool                             is_true_uma;
     bool                             has_uma_cached;
+
+    uint32_t                         min_subgroup_size;
+    uint32_t                         max_subgroup_size;
+    uint32_t                         max_compute_workgroup_subgroups;
+    VkShaderStageFlags               required_subgroup_size_stages;
+    uint32_t                         max_push_descriptors;
+    bool                             local_read_depth_stencil;
+    bool                             local_read_multisampled;
+    bool                             host_image_copy_identical_mem_reqs;
+    bool                             host_copy_dst_shader_read_only;
+    bool                             host_copy_dst_transfer_src;
+    bool                             host_copy_dst_transfer_dst;
+    bool                             host_copy_dst_general;
 } GpuCandidate;
 
 static void device_extension_list_free(DeviceExtensionList *list) {
@@ -510,6 +533,72 @@ static VulkanResult evaluate_device(GpuCandidate *candidate) {
         return VULKAN_SUCCESS;
     }
 
+    // Query Vulkan 1.3 and 1.4 core properties (subgroup size control, push
+    // descriptors, dynamic rendering local read, and host image copy layouts).
+    VkPhysicalDeviceVulkan14Properties props14 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_PROPERTIES,
+    };
+    VkPhysicalDeviceVulkan13Properties props13 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES,
+        .pNext = &props14,
+    };
+    VkPhysicalDeviceProperties2 ext_props2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        .pNext = &props13,
+    };
+    vkGetPhysicalDeviceProperties2(candidate->device, &ext_props2);
+
+    candidate->min_subgroup_size                  = props13.minSubgroupSize;
+    candidate->max_subgroup_size                  = props13.maxSubgroupSize;
+    candidate->max_compute_workgroup_subgroups    = props13.maxComputeWorkgroupSubgroups;
+    candidate->required_subgroup_size_stages      = props13.requiredSubgroupSizeStages;
+    candidate->max_push_descriptors               = props14.maxPushDescriptors;
+    candidate->local_read_depth_stencil           = (props14.dynamicRenderingLocalReadDepthStencilAttachments == VK_TRUE);
+    candidate->local_read_multisampled            = (props14.dynamicRenderingLocalReadMultisampledAttachments == VK_TRUE);
+    candidate->host_image_copy_identical_mem_reqs = (props14.identicalMemoryTypeRequirements == VK_TRUE);
+
+    if (props14.copyDstLayoutCount > 0u) {
+        VkImageLayout stack_layouts[64];
+        VkImageLayout *dst_layouts = stack_layouts;
+        uint32_t dst_count = props14.copyDstLayoutCount;
+        bool heap_alloc = false;
+        if (dst_count > 64u) {
+            dst_layouts = malloc(sizeof(*dst_layouts) * dst_count);
+            if (dst_layouts != nullptr) {
+                heap_alloc = true;
+            } else {
+                dst_layouts = stack_layouts;
+                dst_count = 64u;
+            }
+        }
+        VkPhysicalDeviceVulkan14Properties props14_lay = {
+            .sType              = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_PROPERTIES,
+            .copyDstLayoutCount = dst_count,
+            .pCopyDstLayouts    = dst_layouts,
+        };
+        VkPhysicalDeviceProperties2 lay_props2 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &props14_lay,
+        };
+        vkGetPhysicalDeviceProperties2(candidate->device, &lay_props2);
+        uint32_t got_count = props14_lay.copyDstLayoutCount < dst_count
+            ? props14_lay.copyDstLayoutCount : dst_count;
+        for (uint32_t li = 0u; li < got_count; ++li) {
+            if (dst_layouts[li] == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                candidate->host_copy_dst_shader_read_only = true;
+            } else if (dst_layouts[li] == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+                candidate->host_copy_dst_transfer_src = true;
+            } else if (dst_layouts[li] == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+                candidate->host_copy_dst_transfer_dst = true;
+            } else if (dst_layouts[li] == VK_IMAGE_LAYOUT_GENERAL) {
+                candidate->host_copy_dst_general = true;
+            }
+        }
+        if (heap_alloc) {
+            free(dst_layouts);
+        }
+    }
+
     VkPhysicalDeviceVulkan14Features feat14 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES,
     };
@@ -534,12 +623,17 @@ static VulkanResult evaluate_device(GpuCandidate *candidate) {
     candidate->supports_dyn_render                   = (feat13.dynamicRendering == VK_TRUE);
     candidate->supports_sync2                        = (feat13.synchronization2 == VK_TRUE);
     candidate->supports_pipeline_cache_control       = (feat13.pipelineCreationCacheControl == VK_TRUE);
+    candidate->supports_maintenance4                 = (feat13.maintenance4 == VK_TRUE);
+    candidate->supports_subgroup_size_control        = (feat13.subgroupSizeControl == VK_TRUE);
+    candidate->supports_compute_full_subgroups       = (feat13.computeFullSubgroups == VK_TRUE);
+    candidate->supports_shader_integer_dot_product   = (feat13.shaderIntegerDotProduct == VK_TRUE);
     candidate->supports_bda                          = (feat12.bufferDeviceAddress == VK_TRUE);
     candidate->supports_scalar_layout                = (feat12.scalarBlockLayout == VK_TRUE);
     candidate->supports_timeline                     = (feat12.timelineSemaphore == VK_TRUE);
     candidate->supports_anisotropy                   = (features2.features.samplerAnisotropy == VK_TRUE);
     candidate->supports_maintenance5                 = (feat14.maintenance5 == VK_TRUE);
     candidate->supports_maintenance6                 = (feat14.maintenance6 == VK_TRUE);
+    candidate->supports_index_type_uint8             = (feat14.indexTypeUint8 == VK_TRUE);
     candidate->supports_push_descriptors             = (feat14.pushDescriptor == VK_TRUE);
     candidate->supports_bindless_textures            =
         (feat12.descriptorIndexing == VK_TRUE) &&
@@ -686,6 +780,43 @@ static VulkanResult evaluate_device(GpuCandidate *candidate) {
             candidate->supports_acceleration_structure = true;
             candidate->supports_ray_query              = true;
         }
+    }
+    if (device_extension_list_has(&extensions, VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME)) {
+        VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT unused_feat = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT,
+        };
+        VkPhysicalDeviceFeatures2 unused_feat2 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &unused_feat,
+        };
+        vkGetPhysicalDeviceFeatures2(candidate->device, &unused_feat2);
+        candidate->supports_dynamic_rendering_unused_attachments =
+            (unused_feat.dynamicRenderingUnusedAttachments == VK_TRUE);
+    }
+    if (device_extension_list_has(&extensions, VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME)) {
+        VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maxrec_feat = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR,
+        };
+        VkPhysicalDeviceFeatures2 maxrec_feat2 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &maxrec_feat,
+        };
+        vkGetPhysicalDeviceFeatures2(candidate->device, &maxrec_feat2);
+        candidate->supports_shader_maximal_reconvergence =
+            (maxrec_feat.shaderMaximalReconvergence == VK_TRUE);
+    }
+    if (device_extension_list_has(&extensions, VK_KHR_SHADER_FMA_EXTENSION_NAME)) {
+        VkPhysicalDeviceShaderFmaFeaturesKHR fma_feat = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR,
+        };
+        VkPhysicalDeviceFeatures2 fma_feat2 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &fma_feat,
+        };
+        vkGetPhysicalDeviceFeatures2(candidate->device, &fma_feat2);
+        candidate->supports_shader_fma_f16 = (fma_feat.shaderFmaFloat16 == VK_TRUE);
+        candidate->supports_shader_fma_f32 = (fma_feat.shaderFmaFloat32 == VK_TRUE);
+        candidate->supports_shader_fma_f64 = (fma_feat.shaderFmaFloat64 == VK_TRUE);
     }
     candidate->extensions_probed = true;
 
@@ -1177,10 +1308,34 @@ static VulkanResult open_candidate(VulkanContext *ctx, const GpuCandidate *chose
     ctx->device_info.supports_timeline_semaphore = best.supports_timeline;
     ctx->device_info.supports_maintenance5 = best.supports_maintenance5;
     ctx->device_info.supports_maintenance6 = best.supports_maintenance6;
+    ctx->device_info.supports_maintenance4 = best.supports_maintenance4;
+    ctx->device_info.supports_subgroup_size_control = best.supports_subgroup_size_control;
+    ctx->device_info.supports_compute_full_subgroups =
+        best.supports_subgroup_size_control && best.supports_compute_full_subgroups;
+    ctx->device_info.supports_shader_integer_dot_product = best.supports_shader_integer_dot_product;
+    ctx->device_info.supports_index_type_uint8 = best.supports_index_type_uint8;
+    ctx->device_info.supports_dynamic_rendering_unused_attachments =
+        best.supports_dynamic_rendering_unused_attachments;
+    ctx->device_info.supports_shader_maximal_reconvergence = best.supports_shader_maximal_reconvergence;
+    ctx->device_info.supports_shader_fma_f16 = best.supports_shader_fma_f16;
+    ctx->device_info.supports_shader_fma_f32 = best.supports_shader_fma_f32;
+    ctx->device_info.supports_shader_fma_f64 = best.supports_shader_fma_f64;
     ctx->device_info.supports_push_descriptors = best.supports_push_descriptors;
     ctx->device_info.supports_bindless_textures = best.supports_bindless_textures;
     ctx->device_info.supports_host_image_copy = best.supports_host_image_copy;
     ctx->device_info.supports_dynamic_rendering_local_read = best.supports_dynamic_rendering_local_read;
+    ctx->device_info.min_subgroup_size = best.min_subgroup_size;
+    ctx->device_info.max_subgroup_size = best.max_subgroup_size;
+    ctx->device_info.max_compute_workgroup_subgroups = best.max_compute_workgroup_subgroups;
+    ctx->device_info.required_subgroup_size_stages = best.required_subgroup_size_stages;
+    ctx->device_info.max_push_descriptors = best.max_push_descriptors;
+    ctx->device_info.local_read_depth_stencil = best.local_read_depth_stencil;
+    ctx->device_info.local_read_multisampled = best.local_read_multisampled;
+    ctx->device_info.host_image_copy_identical_mem_reqs = best.host_image_copy_identical_mem_reqs;
+    ctx->device_info.host_copy_dst_shader_read_only = best.host_copy_dst_shader_read_only;
+    ctx->device_info.host_copy_dst_transfer_src = best.host_copy_dst_transfer_src;
+    ctx->device_info.host_copy_dst_transfer_dst = best.host_copy_dst_transfer_dst;
+    ctx->device_info.host_copy_dst_general = best.host_copy_dst_general;
     ctx->device_info.supports_storage_write_without_format = best.supports_storage_write_without_format;
     ctx->device_info.supports_shader_int16 = best.supports_shader_int16;
     ctx->device_info.supports_shader_int64 = best.supports_shader_int64;
@@ -1326,6 +1481,21 @@ static VulkanResult open_candidate(VulkanContext *ctx, const GpuCandidate *chose
         (void)append_extension(device_extensions, &device_extension_count, 32,
                                VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
     }
+    if (best.supports_dynamic_rendering_unused_attachments) {
+        (void)append_extension(device_extensions, &device_extension_count, 32,
+                               VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME);
+    }
+    if (best.supports_shader_maximal_reconvergence) {
+        (void)append_extension(device_extensions, &device_extension_count, 32,
+                               VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME);
+    }
+    const bool enable_fma = best.supports_shader_fma_f16 ||
+                            best.supports_shader_fma_f32 ||
+                            best.supports_shader_fma_f64;
+    if (enable_fma) {
+        (void)append_extension(device_extensions, &device_extension_count, 32,
+                               VK_KHR_SHADER_FMA_EXTENSION_NAME);
+    }
 
     VkPhysicalDeviceFaultFeaturesEXT fault_feat = {
         .sType                   = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT,
@@ -1334,6 +1504,38 @@ static VulkanResult open_candidate(VulkanContext *ctx, const GpuCandidate *chose
         .deviceFaultVendorBinary = best.supports_device_fault_vendor_binary ? VK_TRUE : VK_FALSE,
     };
     void *ext_chain = best.supports_device_fault ? (void *)&fault_feat : nullptr;
+
+    VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT unused_att_feat = {
+        .sType                             = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT,
+        .pNext                             = nullptr,
+        .dynamicRenderingUnusedAttachments = VK_TRUE,
+    };
+    if (best.supports_dynamic_rendering_unused_attachments) {
+        unused_att_feat.pNext = ext_chain;
+        ext_chain             = &unused_att_feat;
+    }
+
+    VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maxrec_feat = {
+        .sType                      = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR,
+        .pNext                      = nullptr,
+        .shaderMaximalReconvergence = VK_TRUE,
+    };
+    if (best.supports_shader_maximal_reconvergence) {
+        maxrec_feat.pNext = ext_chain;
+        ext_chain         = &maxrec_feat;
+    }
+
+    VkPhysicalDeviceShaderFmaFeaturesKHR fma_feat = {
+        .sType            = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR,
+        .pNext            = nullptr,
+        .shaderFmaFloat16 = best.supports_shader_fma_f16 ? VK_TRUE : VK_FALSE,
+        .shaderFmaFloat32 = best.supports_shader_fma_f32 ? VK_TRUE : VK_FALSE,
+        .shaderFmaFloat64 = best.supports_shader_fma_f64 ? VK_TRUE : VK_FALSE,
+    };
+    if (enable_fma) {
+        fma_feat.pNext = ext_chain;
+        ext_chain      = &fma_feat;
+    }
 
     VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR uil_feat = {
         .sType               = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR,
@@ -1383,6 +1585,7 @@ static VulkanResult open_candidate(VulkanContext *ctx, const GpuCandidate *chose
         .pNext                     = ext_chain,
         .maintenance5                  = VK_TRUE,
         .maintenance6                  = VK_TRUE,
+        .indexTypeUint8                = best.supports_index_type_uint8 ? VK_TRUE : VK_FALSE,
         .shaderSubgroupRotate          = best.supports_shader_subgroup_rotate ? VK_TRUE : VK_FALSE,
         .shaderSubgroupRotateClustered =
             (best.supports_shader_subgroup_rotate && best.supports_shader_subgroup_rotate_clustered)
@@ -1401,6 +1604,13 @@ static VulkanResult open_candidate(VulkanContext *ctx, const GpuCandidate *chose
         .synchronization2               = VK_TRUE,
         .pipelineCreationCacheControl   = best.supports_pipeline_cache_control ? VK_TRUE : VK_FALSE,
         .shaderDemoteToHelperInvocation = best.supports_shader_demote ? VK_TRUE : VK_FALSE,
+        .subgroupSizeControl            = best.supports_subgroup_size_control ? VK_TRUE : VK_FALSE,
+        .computeFullSubgroups           =
+            (best.supports_subgroup_size_control && best.supports_compute_full_subgroups)
+                ? VK_TRUE
+                : VK_FALSE,
+        .shaderIntegerDotProduct        = best.supports_shader_integer_dot_product ? VK_TRUE : VK_FALSE,
+        .maintenance4                   = best.supports_maintenance4 ? VK_TRUE : VK_FALSE,
     };
     VkPhysicalDeviceVulkan12Features feat12 = {
         .sType                        = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
@@ -1555,6 +1765,31 @@ static VulkanResult open_candidate(VulkanContext *ctx, const GpuCandidate *chose
                     ctx->device, "vkCmdPushDescriptorSetKHR");
         }
     }
+    ctx->dispatch.vkCmdBindDescriptorSets2 =
+        (PFN_vkCmdBindDescriptorSets2)vkGetDeviceProcAddr(ctx->device, "vkCmdBindDescriptorSets2");
+    if (ctx->dispatch.vkCmdBindDescriptorSets2 == nullptr) {
+        ctx->dispatch.vkCmdBindDescriptorSets2 =
+            (PFN_vkCmdBindDescriptorSets2)vkGetDeviceProcAddr(
+                ctx->device, "vkCmdBindDescriptorSets2KHR");
+    }
+    if (ctx->device_info.supports_dynamic_rendering_local_read) {
+        ctx->dispatch.vkCmdSetRenderingAttachmentLocations =
+            (PFN_vkCmdSetRenderingAttachmentLocations)vkGetDeviceProcAddr(
+                ctx->device, "vkCmdSetRenderingAttachmentLocations");
+        if (ctx->dispatch.vkCmdSetRenderingAttachmentLocations == nullptr) {
+            ctx->dispatch.vkCmdSetRenderingAttachmentLocations =
+                (PFN_vkCmdSetRenderingAttachmentLocations)vkGetDeviceProcAddr(
+                    ctx->device, "vkCmdSetRenderingAttachmentLocationsKHR");
+        }
+        ctx->dispatch.vkCmdSetRenderingInputAttachmentIndices =
+            (PFN_vkCmdSetRenderingInputAttachmentIndices)vkGetDeviceProcAddr(
+                ctx->device, "vkCmdSetRenderingInputAttachmentIndices");
+        if (ctx->dispatch.vkCmdSetRenderingInputAttachmentIndices == nullptr) {
+            ctx->dispatch.vkCmdSetRenderingInputAttachmentIndices =
+                (PFN_vkCmdSetRenderingInputAttachmentIndices)vkGetDeviceProcAddr(
+                    ctx->device, "vkCmdSetRenderingInputAttachmentIndicesKHR");
+        }
+    }
 
     if (ctx->dispatch.vkGetMemoryFdKHR == nullptr ||
         ctx->dispatch.vkGetImageDrmFormatModifierPropertiesEXT == nullptr ||
@@ -1599,10 +1834,14 @@ void vulkan_device_destroy(VulkanContext *ctx) {
     ctx->dispatch.vkImportSemaphoreFdKHR = nullptr;
     ctx->dispatch.vkGetDeviceFaultInfoEXT = nullptr;
     ctx->dispatch.vkSetDeviceMemoryPriorityEXT = nullptr;
+    vulkan_timeline_invalidate(ctx, VK_NULL_HANDLE);
     ctx->dispatch.vkCmdPushDescriptorSet = nullptr;
     ctx->dispatch.vkCmdPushDescriptorSet2 = nullptr;
     ctx->dispatch.vkTransitionImageLayout = nullptr;
     ctx->dispatch.vkCopyMemoryToImage = nullptr;
+    ctx->dispatch.vkCmdBindDescriptorSets2 = nullptr;
+    ctx->dispatch.vkCmdSetRenderingAttachmentLocations = nullptr;
+    ctx->dispatch.vkCmdSetRenderingInputAttachmentIndices = nullptr;
 }
 
 void vulkan_device_log(const VulkanContext *ctx) {
@@ -1646,13 +1885,22 @@ void vulkan_device_log(const VulkanContext *ctx) {
                 "[Vulkan Warn] Two roles share one VkQueue. Concurrent submits on those roles must be externally synchronized.\n");
     }
 
-    printf("[Vulkan] Shader 1.4: ExpectAssume=%s, FloatControls2=%s, SubgroupRotate=%s, RotateClustered=%s, Demote=%s, DrawParams=%s\n",
+    printf("[Vulkan] Shader 1.4: ExpectAssume=%s, FloatControls2=%s, SubgroupRotate=%s, RotateClustered=%s, Demote=%s, DrawParams=%s, SubgroupCtrl=%s(%u..%u), FullSubgroups=%s, DP4A=%s, MaxReconv=%s, FMA=%s, Uint8Idx=%s, UnusedAtt=%s\n",
            ctx->device_info.supports_shader_expect_assume ? "yes" : "no",
            ctx->device_info.supports_shader_float_controls2 ? "yes" : "no",
            ctx->device_info.supports_shader_subgroup_rotate ? "yes" : "no",
            ctx->device_info.supports_shader_subgroup_rotate_clustered ? "yes" : "no",
            ctx->device_info.supports_shader_demote ? "yes" : "no",
-           ctx->device_info.supports_shader_draw_parameters ? "yes" : "no");
+           ctx->device_info.supports_shader_draw_parameters ? "yes" : "no",
+           ctx->device_info.supports_subgroup_size_control ? "yes" : "no",
+           ctx->device_info.min_subgroup_size,
+           ctx->device_info.max_subgroup_size,
+           ctx->device_info.supports_compute_full_subgroups ? "yes" : "no",
+           ctx->device_info.supports_shader_integer_dot_product ? "yes" : "no",
+           ctx->device_info.supports_shader_maximal_reconvergence ? "yes" : "no",
+           (ctx->device_info.supports_shader_fma_f32 || ctx->device_info.supports_shader_fma_f16) ? "yes" : "no",
+           ctx->device_info.supports_index_type_uint8 ? "yes" : "no",
+           ctx->device_info.supports_dynamic_rendering_unused_attachments ? "yes" : "no");
     printf("[Vulkan] Capabilities: DMA-BUF=%s, DRM-Modifiers=%s, ForeignQueue=%s, Syncobj=%s, BDA=%s, ScalarLayout=%s, Anisotropy=%s, DynRender=%s, LocalRead=%s, Sync2=%s, Timeline=%s, Maint5=%s, Maint6=%s, PushDesc=%s, Bindless=%s, HostImageCopy=%s, MultiDrawIndirect=%s, DrawIndirectCount=%s, RayQuery=%s, Int16=%s, Int64=%s, Storage16=%s, Float16=%s\n",
            ctx->device_info.supports_dma_buf ? "yes" : "no",
            ctx->device_info.supports_drm_format_modifiers ? "yes" : "no",

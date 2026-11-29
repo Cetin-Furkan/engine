@@ -228,11 +228,73 @@ static void test_linux7_inc_pbuf_uma_and_multishot_timeout(void) {
     ring_context_shutdown(&r);
 }
 
+typedef struct AbortFlagCtx {
+    uint32_t polls;
+    uint32_t abort_after;
+} AbortFlagCtx;
+
+static bool abort_after_polls(void *user) {
+    AbortFlagCtx *ctx = (AbortFlagCtx *)user;
+    if (ctx == nullptr) {
+        return false;
+    }
+    ctx->polls++;
+    return ctx->polls > ctx->abort_after;
+}
+
+static void test_ring_wait_pidfd_and_cancel(void) {
+    RingContext r = {0};
+    CHECK(ring_context_init(&r, "test_pidfd", false) == 0);
+
+    // 1. Invalid arguments return -ENOTSUP cleanly
+    CHECK(ring_wait_pidfd(&r, -1, 50u, nullptr, nullptr, nullptr, nullptr) == -ENOTSUP);
+    CHECK(ring_wait_pidfd(nullptr, 0, 50u, nullptr, nullptr, nullptr, nullptr) == -ENOTSUP);
+
+    // 2. Readable eventfd wakes POLL_ADD immediately and forwards side CQEs
+    int efd = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
+    CHECK(efd >= 0);
+    SideDispatchState side = {0};
+    int side_efd = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
+    CHECK(side_efd >= 0);
+    CHECK(ring_update_file(&r, ENG_RELEASE_FD_SLOT, side_efd) == 0);
+    uint64_t side_ud = ring_ud_pack((uint16_t)ENG_UD_GPU_RELEASE, 1u, 42u);
+    CHECK(ring_arm_read_fixed(&r, ENG_RELEASE_FD_SLOT, true, -1, ENG_FBUF_RELEASE, side_ud) == 0);
+
+    CHECK(ring_wait_pidfd(&r, efd, 200u, on_default_cqe, &side, nullptr, nullptr) == 0);
+    // Drain side CQE if still pending after immediate wakeup
+    if (side.hits == 0u) {
+        unsigned sub = ring_submit(&r);
+        (void)ring_enter(&r, sub, 1u, 50);
+        struct io_uring_cqe cqe;
+        while (ring_peek(&r, &cqe)) {
+            on_default_cqe(&cqe, &side);
+        }
+    }
+    CHECK(side.hits == 1u && side.last_ud == side_ud);
+
+    // 3. Unreadable eventfd hits timeout and exercises IORING_OP_ASYNC_CANCEL with cancel_flags
+    uint64_t drain = 0ull;
+    CHECK(read(efd, &drain, sizeof(drain)) == (ssize_t)sizeof(drain));
+    int to_rc = ring_wait_pidfd(&r, efd, 25u, nullptr, nullptr, nullptr, nullptr);
+    CHECK(to_rc == -ETIMEDOUT);
+
+    // 4. should_abort callback cancels cleanly with -ECANCELED
+    AbortFlagCtx actx = { .polls = 0u, .abort_after = 1u };
+    int ab_rc = ring_wait_pidfd(&r, efd, 500u, nullptr, nullptr, abort_after_polls, &actx);
+    CHECK(ab_rc == -ECANCELED);
+
+    (void)ring_update_file(&r, ENG_RELEASE_FD_SLOT, -1);
+    close(side_efd);
+    close(efd);
+    ring_context_shutdown(&r);
+}
+
 int main(void) {
     test_system_capabilities();
     test_ud_packing();
     test_ring_router_and_large_file_load();
     test_linux7_inc_pbuf_uma_and_multishot_timeout();
+    test_ring_wait_pidfd_and_cancel();
     system_shutdown();
     if (s_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", s_failures);

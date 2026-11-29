@@ -102,6 +102,8 @@ enum : uint64_t {
     ENG_UD_CLIP_CLOSE     = 23,
     ENG_UD_CLIP_CANCEL    = 24,
     ENG_UD_HSTREAM_CANCEL = 25,
+    ENG_UD_PIDFD_POLL     = 26,
+    ENG_UD_PIDFD_CANCEL   = 27,
     ENG_UD_PAGER_BASE     = 0x504147450000ULL,
     ENG_UD_PAGER_COUNT    = 16ULL,
     ENG_UD_HSTREAM_BASE   = 0x485354520000ULL,
@@ -135,6 +137,7 @@ static inline uint32_t ring_ud_gen(uint64_t ud) {
 }
 
 typedef void (*RingCqeFn)(const struct io_uring_cqe *cqe, void *user);
+typedef bool (*RingAbortFn)(void *user);
 
 typedef struct RingContext {
     int                       fd;
@@ -240,6 +243,12 @@ void ring_sqe_unget(RingContext *r, uint32_t n);
                                         uint64_t open_ud, uint64_t read_ud, uint64_t close_ud);
 [[nodiscard]] int ring_read_file_all(RingContext *r, const char *path, void *buf, size_t cap,
                                      size_t *out_len, RingCqeFn on_cqe, void *on_user);
+// Non-blocking io_uring IORING_OP_POLL_ADD + IORING_OP_ASYNC_CANCEL wait on a pollable fd
+// (such as a pidfd for subprocess monitoring). Routes side CQEs to on_cqe (or default_cqe_fn)
+// and polls optional should_abort so Wayland ping/pong and signals remain responsive.
+[[nodiscard]] int ring_wait_pidfd(RingContext *r, int pidfd, uint32_t timeout_ms,
+                                  RingCqeFn on_cqe, void *on_user,
+                                  RingAbortFn should_abort, void *abort_user);
 [[nodiscard]] int ring_init(void);
 void ring_shutdown(void);
 [[nodiscard]] RingContext *ring_get_context(void);

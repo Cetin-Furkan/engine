@@ -1,3 +1,8 @@
+#include <vulkan/vulkan.h>
+
+static VkResult mock_vkGetSemaphoreCounterValue(VkDevice device, VkSemaphore sem, uint64_t *pValue);
+#define vkGetSemaphoreCounterValue mock_vkGetSemaphoreCounterValue
+
 #include "vulkan/bda.h"
 #include "vulkan/memory.h"
 #include <stdio.h>
@@ -34,7 +39,6 @@ static VkResult mock_vkGetSemaphoreCounterValue(VkDevice device, VkSemaphore sem
 // Disable real Vulkan creation for unit testing pool logic
 #define create_raw_block disabled_create_raw_block
 #define destroy_raw_block disabled_destroy_raw_block
-#define vkGetSemaphoreCounterValue mock_vkGetSemaphoreCounterValue
 #include "../src/vulkan/memory/bda.c"
 #undef vkGetSemaphoreCounterValue
 #undef create_raw_block
@@ -668,6 +672,50 @@ static void test_bda_progressive_slab_growth(void) {
     s_bda_sys = (BdaSystem){0};
 }
 
+static void test_vulkan_timeline_cache_monotonic_and_invalidate(void) {
+    VulkanContext vk = { .device = (VkDevice)(uintptr_t)0x1 };
+    VkSemaphore sem1 = (VkSemaphore)(uintptr_t)0x111;
+    VkSemaphore sem2 = (VkSemaphore)(uintptr_t)0x222;
+
+    s_mock_sem_counter = 0u;
+    s_mock_sem_result  = VK_SUCCESS;
+    s_mock_sem_polls   = 0u;
+
+    CHECK(vulkan_timeline_retired(&vk, sem1, 0u));
+    CHECK(s_mock_sem_polls == 0u);
+
+    CHECK(!vulkan_timeline_retired(&vk, sem1, 1u));
+    CHECK(s_mock_sem_polls == 1u);
+
+    s_mock_sem_counter = 5u;
+    CHECK(vulkan_timeline_retired(&vk, sem1, 3u));
+    CHECK(s_mock_sem_polls == 2u);
+    CHECK(vulkan_timeline_cached(&vk, sem1) == 5u);
+
+    // Subsequent queries <= cached value 5 must take zero ioctl polls.
+    CHECK(vulkan_timeline_retired(&vk, sem1, 4u));
+    CHECK(vulkan_timeline_retired(&vk, sem1, 5u));
+    CHECK(s_mock_sem_polls == 2u);
+
+    // Query above cached value polls once more.
+    CHECK(!vulkan_timeline_retired(&vk, sem1, 6u));
+    CHECK(s_mock_sem_polls == 3u);
+    CHECK(vulkan_timeline_cached(&vk, sem1) == 5u);
+
+    // Different semaphore handle does not read stale sem1 cache.
+    CHECK(vulkan_timeline_cached(&vk, sem2) == 0u);
+    s_mock_sem_counter = 2u;
+    CHECK(vulkan_timeline_retired(&vk, sem2, 2u));
+    CHECK(s_mock_sem_polls == 4u);
+    CHECK(vulkan_timeline_cached(&vk, sem2) == 2u);
+
+    // Invalidation clears cache cleanly to prevent handle-reuse ABA bugs.
+    vulkan_timeline_invalidate(&vk, sem2);
+    CHECK(vulkan_timeline_cached(&vk, sem2) == 0u);
+    CHECK(vulkan_timeline_retired(&vk, sem2, 1u));
+    CHECK(s_mock_sem_polls == 5u);
+}
+
 int main(void) {
     test_da_buffer_write_bounds();
     test_bda_alloc_and_free();
@@ -683,6 +731,7 @@ int main(void) {
     test_bda_transient_unretired_poll_nonblocking();
     test_bda_overflow_and_align_guards();
     test_bda_progressive_slab_growth();
+    test_vulkan_timeline_cache_monotonic_and_invalidate();
     if (s_failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", s_failures);
         return 1;

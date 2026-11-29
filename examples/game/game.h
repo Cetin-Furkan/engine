@@ -1,7 +1,9 @@
 #ifndef ENGINE_GAME_H
 #define ENGINE_GAME_H
 
+#include "ecs/ecs.h"
 #include "engine/app.h"
+#include "engine/runtime3d.h"
 #include "gltf/gltf.h"
 #include "graph/graph.h"
 #include "lighting/lighting.h"
@@ -158,19 +160,9 @@ typedef struct GameBox {
     float    min_v[3];
     float    max_v[3];
     uint32_t mat_id;
+    uint32_t mesh_id;
     bool     is_pillar;
 } GameBox;
-
-// ---- game_targets.c ----
-[[nodiscard]] int  game_targets_init(VulkanContext *vk);
-void               game_targets_shutdown(VulkanContext *vk);
-[[nodiscard]] int  game_targets_create(VulkanContext *vk, EngineTargets *targets,
-                                       uint32_t width, uint32_t height);
-void               game_targets_destroy(VulkanContext *vk, EngineTargets *targets);
-bool               game_targets_find_size(VkImage depth_image, uint32_t *out_w, uint32_t *out_h);
-VkFormat           game_targets_depth_format(void);
-VkFormat           game_targets_hdr_format(void);
-VkSampleCountFlagBits game_targets_samples(void);
 
 // ---- game_rig.c ----
 [[nodiscard]] int  game_rig_load(const char *path, GameRigAsset *out_asset);
@@ -193,6 +185,7 @@ void               game_rig_submit(const GameRigAsset *asset, const GameRigInst 
 // ---- game_world.c ----
 [[nodiscard]] int  game_world_init(void);
 void               game_world_shutdown(void);
+EcsWorld          *game_world_ecs(void);
 void               game_world_reset_entities(GamePlayer *player, GameEnemy enemies[GAME_MAX_ENEMIES]);
 void               game_world_move_capsule(float pos[3], float vel[3], float radius,
                                            float height, float dt_s, bool *out_grounded);

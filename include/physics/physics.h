@@ -306,6 +306,11 @@ void physics_abort_frame(uint64_t signal_point);
 [[nodiscard]] bool physics_has_unrecorded_steps(void);
 [[nodiscard]] bool physics_any_inflight(void);
 
+// Returns the live GPU BDA of the most recently recorded AVBD vertex buffer for
+// channel_id (0 if none recorded), enabling same-frame zero-readback GPU transfers
+// (e.g. GPU_OP_AVBD_TO_SCENE_DEFORM via gpu_exec) without CPU polling.
+[[nodiscard]] uint64_t physics_channel_solved_bda(uint32_t channel_id, uint32_t *out_vert_count);
+
 bool physics_gpu_active(void);
 bool physics_toggle_gpu(void);
 void physics_get_stats(PhysicsBenchStats *out_stats);

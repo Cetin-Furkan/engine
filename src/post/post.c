@@ -1,4 +1,5 @@
 #include "post/post.h"
+#include "lighting/tier.h"
 #include "vulkan/bda.h"
 #include "vulkan/core.h"
 #include "vulkan/memory.h"
@@ -114,6 +115,7 @@ typedef struct PostExecCtx {
     uint32_t    width;
     uint32_t    height;
     bool        hdr_active;
+    bool        wide_gamut_2020;
     bool        run_bloom;
     bool        run_exp;
     bool        swap_unified;
@@ -229,17 +231,12 @@ static void destroy_retired_entry(VulkanContext *vk, RetiredBloom *r) {
 }
 
 static void reap_retired_bloom(VulkanContext *vk, bool force) {
-    uint64_t done = UINT64_MAX;
-    if (!force && vk != nullptr && vk->device != VK_NULL_HANDLE && s_acquire_sem != VK_NULL_HANDLE) {
-        if (vkGetSemaphoreCounterValue(vk->device, s_acquire_sem, &done) != VK_SUCCESS) {
-            done = 0ull;
-        }
-    }
     for (uint32_t i = 0u; i < k_retire_cap; ++i) {
         if (!s_retired[i].used) {
             continue;
         }
-        if (force || done >= s_retired[i].retire_point) {
+        if (force || s_acquire_sem == VK_NULL_HANDLE ||
+            vulkan_timeline_retired(vk, s_acquire_sem, s_retired[i].retire_point)) {
             destroy_retired_entry(vk, &s_retired[i]);
         }
     }
@@ -463,9 +460,27 @@ static bool ensure_pipelines(void) {
         return false;
     }
 
-    s_down_pipe = vulkan_compute_pipeline(s_vk, k_down_spv, sizeof k_down_spv, s_down_layout);
-    s_exp_pipe  = vulkan_compute_pipeline(s_vk, k_exp_spv,  sizeof k_exp_spv,  s_exp_layout);
-    s_up_pipe   = vulkan_compute_pipeline(s_vk, k_up_spv,   sizeof k_up_spv,   s_up_layout);
+    const VulkanComputePipeEx down_pex = {
+        .spv                    = k_down_spv,
+        .spv_bytes              = sizeof k_down_spv,
+        .layout                 = s_down_layout,
+        .require_full_subgroups = true,
+    };
+    const VulkanComputePipeEx exp_pex = {
+        .spv                    = k_exp_spv,
+        .spv_bytes              = sizeof k_exp_spv,
+        .layout                 = s_exp_layout,
+        .require_full_subgroups = true,
+    };
+    const VulkanComputePipeEx up_pex = {
+        .spv                         = k_up_spv,
+        .spv_bytes                   = sizeof k_up_spv,
+        .layout                      = s_up_layout,
+        .allow_varying_subgroup_size = true,
+    };
+    s_down_pipe = vulkan_compute_pipeline_ex(s_vk, &down_pex);
+    s_exp_pipe  = vulkan_compute_pipeline_ex(s_vk, &exp_pex);
+    s_up_pipe   = vulkan_compute_pipeline_ex(s_vk, &up_pex);
     if (s_down_pipe == VK_NULL_HANDLE || s_exp_pipe == VK_NULL_HANDLE || s_up_pipe == VK_NULL_HANDLE) {
         s_pipes_failed = true;
         return false;
@@ -613,9 +628,10 @@ static void exec_bloom_down_hist(VkCommandBuffer cmd, void *user) {
     }
     vulkan_cmd_push_descriptors(s_vk, cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_down_layout, 0u, 8u, writes);
 
-    uint32_t flags = (ctx->run_exp ? 1u : 0u) |
-                     (ctx->run_bloom ? 2u : 0u) |
-                     (ctx->run_exp ? 4u : 0u);
+    uint32_t flags = (ctx->run_exp         ? 1u : 0u) |
+                     (ctx->run_bloom       ? 2u : 0u) |
+                     (ctx->run_exp         ? 4u : 0u) |
+                     (ctx->wide_gamut_2020 ? 8u : 0u);
     PostDownPush push = {
         .hist_bda  = s_exp_buf.address,
         .exp_bda   = s_exp_buf.address + k_hist_bytes,
@@ -755,9 +771,10 @@ static void exec_post_composite(VkCommandBuffer cmd, void *user) {
         };
         vulkan_cmd_push_descriptors(s_vk, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_comp_layout, 0u, 2u, writes);
 
-        uint32_t flags = (ctx->hdr_active ? 1u : 0u) |
-                         (ctx->run_bloom  ? 2u : 0u) |
-                         (ctx->run_exp    ? 4u : 0u);
+        uint32_t flags = (ctx->hdr_active      ? 1u : 0u) |
+                         (ctx->run_bloom       ? 2u : 0u) |
+                         (ctx->run_exp         ? 4u : 0u) |
+                         (ctx->wide_gamut_2020 ? 8u : 0u);
         PostCompPush push = {
             .exp_bda           = s_exp_ready ? (s_exp_buf.address + k_hist_bytes) : 0ull,
             .width             = ctx->width,
@@ -904,16 +921,17 @@ void post_add_graph_passes(RgGraph *g,
     const bool run_exp   = want_exp && chain_ok;
 
     s_exec_ctx = (PostExecCtx){
-        .hdr_view     = hdr_view,
-        .swap_view    = swap_view,
-        .swap_format  = swap_format,
-        .width        = width,
-        .height       = height,
-        .hdr_active   = hdr_active,
-        .run_bloom    = run_bloom,
-        .run_exp      = run_exp,
-        .swap_unified = (swap_res < g->res_count) ? g->resources[swap_res].unified_general : false,
-        .dt_s         = dt_s,
+        .hdr_view        = hdr_view,
+        .swap_view       = swap_view,
+        .swap_format     = swap_format,
+        .width           = width,
+        .height          = height,
+        .hdr_active      = hdr_active,
+        .wide_gamut_2020 = hdr_active && lighting_tier_is_wide_gamut(),
+        .run_bloom       = run_bloom,
+        .run_exp         = run_exp,
+        .swap_unified    = (swap_res < g->res_count) ? g->resources[swap_res].unified_general : false,
+        .dt_s            = dt_s,
     };
 
     const bool unified = s_vk->device_info.supports_unified_image_layouts;

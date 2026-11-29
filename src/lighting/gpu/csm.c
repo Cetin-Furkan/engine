@@ -53,11 +53,13 @@ bool lt_ensure_shadow_dsl(void) {
     VulkanContext *vk = g_lt.vk;
 
     // Unified Set 0 push descriptor layout:
-    //   binding 1 = 2x2 4-Cascade Shadow Atlas (Sampler2DShadow)
+    //   binding 1 = 2x2 4-Cascade Shadow Atlas (Sampler2DShadow — hardware PCF)
     //   binding 2 = Octahedral Pre-Filtered Specular IBL Mip-Chain (Sampler2D)
     //   binding 3 = Compute Split-Sum BRDF Integration LUT (Sampler2D)
     //   binding 4 = Hardware-Tiled Filtered RGBA16F GI + VBAO Texture (Sampler2D)
-    VkDescriptorSetLayoutBinding binds[4] = {
+    //   binding 5 = Half-Res Bounded-VNDF SSR (Graphics) / 5-Mip prev_hdr Radiance (GI-GBuf Compute)
+    //   binding 6 = 2x2 4-Cascade Raw Depth Alias (Sampler2D — zero-VRAM blocker search for PCSS!)
+    VkDescriptorSetLayoutBinding binds[6] = {
         {
             .binding         = 1u,
             .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -82,11 +84,23 @@ bool lt_ensure_shadow_dsl(void) {
             .descriptorCount = 1u,
             .stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
         },
+        {
+            .binding         = 5u,
+            .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1u,
+            .stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
+        },
+        {
+            .binding         = 6u,
+            .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1u,
+            .stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
+        },
     };
     VkDescriptorSetLayoutCreateInfo dsl_ci = {
         .sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         .flags        = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
-        .bindingCount = 4u,
+        .bindingCount = 6u,
         .pBindings    = binds,
     };
     if (vkCreateDescriptorSetLayout(vk->device, &dsl_ci, nullptr, &g_lt.shadow_dsl) != VK_SUCCESS) {
@@ -97,26 +111,44 @@ bool lt_ensure_shadow_dsl(void) {
 }
 
 static bool lt_ensure_shadow_sampler(VulkanContext *vk) {
-    if (g_lt.shadow_sampler != VK_NULL_HANDLE) {
-        return true;
+    if (g_lt.shadow_sampler == VK_NULL_HANDLE) {
+        VkSamplerCreateInfo samp_ci = {
+            .sType         = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter     = VK_FILTER_LINEAR,
+            .minFilter     = VK_FILTER_LINEAR,
+            .mipmapMode    = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            .addressModeU  = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+            .addressModeV  = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+            .addressModeW  = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+            .compareEnable = VK_TRUE,
+            .compareOp     = VK_COMPARE_OP_LESS_OR_EQUAL,
+            .minLod        = 0.0f,
+            .maxLod        = 1.0f,
+            .borderColor   = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE,
+        };
+        if (vkCreateSampler(vk->device, &samp_ci, nullptr, &g_lt.shadow_sampler) != VK_SUCCESS) {
+            g_lt.shadow_sampler = VK_NULL_HANDLE;
+            return false;
+        }
     }
-    VkSamplerCreateInfo samp_ci = {
-        .sType         = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-        .magFilter     = VK_FILTER_LINEAR,
-        .minFilter     = VK_FILTER_LINEAR,
-        .mipmapMode    = VK_SAMPLER_MIPMAP_MODE_NEAREST,
-        .addressModeU  = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
-        .addressModeV  = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
-        .addressModeW  = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
-        .compareEnable = VK_TRUE,
-        .compareOp     = VK_COMPARE_OP_LESS_OR_EQUAL,
-        .minLod        = 0.0f,
-        .maxLod        = 1.0f,
-        .borderColor   = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE,
-    };
-    if (vkCreateSampler(vk->device, &samp_ci, nullptr, &g_lt.shadow_sampler) != VK_SUCCESS) {
-        g_lt.shadow_sampler = VK_NULL_HANDLE;
-        return false;
+    if (g_lt.shadow_raw_sampler == VK_NULL_HANDLE) {
+        VkSamplerCreateInfo raw_ci = {
+            .sType         = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter     = VK_FILTER_NEAREST,
+            .minFilter     = VK_FILTER_NEAREST,
+            .mipmapMode    = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            .addressModeU  = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+            .addressModeV  = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+            .addressModeW  = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+            .compareEnable = VK_FALSE,
+            .minLod        = 0.0f,
+            .maxLod        = 0.0f,
+            .borderColor   = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE,
+        };
+        if (vkCreateSampler(vk->device, &raw_ci, nullptr, &g_lt.shadow_raw_sampler) != VK_SUCCESS) {
+            g_lt.shadow_raw_sampler = VK_NULL_HANDLE;
+            return false;
+        }
     }
     return true;
 }
@@ -210,7 +242,8 @@ static bool lt_create_depth_2d(VulkanContext *vk, uint32_t dim, float priority,
 
 bool lt_ensure_shadow_fallback(void) {
     if (g_lt.shadow_dummy_ready && g_lt.shadow_dsl != VK_NULL_HANDLE &&
-        g_lt.shadow_dummy_view != VK_NULL_HANDLE && g_lt.shadow_sampler != VK_NULL_HANDLE) {
+        g_lt.shadow_dummy_view != VK_NULL_HANDLE && g_lt.shadow_sampler != VK_NULL_HANDLE &&
+        g_lt.shadow_raw_sampler != VK_NULL_HANDLE) {
         return true;
     }
     if (!lt_ensure_shadow_dsl() || !lt_ensure_shadow_sampler(g_lt.vk)) {
@@ -229,7 +262,8 @@ bool lt_ensure_shadow_fallback(void) {
 
 bool lt_ensure_shadow_resources(void) {
     if (g_lt.shadow_ready && g_lt.shadow_dsl != VK_NULL_HANDLE &&
-        g_lt.shadow_view != VK_NULL_HANDLE && g_lt.shadow_sampler != VK_NULL_HANDLE) {
+        g_lt.shadow_view != VK_NULL_HANDLE && g_lt.shadow_sampler != VK_NULL_HANDLE &&
+        g_lt.shadow_raw_sampler != VK_NULL_HANDLE) {
         return true;
     }
     if (!lt_ensure_shadow_dsl() || !lt_ensure_shadow_sampler(g_lt.vk)) {
@@ -252,6 +286,9 @@ void lt_csm_shutdown(VulkanContext *vk) {
     if (vk != nullptr && vk->device != VK_NULL_HANDLE) {
         if (g_lt.shadow_sampler != VK_NULL_HANDLE) {
             vkDestroySampler(vk->device, g_lt.shadow_sampler, nullptr);
+        }
+        if (g_lt.shadow_raw_sampler != VK_NULL_HANDLE) {
+            vkDestroySampler(vk->device, g_lt.shadow_raw_sampler, nullptr);
         }
         if (g_lt.shadow_view != VK_NULL_HANDLE) {
             vkDestroyImageView(vk->device, g_lt.shadow_view, nullptr);
@@ -276,6 +313,7 @@ void lt_csm_shutdown(VulkanContext *vk) {
         }
     }
     g_lt.shadow_sampler      = VK_NULL_HANDLE;
+    g_lt.shadow_raw_sampler  = VK_NULL_HANDLE;
     g_lt.shadow_view         = VK_NULL_HANDLE;
     g_lt.shadow_img          = VK_NULL_HANDLE;
     g_lt.shadow_mem          = VK_NULL_HANDLE;
@@ -288,6 +326,77 @@ void lt_csm_shutdown(VulkanContext *vk) {
     g_lt.shadow_ready        = false;
     g_lt.shadow_dummy_ready  = false;
     g_lt.shadow_rendered     = false;
+    g_lt.csm_plan_ready      = false;
+}
+
+bool lighting_prepare_csm_plan(float out_clip_vps[K_LIGHTING_CSM_CASCADES][16],
+                               float out_sun_dir[3],
+                               uint32_t *out_cascade_count) {
+    if (out_cascade_count != nullptr) {
+        *out_cascade_count = 0u;
+    }
+    if (g_lt.vk == nullptr || g_lt.terrain_bda != 0ull ||
+        (g_lt.proxy_count == 0u && g_lt.scene_geom.inst_count == 0u)) {
+        return false;
+    }
+    if (!g_lt.csm_plan_ready) {
+        lt_populate_studio_light(&g_lt.shadow_cpu);
+        uint32_t dim = g_lt.shadow_dim >= 512u ? g_lt.shadow_dim : K_LT_ATLAS_DIM_UMA;
+
+        // Compute world-space bounding box & sphere enclosing all active 3D casters
+        float bmin[3] = {  1.0e30f,  1.0e30f,  1.0e30f };
+        float bmax[3] = { -1.0e30f, -1.0e30f, -1.0e30f };
+        bool  have_b  = false;
+
+        for (uint32_t i = 0u; i < g_lt.proxy_count; ++i) {
+            const float *c = g_lt.proxies[i].center;
+            float r = lighting_f16_to_f32(g_lt.proxies[i].bound_radius_f16);
+            if (r < 1.0f) r = 120.0f;
+            for (int a = 0; a < 3; ++a) {
+                if (c[a] - r < bmin[a]) bmin[a] = c[a] - r;
+                if (c[a] + r > bmax[a]) bmax[a] = c[a] + r;
+            }
+            have_b = true;
+        }
+        for (uint32_t i = 0u; i < g_lt.scene_geom.inst_count; ++i) {
+            const float *b = g_lt.scene_bounds[i];
+            float r = fmaxf(b[3], 1.0f);
+            for (int a = 0; a < 3; ++a) {
+                if (b[a] - r < bmin[a]) bmin[a] = b[a] - r;
+                if (b[a] + r > bmax[a]) bmax[a] = b[a] + r;
+            }
+            have_b = true;
+        }
+
+        float sc[3] = { g_lt.curr_cam.cam_x, g_lt.curr_cam.cam_y, g_lt.curr_cam.cam_z };
+        float sr    = 600.0f;
+        if (have_b) {
+            float ex = 0.5f * (bmax[0] - bmin[0]);
+            float ey = 0.5f * (bmax[1] - bmin[1]);
+            float ez = 0.5f * (bmax[2] - bmin[2]);
+            sc[0] = 0.5f * (bmin[0] + bmax[0]);
+            sc[1] = 0.5f * (bmin[1] + bmax[1]);
+            sc[2] = 0.5f * (bmin[2] + bmax[2]);
+            sr    = sqrtf(ex * ex + ey * ey + ez * ez);
+        }
+
+        lighting_csm_build_plan(g_lt.shadow_cpu.sun_dir, &g_lt.curr_cam, sc, sr,
+                                dim, &g_lt.csm_plan);
+        g_lt.csm_plan_ready = (g_lt.csm_plan.cascade_count > 0u);
+    }
+    if (!g_lt.csm_plan_ready || g_lt.csm_plan.cascade_count == 0u) {
+        return false;
+    }
+    if (out_clip_vps != nullptr) {
+        memcpy(out_clip_vps, g_lt.csm_plan.clip_vp, sizeof g_lt.csm_plan.clip_vp);
+    }
+    if (out_sun_dir != nullptr) {
+        memcpy(out_sun_dir, g_lt.shadow_cpu.sun_dir, 3u * sizeof(float));
+    }
+    if (out_cascade_count != nullptr) {
+        *out_cascade_count = g_lt.csm_plan.cascade_count;
+    }
+    return true;
 }
 
 bool lighting_shadow_begin_atlas(VkCommandBuffer cmd, uint32_t *out_cascade_count) {
@@ -301,48 +410,7 @@ bool lighting_shadow_begin_atlas(VkCommandBuffer cmd, uint32_t *out_cascade_coun
         return false;
     }
 
-    lt_populate_studio_light(&g_lt.shadow_cpu);
-
-    // Compute world-space bounding box & sphere enclosing all active 3D casters
-    float bmin[3] = {  1.0e30f,  1.0e30f,  1.0e30f };
-    float bmax[3] = { -1.0e30f, -1.0e30f, -1.0e30f };
-    bool  have_b  = false;
-
-    for (uint32_t i = 0u; i < g_lt.proxy_count; ++i) {
-        const float *c = g_lt.proxies[i].center;
-        float r = lighting_f16_to_f32(g_lt.proxies[i].bound_radius_f16);
-        if (r < 1.0f) r = 120.0f;
-        for (int a = 0; a < 3; ++a) {
-            if (c[a] - r < bmin[a]) bmin[a] = c[a] - r;
-            if (c[a] + r > bmax[a]) bmax[a] = c[a] + r;
-        }
-        have_b = true;
-    }
-    for (uint32_t i = 0u; i < g_lt.scene_geom.inst_count; ++i) {
-        const float *b = g_lt.scene_bounds[i];
-        float r = fmaxf(b[3], 1.0f);
-        for (int a = 0; a < 3; ++a) {
-            if (b[a] - r < bmin[a]) bmin[a] = b[a] - r;
-            if (b[a] + r > bmax[a]) bmax[a] = b[a] + r;
-        }
-        have_b = true;
-    }
-
-    float sc[3] = { g_lt.curr_cam.cam_x, g_lt.curr_cam.cam_y, g_lt.curr_cam.cam_z };
-    float sr    = 600.0f;
-    if (have_b) {
-        float ex = 0.5f * (bmax[0] - bmin[0]);
-        float ey = 0.5f * (bmax[1] - bmin[1]);
-        float ez = 0.5f * (bmax[2] - bmin[2]);
-        sc[0] = 0.5f * (bmin[0] + bmax[0]);
-        sc[1] = 0.5f * (bmin[1] + bmax[1]);
-        sc[2] = 0.5f * (bmin[2] + bmax[2]);
-        sr    = sqrtf(ex * ex + ey * ey + ez * ez);
-    }
-
-    lighting_csm_build_plan(g_lt.shadow_cpu.sun_dir, &g_lt.curr_cam, sc, sr,
-                            g_lt.shadow_dim, &g_lt.csm_plan);
-    if (g_lt.csm_plan.cascade_count == 0u) {
+    if (!lighting_prepare_csm_plan(nullptr, nullptr, nullptr)) {
         return false;
     }
 

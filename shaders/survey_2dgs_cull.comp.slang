@@ -1,9 +1,9 @@
-// Engine v0.2 Milestone 5: Subgroup-Compacted Oriented 2DGS Surfel Culling Compute Shader
-// Evaluates 32-byte TerrainSurfel2DGS records via 64-bit Vulkan 1.4 BDA:
+// Multi-Workgroup Subgroup-Compacted Oriented 2DGS Surfel Culling Compute Shader (Vulkan 1.4)
+// Evaluates 32-byte TerrainSurfel2DGS records via 64-bit Vulkan 1.4 BDA across all EUs:
 //   - Frustum + Elevation AABB + Screen-Space Pixel Footprint Band-Pass Culling
 //   - Normal-Cone Back-Face / Extreme Grazing Culling
-//   - Deterministic Single-Workgroup WavePrefixCountBits Compaction (0 atomic race flicker!)
-//   - Emits VkDrawIndirectCommand (vertexCount = 6, instanceCount = visible_count)
+//   - WavePrefixCountBits + Wave-0 WavePrefixSum + 1 Global Atomic per Workgroup
+//   - Updates VkDrawIndirectCommand (vertexCount = 6, instanceCount = visible_count)
 
 #include "camera.slang"
 
@@ -35,6 +35,8 @@ struct TerrainSurfel2DGSGpu {
 };
 
 groupshared uint s_wave_counts[32];
+groupshared uint s_wave_offsets[32];
+groupshared uint s_wg_base;
 
 float3 unpack_surfel_oct_snorm8(uint packed16) {
     int    qx = (int(packed16 << 24u)) >> 24;
@@ -58,10 +60,9 @@ bool surfel_visible(TerrainSurfel2DGSGpu s) {
     float sv    = max(f16tof32((s.scale_uv_f16 >> 16u) & 0xFFFFu), 0.05);
     float max_r = 2.75 * max(su, sv);
 
-    // Screen-space pixel footprint band-pass: skip sub-pixel micro-surfels when zoomed far out
     float px_radius = max_r * pc.zoom;
     uint  s_flags   = (s.flags_node_id >> 16u) & 0xFFFFu;
-    float min_px    = (s_flags & 0xEu) != 0u ? 0.65 : 1.15; // Keep GCP/tiepoint markers visible longer
+    float min_px    = (s_flags & 0xEu) != 0u ? 0.65 : 1.15;
     if (px_radius < min_px || px_radius > 1600.0) {
         return false;
     }
@@ -69,7 +70,6 @@ bool surfel_visible(TerrainSurfel2DGSGpu s) {
     float4 q   = float4(pc.qx, pc.qy, pc.qz, pc.qw);
     float3 cam = float3(pc.cam_x, pc.cam_y, pc.cam_z);
 
-    // Normal-cone back-face & extreme grazing cull (view +Z points toward viewer)
     float3 world_nrm = unpack_surfel_oct_snorm8(s.nrm_tan_packed & 0xFFFFu);
     float3 view_nrm  = view_rotate(q, world_nrm);
     if (view_nrm.z < 0.05) {
@@ -93,79 +93,55 @@ bool surfel_visible(TerrainSurfel2DGSGpu s) {
 
 [shader("compute")]
 [numthreads(256, 1, 1)]
-void main(uint3 gtid : SV_GroupThreadID) {
+void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
     uint tid = gtid.x;
-    if (pc.indirect_bda == 0ull) {
+    if (pc.indirect_bda == 0ull || pc.surfels_bda == 0ull ||
+        pc.surfel_count == 0u || (pc.flags & 1u) == 0u) {
         return;
     }
 
     uint *ind_words = (uint *)pc.indirect_bda;
-    if (pc.surfels_bda == 0ull || pc.surfel_count == 0u || (pc.flags & 1u) == 0u) {
-        if (tid == 0u) {
-            ind_words[0u] = 0u;
-            ind_words[1u] = pc.surfel_count;
-            ind_words[2u] = pc.surfel_count;
-            ind_words[3u] = 0u;
-            ind_words[4u] = 6u;
-            ind_words[5u] = 0u;
-            ind_words[6u] = 0u;
-            ind_words[7u] = 0u;
-        }
-        return;
-    }
+    TerrainSurfel2DGSGpu *surfels = (TerrainSurfel2DGSGpu *)pc.surfels_bda;
 
-    if (tid < 32u) {
-        s_wave_counts[tid] = 0u;
+    uint idx = wg.x * 256u + tid;
+    bool vis = (idx < pc.surfel_count) ? surfel_visible(surfels[idx]) : false;
+
+    uint wave_size = max(WaveGetLaneCount(), 8u);
+    uint wave_id   = tid / wave_size;
+    uint num_waves = (256u + wave_size - 1u) / wave_size;
+
+    uint lane_off = WavePrefixCountBits(vis);
+    uint wave_cnt = WaveActiveCountBits(vis);
+    if (WaveIsFirstLane()) {
+        s_wave_counts[wave_id] = wave_cnt;
+    }
+    if (tid == 0u) {
+        s_wg_base = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
 
-    TerrainSurfel2DGSGpu *surfels = (TerrainSurfel2DGSGpu *)pc.surfels_bda;
-    uint wave_size     = max(WaveGetLaneCount(), 1u);
-    uint wave_id       = tid / wave_size;
-    uint num_waves     = (256u + wave_size - 1u) / wave_size;
-    uint total_cap     = pc.surfel_count;
-    uint running_total = 0u;
-
-    for (uint base = 0u; base < total_cap; base += 256u) {
-        uint idx = base + tid;
-        bool vis = (idx < total_cap) ? surfel_visible(surfels[idx]) : false;
-
-        uint lane_off = WavePrefixCountBits(vis);
-        uint wave_cnt = WaveActiveCountBits(vis);
-        if (WaveIsFirstLane()) {
-            s_wave_counts[wave_id] = wave_cnt;
-        }
-        GroupMemoryBarrierWithGroupSync();
-
-        uint wave_base   = running_total;
-        uint batch_count = 0u;
-        for (uint w = 0u; w < num_waves; ++w) {
-            uint wc = s_wave_counts[w];
-            if (w < wave_id) {
-                wave_base += wc;
+    if (wave_id == 0u) {
+        uint carry = 0u;
+        for (uint off = 0u; off < num_waves; off += wave_size) {
+            uint w = off + tid;
+            uint v = (w < num_waves) ? s_wave_counts[w] : 0u;
+            uint p = WavePrefixSum(v);
+            if (w < num_waves) {
+                s_wave_offsets[w] = carry + p;
             }
-            batch_count += wc;
+            carry += WaveActiveSum(v);
         }
-        running_total += batch_count;
+        if (tid == 0u && carry > 0u) {
+            InterlockedAdd(ind_words[0u], carry, s_wg_base);
+            InterlockedAdd(ind_words[5u], carry);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
 
-        if (vis) {
-            uint dst_slot = wave_base + lane_off;
-            // visible_indices[] starts at byte offset 64 (word 16)
+    if (vis) {
+        uint dst_slot = s_wg_base + s_wave_offsets[wave_id] + lane_off;
+        if (dst_slot < pc.surfel_count) {
             ind_words[16u + dst_slot] = idx;
         }
-        GroupMemoryBarrierWithGroupSync();
-    }
-
-    if (tid == 0u) {
-        uint vis_total = running_total;
-        ind_words[0u] = vis_total;
-        ind_words[1u] = total_cap - vis_total;
-        ind_words[2u] = total_cap;
-        ind_words[3u] = 0u;
-        // VkDrawIndirectCommand at byte offset 16 (words 4..7): 6 vertices per 2DGS tangent quad
-        ind_words[4u] = 6u;
-        ind_words[5u] = vis_total;
-        ind_words[6u] = 0u;
-        ind_words[7u] = 0u;
     }
 }

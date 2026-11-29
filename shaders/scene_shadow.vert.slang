@@ -12,13 +12,19 @@ struct SceneShadowPush {
     float4   vp_row1;
     float4   vp_row2;
     float4   vp_row3;
+    uint     indirect_mode;
+    uint     pad0;
+    uint     pad1;
+    uint     pad2;
 };
 
 [[vk::push_constant]] SceneShadowPush pc;
 
 [shader("vertex")]
 float4 main(uint vert_id : SV_VulkanVertexID, uint vulkan_inst_id : SV_VulkanInstanceID) : SV_Position {
-    uint pair       = ((uint *)(pc.cull_slot_bda + k_slot_off_work))[vulkan_inst_id];
+    uint pair = (pc.indirect_mode != 0u)
+        ? vulkan_inst_id
+        : ((uint *)(pc.cull_slot_bda + k_slot_off_work))[vulkan_inst_id];
     uint inst_id    = pair >> 16u;
     uint meshlet_id = pair & 0xFFFFu;
     uint prim_id    = vert_id / 3u;
@@ -29,10 +35,14 @@ float4 main(uint vert_id : SV_VulkanVertexID, uint vulkan_inst_id : SV_VulkanIns
         return float4(2.0, 2.0, 2.0, 1.0);
     }
 
+    SceneInstance    inst = ((SceneInstance *)(pc.cull_slot_bda + k_slot_off_instances))[inst_id];
+    if ((inst.flags & k_scene_flag_flip_winding) != 0u &&
+        (inst.flags & k_scene_flag_two_sided) == 0u && corner != 0u) {
+        corner = 3u - corner;
+    }
     uint packed_tri       = ((uint *)pc.triangles_bda)[ml.tri_offset + prim_id];
     uint local_v          = (packed_tri >> (corner * 8u)) & 0xFFu;
     ScenePackedVertex pv  = ((ScenePackedVertex *)pc.vertices_bda)[ml.vert_offset + local_v];
-    SceneInstance    inst = ((SceneInstance *)(pc.cull_slot_bda + k_slot_off_instances))[inst_id];
 
     float3 local_p = scene_dequantize_pos(pv, ml);
     uint def_slot  = inst.deform_slot & 0xFFu;

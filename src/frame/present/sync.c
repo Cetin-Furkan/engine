@@ -10,6 +10,9 @@ bool wait_acquire_point(VulkanContext *vk, uint64_t point) {
         frame_state.acquire == VK_NULL_HANDLE || point == 0) {
         return true;
     }
+    if (vulkan_timeline_retired(vk, frame_state.acquire, point)) {
+        return true;
+    }
     VkSemaphoreWaitInfo wait_info = {
         .sType          = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
         .pNext          = nullptr,
@@ -18,7 +21,19 @@ bool wait_acquire_point(VulkanContext *vk, uint64_t point) {
         .pSemaphores    = &frame_state.acquire,
         .pValues        = &point,
     };
-    return vkWaitSemaphores(vk->device, &wait_info, 3000000000ull) == VK_SUCCESS;
+    if (vkWaitSemaphores(vk->device, &wait_info, 3000000000ull) != VK_SUCCESS) {
+        return false;
+    }
+    if (vk->timeline_cache.valid && vk->timeline_cache.semaphore == frame_state.acquire) {
+        if (point > vk->timeline_cache.completed) {
+            vk->timeline_cache.completed = point;
+        }
+    } else {
+        vk->timeline_cache.semaphore = frame_state.acquire;
+        vk->timeline_cache.completed = point;
+        vk->timeline_cache.valid     = true;
+    }
+    return true;
 }
 
 bool acquire_point_retired(VulkanContext *vk, uint64_t point) {
@@ -26,10 +41,8 @@ bool acquire_point_retired(VulkanContext *vk, uint64_t point) {
         vk == nullptr || vk->device == VK_NULL_HANDLE) {
         return true;
     }
-    // Lock-free Vulkan 1.2+ timeline counter query avoids a kernel wait ioctl.
-    uint64_t done = 0u;
-    return vkGetSemaphoreCounterValue(vk->device, frame_state.acquire, &done) == VK_SUCCESS &&
-           done >= point;
+    // Monotonic timeline cache skips redundant vkGetSemaphoreCounterValue ioctls.
+    return vulkan_timeline_retired(vk, frame_state.acquire, point);
 }
 
 static bool dmabuf_fences_idle(int dmabuf_fd, int timeout_ms) {
@@ -234,6 +247,7 @@ int create_acquire_semaphore(VulkanContext *vk, VkSemaphore *out_timeline, VkSem
     }
 
     if (create_export_binary_semaphore(vk, out_sync) != 0) {
+        vulkan_timeline_invalidate(vk, *out_timeline);
         vkDestroySemaphore(vk->device, *out_timeline, nullptr);
         *out_timeline = VK_NULL_HANDLE;
         return -1;

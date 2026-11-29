@@ -40,11 +40,11 @@ struct PostDownPush {
 
 [[vk::push_constant]] PostDownPush pc;
 
-groupshared uint   s_hist[256];
-groupshared float3 s_tile[16][16];
-groupshared float3 s_tile_b[8][8];
+groupshared uint  s_hist[256];
+groupshared half3 s_tile[16][16];
+groupshared half3 s_tile_b[8][8];
 
-float3 sample_karis_5tap(Sampler2D tex, float2 uv, float2 texel_uv, out float3 out_center) {
+float3 sample_karis_5tap(Sampler2D tex, float2 uv, float2 texel_uv, bool wide_gamut, out float3 out_center) {
     float3 c  = max(tex.SampleLevel(uv, 0.0).rgb, float3(0.0));
     float3 s0 = max(tex.SampleLevel(uv + float2(-texel_uv.x, -texel_uv.y), 0.0).rgb, float3(0.0));
     float3 s1 = max(tex.SampleLevel(uv + float2( texel_uv.x, -texel_uv.y), 0.0).rgb, float3(0.0));
@@ -53,11 +53,11 @@ float3 sample_karis_5tap(Sampler2D tex, float2 uv, float2 texel_uv, out float3 o
     out_center = c;
 
     // Karis inverse-luminance weights kill single-pixel specular/emissive fireflies
-    float wc = post_karis_weight(c)  * 0.50;
-    float w0 = post_karis_weight(s0) * 0.125;
-    float w1 = post_karis_weight(s1) * 0.125;
-    float w2 = post_karis_weight(s2) * 0.125;
-    float w3 = post_karis_weight(s3) * 0.125;
+    float wc = post_karis_weight_gamut(c,  wide_gamut) * 0.50;
+    float w0 = post_karis_weight_gamut(s0, wide_gamut) * 0.125;
+    float w1 = post_karis_weight_gamut(s1, wide_gamut) * 0.125;
+    float w2 = post_karis_weight_gamut(s2, wide_gamut) * 0.125;
+    float w3 = post_karis_weight_gamut(s3, wide_gamut) * 0.125;
     float ws = max(wc + w0 + w1 + w2 + w3, 1.0e-5);
     return (c * wc + s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3) / ws;
 }
@@ -91,9 +91,10 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
         return;
     }
 
-    const bool do_hist  = (pc.flags & 1u) != 0u && pc.hist_bda != 0ull;
-    const bool do_bloom = (pc.flags & 2u) != 0u;
-    const bool use_exp  = (pc.flags & 4u) != 0u && pc.exp_bda != 0ull;
+    const bool do_hist    = (pc.flags & 1u) != 0u && pc.hist_bda != 0ull;
+    const bool do_bloom   = (pc.flags & 2u) != 0u;
+    const bool use_exp    = (pc.flags & 4u) != 0u && pc.exp_bda != 0ull;
+    const bool wide_gamut = (pc.flags & 8u) != 0u;
 
     if (do_hist) {
         s_hist[tid] = 0u;
@@ -110,25 +111,26 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
 
     uint gx0 = wg.x * 16u + lx;
     uint gy0 = wg.y * 16u + ly;
+    bool in_m0 = (gx0 < pc.m0_w && gy0 < pc.m0_h);
     float3 m0_col = float3(0.0);
+    uint   h_bin  = 0u;
+    uint   h_w    = 0u;
 
-    if (gx0 < pc.m0_w && gy0 < pc.m0_h) {
+    if (in_m0) {
         float2 uv       = (float2(float(gx0), float(gy0)) + 0.5) / float2(float(pc.m0_w), float(pc.m0_h));
         float2 texel_uv = float2(1.0 / max(float(pc.src_w), 1.0), 1.0 / max(float(pc.src_h), 1.0));
         float3 raw_center;
-        float3 karis = sample_karis_5tap(g_hdr_src, uv, texel_uv, raw_center);
+        float3 karis = sample_karis_5tap(g_hdr_src, uv, texel_uv, wide_gamut, raw_center);
 
         if (do_hist) {
-            float luma = post_luma(raw_center);
-            uint bin = 0u;
+            float luma = post_luma_gamut(raw_center, wide_gamut);
             if (luma > 1.0e-4) {
                 float norm = saturate((log2(luma) - k_post_log_luma_min) / k_post_log_luma_span);
-                bin = uint(clamp(norm * 254.0 + 1.0, 1.0, 255.0));
+                h_bin = uint(clamp(norm * 254.0 + 1.0, 1.0, 255.0));
             }
             // Smooth center-weighted metering (4x center, 1x corners)
             float2 d_c = uv * 2.0 - 1.0;
-            uint   w_c = 1u + uint(saturate(1.0 - dot(d_c, d_c) * 0.45) * 3.0);
-            InterlockedAdd(s_hist[bin], w_c);
+            h_w = 1u + uint(saturate(1.0 - dot(d_c, d_c) * 0.45) * 3.0);
         }
 
         if (do_bloom) {
@@ -139,6 +141,15 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
     }
 
     if (do_hist) {
+        // Subgroup-coalesced histogram accumulation (1 SLM atomic per uniform wave!)
+        if (WaveActiveAllEqual(h_bin)) {
+            uint wave_w = WaveActiveSum(h_w);
+            if (WaveIsFirstLane() && wave_w > 0u) {
+                InterlockedAdd(s_hist[h_bin], wave_w);
+            }
+        } else if (h_w > 0u) {
+            InterlockedAdd(s_hist[h_bin], h_w);
+        }
         GroupMemoryBarrierWithGroupSync();
         uint bin_cnt = s_hist[tid];
         if (bin_cnt != 0u) {
@@ -151,7 +162,7 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
         return;
     }
 
-    // --- Fused SPD Subgroup + SLM Reduction: Mip 0 -> Mip 1 -> Mip 2 -> Mip 3 -> Mip 4 ---
+    // --- Fused SPD Subgroup + FP16 SLM Reduction: Mip 0 -> Mip 1 -> Mip 2 -> Mip 3 -> Mip 4 ---
     uint lane = WaveGetLaneIndex();
     float3 pair_x = m0_col;
     if (WaveGetLaneCount() >= 8u) {
@@ -160,7 +171,7 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
             pair_x = (gx0 + 1u < pc.m0_w) ? (0.5 * (m0_col + partner)) : m0_col;
         }
     }
-    s_tile[ly][lx] = (WaveGetLaneCount() >= 8u) ? pair_x : m0_col;
+    s_tile[ly][lx] = half3((WaveGetLaneCount() >= 8u) ? pair_x : m0_col);
     GroupMemoryBarrierWithGroupSync();
 
     // Mip 1 (8x8 per workgroup): read s_tile[16][16] -> write s_tile_b[8][8] (zero aliasing)
@@ -174,13 +185,14 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
             uint sy0 = ly * 2u;
             uint sy1 = (gy1 * 2u + 1u < pc.m0_h) ? (sy0 + 1u) : sy0;
             if (WaveGetLaneCount() >= 8u) {
-                c1 = 0.5 * (s_tile[sy0][sx0] + s_tile[sy1][sx0]);
+                c1 = 0.5 * (float3(s_tile[sy0][sx0]) + float3(s_tile[sy1][sx0]));
             } else {
-                c1 = 0.25 * (s_tile[sy0][sx0] + s_tile[sy0][sx1] + s_tile[sy1][sx0] + s_tile[sy1][sx1]);
+                c1 = 0.25 * (float3(s_tile[sy0][sx0]) + float3(s_tile[sy0][sx1]) +
+                             float3(s_tile[sy1][sx0]) + float3(s_tile[sy1][sx1]));
             }
             g_mip1[uint2(gx1, gy1)] = float4(c1, 1.0);
         }
-        s_tile_b[ly][lx] = c1;
+        s_tile_b[ly][lx] = half3(c1);
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -194,10 +206,11 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
             uint sx1 = (gx2 * 2u + 1u < pc.m1_w) ? (sx0 + 1u) : sx0;
             uint sy0 = ly * 2u;
             uint sy1 = (gy2 * 2u + 1u < pc.m1_h) ? (sy0 + 1u) : sy0;
-            c2 = 0.25 * (s_tile_b[sy0][sx0] + s_tile_b[sy0][sx1] + s_tile_b[sy1][sx0] + s_tile_b[sy1][sx1]);
+            c2 = 0.25 * (float3(s_tile_b[sy0][sx0]) + float3(s_tile_b[sy0][sx1]) +
+                         float3(s_tile_b[sy1][sx0]) + float3(s_tile_b[sy1][sx1]));
             g_mip2[uint2(gx2, gy2)] = float4(c2, 1.0);
         }
-        s_tile[ly][lx] = c2;
+        s_tile[ly][lx] = half3(c2);
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -211,10 +224,11 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
             uint sx1 = (gx3 * 2u + 1u < pc.m2_w) ? (sx0 + 1u) : sx0;
             uint sy0 = ly * 2u;
             uint sy1 = (gy3 * 2u + 1u < pc.m2_h) ? (sy0 + 1u) : sy0;
-            c3 = 0.25 * (s_tile[sy0][sx0] + s_tile[sy0][sx1] + s_tile[sy1][sx0] + s_tile[sy1][sx1]);
+            c3 = 0.25 * (float3(s_tile[sy0][sx0]) + float3(s_tile[sy0][sx1]) +
+                         float3(s_tile[sy1][sx0]) + float3(s_tile[sy1][sx1]));
             g_mip3[uint2(gx3, gy3)] = float4(c3, 1.0);
         }
-        s_tile_b[ly][lx] = c3;
+        s_tile_b[ly][lx] = half3(c3);
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -225,7 +239,8 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
         if (gx4 < pc.m4_w && gy4 < pc.m4_h) {
             uint sx1 = (gx4 * 2u + 1u < pc.m3_w) ? 1u : 0u;
             uint sy1 = (gy4 * 2u + 1u < pc.m3_h) ? 1u : 0u;
-            float3 c4 = 0.25 * (s_tile_b[0][0] + s_tile_b[0][sx1] + s_tile_b[sy1][0] + s_tile_b[sy1][sx1]);
+            float3 c4 = 0.25 * (float3(s_tile_b[0][0]) + float3(s_tile_b[0][sx1]) +
+                                float3(s_tile_b[sy1][0]) + float3(s_tile_b[sy1][sx1]));
             g_mip4[uint2(gx4, gy4)] = float4(c4, 1.0);
         }
     }

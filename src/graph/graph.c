@@ -646,6 +646,29 @@ static void batch_finalize_flags(RgBarrierBatch *batch, bool want_by_region) {
     batch->dependency_flags = VK_DEPENDENCY_BY_REGION_BIT;
 }
 
+static bool rg_vis_covers(const RgResourceState *r, VkPipelineStageFlags2 st, VkAccessFlags2 acc) {
+    for (uint32_t i = 0u; i < r->vis_pair_count; ++i) {
+        if ((r->vis_pairs[i].stage & st) == st && (r->vis_pairs[i].access & acc) == acc) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void rg_vis_record(RgResourceState *r, VkPipelineStageFlags2 st, VkAccessFlags2 acc) {
+    r->visible_stages |= st;
+    r->visible_access |= acc;
+    for (uint32_t i = 0u; i < r->vis_pair_count; ++i) {
+        if (r->vis_pairs[i].stage == st) {
+            r->vis_pairs[i].access |= acc;
+            return;
+        }
+    }
+    if (r->vis_pair_count < RG_MAX_VIS_PAIRS) {
+        r->vis_pairs[r->vis_pair_count++] = (RgVisPair){ .stage = st, .access = acc };
+    }
+}
+
 static void rg_plan_pass_barriers_into(RgGraph *g, uint32_t pass_index,
                                        RgBarrierBatch *out_batch, bool *io_want_by_region) {
     if (g == nullptr || out_batch == nullptr || pass_index >= g->pass_count) {
@@ -671,17 +694,17 @@ static void rg_plan_pass_barriers_into(RgGraph *g, uint32_t pass_index,
         if (r->kind == RG_RES_IMAGE) {
             const bool layout_change = (r->layout != req.layout);
             const bool need_vis      = (!req.is_write) && (r->write_stage != VK_PIPELINE_STAGE_2_NONE) &&
-                                       (((r->visible_stages & req.stage) != req.stage) ||
-                                        ((r->visible_access & req.access) != req.access));
+                                       !rg_vis_covers(r, req.stage, req.access);
             const bool need_raw      = (r->dirty_write || need_vis) && !req.is_write;
             const bool need_waw      = r->dirty_write && req.is_write;
             const bool need_war      = r->has_readers && req.is_write;
 
             VkPipelineStageFlags2 dst_stage  = req.stage;
             VkAccessFlags2        dst_access = req.access;
+            RgVisPair             look_pairs[RG_MAX_VIS_PAIRS];
+            uint32_t              look_count = 0u;
             if (!req.is_write && (layout_change || need_raw)) {
-                // Look-ahead RAR visibility merge: union all consecutive compatible reader stages
-                // until the next write or layout change so downstream read-only passes emit 0 barriers.
+                look_pairs[look_count++] = (RgVisPair){ .stage = req.stage, .access = req.access };
                 for (uint32_t k = pass_index + 1u; k < g->pass_count; ++k) {
                     const RgPassDesc *fp = &g->passes[k];
                     if (!fp->enabled) {
@@ -693,12 +716,16 @@ static void rg_plan_pass_barriers_into(RgGraph *g, uint32_t pass_index,
                             continue;
                         }
                         UsageInfo freq = usage_info(fp->accesses[a].usage, r->aspect, r->unified_general);
-                        if (freq.is_write || freq.layout != req.layout) {
+                        if (freq.is_write || freq.layout != req.layout ||
+                            (req.by_region && (!freq.by_region || !stages_are_framebuffer_space(freq.stage)))) {
                             stop_scan = true;
                             break;
                         }
                         dst_stage  |= freq.stage;
                         dst_access |= freq.access;
+                        if (look_count < RG_MAX_VIS_PAIRS) {
+                            look_pairs[look_count++] = (RgVisPair){ .stage = freq.stage, .access = freq.access };
+                        }
                     }
                     if (stop_scan) {
                         break;
@@ -715,15 +742,15 @@ static void rg_plan_pass_barriers_into(RgGraph *g, uint32_t pass_index,
                         src_access |= r->write_access;
                     }
                     if (r->has_readers) {
-                        src_stage  |= r->read_stages; // WAR needs execution barrier only
+                        src_stage  |= r->read_stages;
                     }
                 } else {
                     if (r->dirty_write || need_vis) {
-                        src_stage  = r->write_stage;
-                        src_access = r->write_access;
-                    } else if (r->has_readers) {
-                        src_stage  = r->read_stages;
-                        src_access = VK_ACCESS_2_NONE;
+                        src_stage  |= r->write_stage;
+                        src_access |= r->write_access;
+                    }
+                    if (layout_change && r->has_readers) {
+                        src_stage  |= r->read_stages;
                     }
                 }
 
@@ -758,11 +785,13 @@ static void rg_plan_pass_barriers_into(RgGraph *g, uint32_t pass_index,
                 r->read_stages    = VK_PIPELINE_STAGE_2_NONE;
                 r->visible_stages = VK_PIPELINE_STAGE_2_NONE;
                 r->visible_access = VK_ACCESS_2_NONE;
+                r->vis_pair_count = 0u;
             } else {
                 r->dirty_write     = false;
                 if (layout_change || need_raw) {
-                    r->visible_stages |= dst_stage;
-                    r->visible_access |= dst_access;
+                    for (uint32_t lp = 0u; lp < look_count; ++lp) {
+                        rg_vis_record(r, look_pairs[lp].stage, look_pairs[lp].access);
+                    }
                 }
                 r->has_readers     = true;
                 r->read_stages    |= req.stage;
@@ -770,15 +799,17 @@ static void rg_plan_pass_barriers_into(RgGraph *g, uint32_t pass_index,
         } else {
             // BDA / buffer hazard tracking coalesced into stage-exact VkMemoryBarrier2 slots
             const bool need_vis = (!req.is_write) && (r->write_stage != VK_PIPELINE_STAGE_2_NONE) &&
-                                  (((r->visible_stages & req.stage) != req.stage) ||
-                                   ((r->visible_access & req.access) != req.access));
+                                  !rg_vis_covers(r, req.stage, req.access);
             const bool need_raw = (r->dirty_write || need_vis) && !req.is_write;
             const bool need_waw = r->dirty_write && req.is_write;
             const bool need_war = r->has_readers && req.is_write;
 
             VkPipelineStageFlags2 dst_stage  = req.stage;
             VkAccessFlags2        dst_access = req.access;
+            RgVisPair             look_pairs[RG_MAX_VIS_PAIRS];
+            uint32_t              look_count = 0u;
             if (!req.is_write && need_raw) {
+                look_pairs[look_count++] = (RgVisPair){ .stage = req.stage, .access = req.access };
                 for (uint32_t k = pass_index + 1u; k < g->pass_count; ++k) {
                     const RgPassDesc *fp = &g->passes[k];
                     if (!fp->enabled) {
@@ -796,6 +827,9 @@ static void rg_plan_pass_barriers_into(RgGraph *g, uint32_t pass_index,
                         }
                         dst_stage  |= freq.stage;
                         dst_access |= freq.access;
+                        if (look_count < RG_MAX_VIS_PAIRS) {
+                            look_pairs[look_count++] = (RgVisPair){ .stage = freq.stage, .access = freq.access };
+                        }
                     }
                     if (stop_scan) {
                         break;
@@ -829,11 +863,13 @@ static void rg_plan_pass_barriers_into(RgGraph *g, uint32_t pass_index,
                 r->read_stages    = VK_PIPELINE_STAGE_2_NONE;
                 r->visible_stages = VK_PIPELINE_STAGE_2_NONE;
                 r->visible_access = VK_ACCESS_2_NONE;
+                r->vis_pair_count = 0u;
             } else {
                 r->dirty_write     = false;
                 if (need_raw) {
-                    r->visible_stages |= dst_stage;
-                    r->visible_access |= dst_access;
+                    for (uint32_t lp = 0u; lp < look_count; ++lp) {
+                        rg_vis_record(r, look_pairs[lp].stage, look_pairs[lp].access);
+                    }
                 }
                 r->has_readers     = true;
                 r->read_stages    |= req.stage;

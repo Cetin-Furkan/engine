@@ -1,4 +1,5 @@
 #include "vulkan/pipe.h"
+#include "gold/gold_cpu.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <malloc.h>
@@ -73,12 +74,10 @@ static size_t   s_loaded_blob_bytes = 0u;
 static bool     s_cache_stale       = false;
 
 static uint64_t fnv_mem(uint64_t h, const void *p, size_t n) {
-    const uint8_t *b = p;
-    for (size_t i = 0u; i < n; ++i) {
-        h ^= b[i];
-        h *= 1099511628211ull;
-    }
-    return h;
+    // Combine Gold FNV-1a 64-bit with hardware Castagnoli CRC32C for strong pipeline cache keys.
+    const uint64_t f = gold_fnv1a64(h, p, n);
+    const uint32_t c = gold_crc32c((uint32_t)f, p, n);
+    return f ^ ((uint64_t)c << 32u);
 }
 
 static void exe_identity(char *out_name, size_t name_cap, uint64_t *out_fp) {

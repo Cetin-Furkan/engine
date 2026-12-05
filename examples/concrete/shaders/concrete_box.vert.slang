@@ -27,14 +27,14 @@ struct VsOut {
 VsOut main(uint vid : SV_VertexID) {
     BoxVert v = ((BoxVert *)pc.verts_bda)[vid];
     float3 rel = v.pos - pc.cam_pos.xyz;
-    float  vz  = max(dot(rel, pc.cam_fwd.xyz), pc.cam_fwd.w * 0.5);
+    float  vz  = dot(rel, pc.cam_fwd.xyz);
     float  vx  = dot(rel, pc.cam_right.xyz);
     float  vy  = dot(rel, pc.cam_up.xyz);
     float  tan_h = pc.cam_right.w;
     float  asp   = pc.cam_up.w;
 
     VsOut o;
-    o.pos     = float4(vx / (vz * tan_h * asp), -vy / (vz * tan_h), pc.cam_fwd.w / vz, 1.0);
+    o.pos     = float4(vx / (tan_h * asp), -vy / tan_h, pc.cam_fwd.w, vz);
     o.world_p = v.pos;
     o.nrm     = v.nrm;
     o.rgba    = v.rgba;

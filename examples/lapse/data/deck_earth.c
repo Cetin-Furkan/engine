@@ -95,7 +95,7 @@ const LapseCard g_lapse_earth_cards[] = {
     },
     {
         .id = 206u, .act = ACT_EARTH, .speaker = CHAR_SENATOR,
-        .priority = 85u, .req_flags = LFLAG_VANCE_PANIC, .forbid_flags = LFLAG_BURNED_BOX, .min_turn = 13u,
+        .priority = 85u, .req_flags = LFLAG_CLUE_WAR | LFLAG_VANCE_PANIC, .forbid_flags = LFLAG_BURNED_BOX, .min_turn = 13u,
         .prompt = "Councilor Vance bursts onto your radio, sweating visibly! 'Did you just ping a Year-0 Black Box?! Burn it NOW! If Mars finds out Great Sage Vander voted YES on the war, our holiday weekend is cancelled!'",
         .left = {
             .label = "Refuse! People deserve truth!",

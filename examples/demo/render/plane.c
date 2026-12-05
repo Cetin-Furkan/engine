@@ -46,7 +46,8 @@ static_assert(sizeof(PlanePush) == 88u, "plane push");
 
 static VulkanContext   *s_vk = nullptr;
 static VkPipelineLayout s_layout = VK_NULL_HANDLE;
-static VulkanGfxLive    s_gfx;
+static VulkanGfxLive    s_gfx_lit[3][2];  // [tier 0..2][has_lights 0..1]
+static VulkanGfxLive    s_gfx_debug[3];   // [tier 0..2]
 static bool             s_logged = false;
 
 static void plane_fail(const char *what, VkResult res) {
@@ -54,7 +55,11 @@ static void plane_fail(const char *what, VkResult res) {
 }
 
 void plane_shutdown(VulkanContext *vk) {
-    vulkan_gfx_disarm(vk, &s_gfx);
+    for (uint32_t t = 0u; t < 3u; ++t) {
+        vulkan_gfx_disarm(vk, &s_gfx_lit[t][0]);
+        vulkan_gfx_disarm(vk, &s_gfx_lit[t][1]);
+        vulkan_gfx_disarm(vk, &s_gfx_debug[t]);
+    }
     s_vk = nullptr;
     if (vk == nullptr || vk->device == VK_NULL_HANDLE) {
         s_layout = VK_NULL_HANDLE;
@@ -130,7 +135,31 @@ static bool plane_ensure_ready(void) {
         .depth_compare = VK_COMPARE_OP_ALWAYS,
         .blend         = VK_FALSE,
     };
-    vulkan_gfx_arm(&s_gfx, &gfx, pass_hdr_format(), nullptr);
+    static const VkSpecializationMapEntry k_plane_spec_maps[3] = {
+        { .constantID = 0u, .offset = 0u, .size = sizeof(uint32_t) },
+        { .constantID = 1u, .offset = 4u, .size = sizeof(uint32_t) },
+        { .constantID = 2u, .offset = 8u, .size = sizeof(uint32_t) },
+    };
+    for (uint32_t t = 0u; t < 3u; ++t) {
+        for (uint32_t hl = 0u; hl < 2u; ++hl) {
+            const uint32_t vals[3] = { t, 0u, hl };
+            const VkSpecializationInfo spec = {
+                .mapEntryCount = 3u,
+                .pMapEntries   = k_plane_spec_maps,
+                .dataSize      = sizeof vals,
+                .pData         = vals,
+            };
+            vulkan_gfx_arm(&s_gfx_lit[t][hl], &gfx, pass_hdr_format(), &spec);
+        }
+        const uint32_t dvals[3] = { t, 1u, 1u };
+        const VkSpecializationInfo dspec = {
+            .mapEntryCount = 3u,
+            .pMapEntries   = k_plane_spec_maps,
+            .dataSize      = sizeof dvals,
+            .pData         = dvals,
+        };
+        vulkan_gfx_arm(&s_gfx_debug[t], &gfx, pass_hdr_format(), &dspec);
+    }
     if (!s_logged) {
         printf("[Plane] Screen-space metric grid behind the scene (live 10^k subdivisions).\n");
         fflush(stdout);
@@ -143,7 +172,12 @@ void plane_draw(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
     if (cmd == VK_NULL_HANDLE || width == 0 || height == 0 || !plane_ensure_ready()) {
         return;
     }
-    if (!vulkan_gfx_bind(s_vk, cmd, &s_gfx)) {
+    uint32_t tier = (uint32_t)lighting_get_tier();
+    if (tier > 2u) tier = 2u;
+    const bool     dbg  = (lighting_debug_view() != LIGHTING_DEBUG_LIT);
+    const uint32_t hl   = lighting_active_light_count() > 0u ? 1u : 0u;
+    VulkanGfxLive *pipe = dbg ? &s_gfx_debug[tier] : &s_gfx_lit[tier][hl];
+    if (!vulkan_gfx_bind(s_vk, cmd, pipe)) {
         return;
     }
     // In 3D/Hybrid mode, plane runs AFTER opaque 3D meshes at z=0.0 (Reverse-Z clear value)

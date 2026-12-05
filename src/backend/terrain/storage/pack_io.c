@@ -913,11 +913,12 @@ int backend_terrain_read_epack_v2(const char           *epack_path,
     }
 
     size_t table_bytes = (size_t)cnt * sizeof(EpackDiskNode);
-    EpackDiskNode *nodes = (EpackDiskNode *)calloc((size_t)cnt, sizeof(EpackDiskNode));
+    EpackDiskNode *nodes = (EpackDiskNode *)aligned_alloc(alignof(EpackDiskNode), table_bytes);
     if (nodes == nullptr) {
         close(fd);
         return -1;
     }
+    memset(nodes, 0, table_bytes);
     if (pread_exact(fd, nodes, table_bytes, (off_t)meta->disk_table_offset) != 0) {
         free(nodes);
         close(fd);

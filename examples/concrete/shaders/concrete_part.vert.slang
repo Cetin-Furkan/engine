@@ -81,12 +81,8 @@ VsOut main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     float tan_h = pc.cam_right.w;
     float asp   = pc.cam_up.w;
 
-    float ndc_x =  vx / (vz * tan_h * asp);
-    float ndc_y = -vy / (vz * tan_h); // Vulkan NDC +Y down
-    // Reverse-Z infinite far plane: z_ndc = near / vz
-    float ndc_z = pc.cam_fwd.w / vz;
-
-    o.pos         = float4(ndc_x, ndc_y, ndc_z, 1.0);
+    // True projective Reverse-Z clip-space (w = vz) for hardware near-clipping & perspective-correct varyings
+    o.pos         = float4(vx / (tan_h * asp), -vy / tan_h, pc.cam_fwd.w, vz);
     o.local_uv    = q * 1.18;
     o.world_ctr   = p.pos;
     o.radius      = p.radius;

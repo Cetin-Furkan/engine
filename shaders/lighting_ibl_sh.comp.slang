@@ -14,8 +14,8 @@ struct IblShPush {
 };
 [[vk::push_constant]] IblShPush pc;
 
-// Up to 16 subgroups per 256-thread workgroup (covers subgroup size 16, 32, and 64)
-groupshared float3 s_sh[16][9];
+// Up to 32 subgroups per 256-thread workgroup (covers Intel Iris Xe SIMD8, Wave16, Wave32, and Wave64!)
+groupshared float3 s_sh[32][9];
 groupshared uint   s_sg_count;
 
 [shader("compute")]
@@ -75,7 +75,7 @@ void main(uint3 gtid : SV_GroupThreadID) {
     if (WaveIsFirstLane()) {
         uint slot = 0u;
         InterlockedAdd(s_sg_count, 1u, slot);
-        if (slot < 16u) {
+        if (slot < 32u) {
             [unroll]
             for (uint b = 0u; b < 9u; ++b) {
                 s_sh[slot][b] = sg_sum[b];
@@ -84,9 +84,9 @@ void main(uint3 gtid : SV_GroupThreadID) {
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // Thread 0 completes the <= 16-subgroup reduction & applies Ramamoorthi-Hanrahan A_l / pi factors
+    // Thread 0 completes the <= 32-subgroup reduction & applies Ramamoorthi-Hanrahan A_l / pi factors
     if (lidx == 0u) {
-        uint sg_n = min(s_sg_count, 16u);
+        uint sg_n = min(s_sg_count, 32u);
         // Normalized cosine-lobe irradiance weights (A_0/pi = 1.0, A_1/pi = 2/3, A_2/pi = 1/4)
         static const float k_cos_w[9] = {
             1.0,

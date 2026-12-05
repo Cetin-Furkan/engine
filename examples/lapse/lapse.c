@@ -31,6 +31,13 @@ static int lapse_configure(int argc, char **argv) {
             else if (strcmp(v, "swipe") == 0)  s_demo_scene = 2;
             else if (strcmp(v, "earth") == 0)  s_demo_scene = 3;
             else if (strcmp(v, "ending") == 0) s_demo_scene = 4;
+            else {
+                fprintf(stderr, "lapse: unknown --scene='%s'\n", v);
+                return -1;
+            }
+        } else {
+            fprintf(stderr, "lapse: unknown option '%s'\n", argv[i]);
+            return -1;
         }
     }
     return 0;
@@ -56,7 +63,7 @@ static void apply_demo_preset(void) {
         s_game.bg_earth_t = 1.0f;
         s_game.turn       = 14u;
         s_game.mars_year  = 420.1f;
-        s_game.flags      = LFLAG_INTRO_DONE | LFLAG_LAUNCHED | LFLAG_MET_AEGIS |
+        s_game.flags      = LFLAG_INTRO_DONE | LFLAG_LAUNCHED |
                             LFLAG_SAW_PODS | LFLAG_CLUE_WAR | LFLAG_CLUE_ESCAPE;
         s_game.pillars[PILLAR_BIO]  = 64; s_game.disp_pillars[PILLAR_BIO]  = 64.0f;
         s_game.pillars[PILLAR_CREW] = 72; s_game.disp_pillars[PILLAR_CREW] = 72.0f;
@@ -131,8 +138,9 @@ static bool lapse_advance(uint32_t time_ms, const FrameStep *step) {
 }
 
 static bool lapse_busy(void) {
-    // Keep 60 FPS live dust motes, portrait blinks, heartbeat waves & smooth springs
-    return true;
+    // True idle quiescence: disarm the 8ms simulation timer once springs, particles,
+    // pillar fills, backdrop blends, and toast banners have fully settled.
+    return lapse_sim_is_busy(&s_game);
 }
 
 static bool lapse_hover(float origin_x, float origin_y) {
@@ -165,9 +173,18 @@ static bool lapse_click(float origin_x, float origin_y) {
     LapseLayout lay = lapse_layout_compute(s_fb_w, s_fb_h);
 
     if (s_game.screen == SCR_TITLE || s_game.screen == SCR_ENDING) {
-        // Clicking anywhere on the CTA button (or card) starts / restarts immediately!
-        if (lapse_rect_contains(lay.btn_action, px, py) || s_game.screen == SCR_TITLE) {
+        // Clicking anywhere on the CTA button or card starts / restarts immediately!
+        LapseRect card_rect = {
+            .x = lay.card_cx - lay.card_hw,
+            .y = lay.card_cy - lay.card_hh,
+            .w = lay.card_hw * 2.0f,
+            .h = lay.card_hh * 2.0f,
+        };
+        if (lapse_rect_contains(lay.btn_action, px, py) ||
+            lapse_rect_contains(card_rect, px, py) ||
+            s_game.screen == SCR_TITLE) {
             lapse_sim_start_run(&s_game);
+            s_game.drag_suppressed = true;
             return true;
         }
         return false;
@@ -176,10 +193,12 @@ static bool lapse_click(float origin_x, float origin_y) {
     if (s_game.screen == SCR_PLAYING) {
         if (lapse_rect_contains(lay.btn_left, px, py)) {
             lapse_sim_commit_choice(&s_game, false);
+            s_game.drag_suppressed = true;
             return true;
         }
         if (lapse_rect_contains(lay.btn_right, px, py)) {
             lapse_sim_commit_choice(&s_game, true);
+            s_game.drag_suppressed = true;
             return true;
         }
     }
@@ -187,27 +206,27 @@ static bool lapse_click(float origin_x, float origin_y) {
 }
 
 static bool lapse_drag(float dx, float dy, uint32_t buttons) {
-    if (s_game.screen != SCR_PLAYING || (buttons & ENG_BUTTON_LEFT) == 0u) {
+    if (s_game.screen != SCR_PLAYING || (buttons & ENG_BUTTON_LEFT) == 0u ||
+        s_game.drag_suppressed) {
         return false;
     }
     if (!s_game.dragging) {
         s_game.dragging        = true;
         s_game.drag_x          = s_game.card_x;
         s_game.drag_y          = s_game.card_y;
+        s_game.drag_vx         = 0.0f;
         s_game.key_preview_dir = 0;
     }
     // +dx right, +dy down on Wayland -> card_y is +up
     s_game.drag_x += dx;
     s_game.drag_y -= dy;
+    s_game.drag_vx = s_game.drag_vx * 0.5f + (dx * 125.0f) * 0.5f;
     return true;
 }
 
 static bool lapse_key(uint32_t key, EngineKeyContext *ctx) {
     if (key == KEY_ESC || key == KEY_Q) {
-        if (ctx != nullptr) {
-            if (ctx->why  != nullptr) *ctx->why  = "quit key";
-            if (ctx->stop != nullptr) *ctx->stop = true;
-        }
+        engine_request_quit(ctx, "quit key");
         return false;
     }
     if (s_game.screen == SCR_TITLE || s_game.screen == SCR_ENDING) {

@@ -4,34 +4,35 @@
 //   - Turquin (2019) / Fdez-Aguera (2019): Exact multi-scattering microfacet energy compensation
 //     using the already-bound split-sum GGX BRDF integration LUT (zero extra texture memory!).
 
+// Precompute per-fragment Hoffman F82 conductor dip coefficient once outside light loops
+float3 brdf_f82_prepare_coeff(float3 f0, float metallic) {
+    if (metallic <= 1.0e-3) {
+        return float3(0.0);
+    }
+    static const float k_cos_bar_om5 = 0.462664366;
+    static const float k_inv_denom   = 17.65138457; // 1.0 / ((1/7) * (6/7)^6)
+    float3 f82_metal = clamp(f0 * 0.72 + float3(0.28), float3(0.0), float3(1.0));
+    float3 f82_tint  = lerp(float3(1.0), f82_metal, saturate(metallic));
+    float3 f_bar     = f0 + (float3(1.0) - f0) * k_cos_bar_om5;
+    return (f_bar - f_bar * f82_tint) * k_inv_denom;
+}
+
+// Branchless exact OpenPBR F82-Tint Fresnel using precomputed f82_coeff (1 FMA over Schlick!)
+float3 brdf_fresnel_f82_fast(float cos_theta, float3 f0, float3 f82_coeff) {
+    float  u   = saturate(cos_theta);
+    float  om  = 1.0 - u;
+    float  om2 = om * om;
+    float  om5 = om2 * om2 * om;
+    float3 f_s = f0 + (float3(1.0) - f0) * om5;
+    return saturate(f_s - f82_coeff * (u * om5 * om));
+}
+
 // OpenPBR F82-Tint Fresnel:
 //   - For dielectrics (metallic == 0), reduces identically to exact Schlick Fresnel.
 //   - For conductors (metallic > 0), reproduces the physical ~82-degree metallic grazing dip
 //     seen on real gold, copper, aluminum, and steel before rising to 1.0 at 90 degrees.
 float3 brdf_fresnel_f82(float cos_theta, float3 f0, float metallic) {
-    float  u  = clamp(cos_theta, 0.0, 1.0);
-    float  om = 1.0 - u;
-    float  om2 = om * om;
-    float  om5 = om2 * om2 * om;
-    float3 f_schlick = f0 + (float3(1.0) - f0) * om5;
-
-    if (metallic <= 1.0e-3) {
-        return f_schlick;
-    }
-
-    // Physically calibrated metallic F82 edge tint derived from base conductor reflectance f0
-    // (preserves chromatic saturation near grazing while introducing realistic conductor dip)
-    float3 f82_metal = clamp(f0 * 0.72 + float3(0.28), float3(0.0), float3(1.0));
-    float3 f82_tint  = lerp(float3(1.0), f82_metal, clamp(metallic, 0.0, 1.0));
-
-    // Exact Hoffman F82 basis evaluated at cos_bar = 1/7 (~81.8 deg):
-    //   a = (6/7)^5 = 0.462664366,  b = (1/7)*(6/7)^6 = 0.0566527795
-    static const float k_cos_bar_om5 = 0.462664366;
-    static const float k_inv_denom   = 17.65138457; // 1.0 / ((1/7) * (6/7)^6)
-    float3 f_bar = f0 + (float3(1.0) - f0) * k_cos_bar_om5;
-    float3 f82   = f_bar * f82_tint;
-    float3 corr  = (f_bar - f82) * (u * om5 * om * k_inv_denom);
-    return clamp(f_schlick - corr, float3(0.0), float3(1.0));
+    return brdf_fresnel_f82_fast(cos_theta, f0, brdf_f82_prepare_coeff(f0, metallic));
 }
 
 // Exact Turquin (2019) direct-light Multi-Scatter GGX energy compensation factor from split-sum BRDF LUT.

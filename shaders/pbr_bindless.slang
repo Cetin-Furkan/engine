@@ -95,6 +95,20 @@ float4 pbr_sample_tex_grad(uint tex_id, uint samp_id, float2 uv, float2 dux, flo
         g_bindless_samp[NonUniformResourceIndex(s)], uv, dux, duy);
 }
 
+#ifdef PBR_BINDLESS_SUBGROUP_UNIFORM
+// Dynamically-uniform bindless sample (caller MUST guarantee all active subgroup lanes share tex_id & samp_id,
+// e.g. inside a WaveReadLaneFirst(pbr_mat_id) dispatch loop). Eliminates per-tap ANV waterfall loops!
+float4 pbr_sample_tex_grad_u(uint tex_id, uint samp_id, float2 uv, float2 dux, float2 duy) {
+    uint t = WaveReadLaneFirst(min(tex_id, 1023u));
+    uint s = WaveReadLaneFirst(min(samp_id, 17u));
+    return g_bindless_tex[t].SampleGrad(g_bindless_samp[s], uv, dux, duy);
+}
+#else
+float4 pbr_sample_tex_grad_u(uint tex_id, uint samp_id, float2 uv, float2 dux, float2 duy) {
+    return pbr_sample_tex_grad(tex_id, samp_id, uv, dux, duy);
+}
+#endif
+
 bool pbr_build_tbn(
     float3     view_nrm,
     float3     view_tan,
@@ -119,7 +133,9 @@ bool pbr_build_tbn(
         }
     }
 
-    // Cotangent-frame fallback when mesh lacks explicit vertex tangents
+    // Cotangent-frame fallback when mesh lacks explicit vertex tangents.
+    // Vulkan screen-Y points downward (dp_dy points toward -view_y), so det(dp_dx, dp_dy, N)
+    // = dot(dp_dx, dp2perp) is negative on front-facing surfaces; restore exact +U/+V sign!
     float3 dp2perp = cross(dp_dy, out_N);
     float3 dp1perp = cross(out_N, dp_dx);
     float3 T = dp2perp * duv_dx.x + dp1perp * duv_dy.x;
@@ -130,10 +146,25 @@ bool pbr_build_tbn(
         out_B = float3(0.0, 1.0, 0.0);
         return false;
     }
-    float s = rsqrt(invmax);
+    float hand = (dot(dp_dx, dp2perp) < 0.0) ? -1.0 : 1.0;
+    float s    = rsqrt(invmax) * hand;
     out_T = T * s;
     out_B = B * s;
     return true;
+}
+
+float3 pbr_perturb_normal_tbn(
+    float3 N,
+    float3 T,
+    float3 B,
+    float2 ts_rg,
+    float  normal_scale)
+{
+    // glTF 2.0 spec: reconstruct unit tangent-space Z BEFORE scaling XY by normal_scale.
+    float2 xy_raw = ts_rg * 2.0 - float2(1.0);
+    float  z_raw  = sqrt(max(1.0 - dot(xy_raw, xy_raw), 0.0));
+    float3 ts_n   = normalize(float3(xy_raw * normal_scale, z_raw));
+    return normalize(T * ts_n.x + B * ts_n.y + N * ts_n.z);
 }
 
 float3 pbr_perturb_normal(
@@ -152,7 +183,5 @@ float3 pbr_perturb_normal(
     if (!pbr_build_tbn(view_nrm, view_tan, bitan_sign, has_tan, dp_dx, dp_dy, duv_dx, duv_dy, N, T, B)) {
         return N;
     }
-    float2 xy = (ts_rg * 2.0 - float2(1.0)) * normal_scale;
-    float  z  = sqrt(max(1.0 - dot(xy, xy), 0.0));
-    return normalize(T * xy.x + B * xy.y + N * z);
+    return pbr_perturb_normal_tbn(N, T, B, ts_rg, normal_scale);
 }

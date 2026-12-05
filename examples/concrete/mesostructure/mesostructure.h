@@ -22,8 +22,10 @@ typedef struct ConcreteGravelStone {
 typedef struct ConcreteMesostructure {
     ConcreteParticleGpu *particles;
     ConcreteFieldGpu    *fields;
-    ConcreteBondGpu     *bonds;         // [particle_count * CONCRETE_MAX_NEIGHBORS]
+    ConcreteBondGpu     *bonds;         // [particle_count * CONCRETE_MAX_NEIGHBORS] when quant_bonds == false
+    ConcreteBondMlaGpu  *bonds_mla;     // [particle_count * CONCRETE_MLA_NEIGHBORS] when quant_bonds == true
     uint32_t            *gravel_bot_mask; // 1 for mortar points directly beneath gravel bottoms (sensor probe!)
+    uint32_t             grid_n;
     uint32_t             particle_count;
     uint32_t             total_bonds;
     uint32_t             top_count;
@@ -36,6 +38,7 @@ typedef struct ConcreteMesostructure {
     float                sand_frac;
     float                cement_frac;
     uint32_t             itz_bond_count;
+    bool                 quant_bonds;
 } ConcreteMesostructure;
 
 void concrete_gravel_generate(uint32_t seed, float domain_size_m,
@@ -45,6 +48,9 @@ bool concrete_gravel_contains(const ConcreteGravelStone *stone, const float p[3]
 
 [[nodiscard]] int concrete_meso_build(uint32_t seed, const ConcreteMatGpu mats[PHASE_COUNT],
                                       ConcreteMesostructure *out);
+[[nodiscard]] int concrete_meso_build_ex(uint32_t seed, uint32_t grid_n, bool quant_bonds,
+                                         const ConcreteMatGpu mats[PHASE_COUNT],
+                                         ConcreteMesostructure *out);
 void              concrete_meso_free(ConcreteMesostructure *m);
 
 #endif /* CONCRETE_MESOSTRUCTURE_H */

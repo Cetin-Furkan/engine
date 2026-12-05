@@ -74,8 +74,9 @@ typedef enum LightingLightKind : uint32_t {
 } LightingLightKind;
 
 enum : uint32_t {
-    K_LIGHTING_LIGHT_ENABLED  = 1u << 0,
-    K_LIGHTING_LIGHT_SPECULAR = 1u << 1,
+    K_LIGHTING_LIGHT_ENABLED      = 1u << 0,
+    K_LIGHTING_LIGHT_SPECULAR     = 1u << 1,
+    K_LIGHTING_LIGHT_PREPROCESSED = 1u << 2,
 };
 
 // 64-byte cache-line-aligned analytic Point / Spot / Directional light for Tiled Multi-Light PBR.
@@ -119,7 +120,13 @@ typedef struct LightingExtBlock {
     uint32_t          gi_tile_max;        // Max 8x8 GI/SSR tiles (tile_w * tile_h)
     uint64_t          gi_tiles_bda;       // BDA of LightingTileMeta + active GI/SSR tile lists in gi_slab
     float             ssr_rgh_thresh;     // Roughness cutoff for SSR active-tile compaction
-    uint32_t          pad[17];
+    float             fog_density;        // Analytic exponential height fog density (0 = off)
+    float             fog_height_falloff; // Height decay rate per world unit above fog_base_z
+    float             fog_base_z;         // World Z base height of exponential fog
+    float             fog_sun_scatter;    // Forward Mie volumetric sun-glow scattering strength
+    float             fog_color[3];       // Linear RGB aerial in-scatter tint (0 => auto sky horizon)
+    float             fog_max_opacity;    // Maximum aerial fog opacity [0..1]
+    uint32_t          pad[9];
 } LightingExtBlock;
 
 static_assert(sizeof(LightingExtBlock) == 512u, "LightingExtBlock must be 512 bytes");
@@ -439,12 +446,16 @@ void lighting_set_scene_geom(uint64_t meshlets_bda,
                              const float (*inst_bounds)[4]);
 void lighting_submit_proxy(const LightingProxy *proxy);
 void lighting_submit_light(const LightingLightGpu *light);
+uint32_t lighting_active_light_count(void);
+void lighting_set_has_lit_translucent(bool has_lit_blend);
 
 // Live Physical Atmospheric Sky + IBL Sun Controls
 void lighting_set_sun_angles(float elev_rad, float azim_rad);
 void lighting_get_sun_angles(float *out_elev_rad, float *out_azim_rad);
 void lighting_adjust_sun_angles(float d_elev_deg, float d_azim_deg);
 void lighting_cycle_sky_preset(void);
+void lighting_set_atmosphere_fog(float density, float height_falloff, float base_z,
+                                 float sun_scatter, const float color_rgb[3], float max_opacity);
 
 // Vulkan 1.4 4-Cascade Shadow Atlas + Octahedral IBL + BRDF LUT + GI + SSR + Raw Depth PCSS (Set 0, bindings 1..6)
 [[nodiscard]] VkDescriptorSetLayout lighting_shadow_set_layout(void);
@@ -468,6 +479,7 @@ void lighting_capture_prev_hdr(struct RgGraph *g, uint32_t hdr_res, VkImageView 
                                uint32_t width, uint32_t height, bool hdr_active);
 
 bool lighting_toggle_gi(void);
+void lighting_set_gi_enabled(bool enabled);
 void lighting_get_stats(LightingBenchStats *out_stats);
 
 LightingDebugView lighting_debug_view(void);

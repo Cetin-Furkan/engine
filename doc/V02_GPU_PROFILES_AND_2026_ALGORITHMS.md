@@ -1,6 +1,6 @@
 # Engine v0.2 Specification — Adaptive GPU Execution Profiles & 2026 Mathematical Architecture
 
-> **Status**: **Complete** (`v0.1.0` -> `v0.2.0` — All Milestones `v0.2-M1` .. `v0.2-M5` Implemented & Benchmarked)  
+> **Status**: **Complete & Extended in `v0.4.0`** (`v0.1.0` -> `v0.4.0` — All Milestones `v0.2-M1` .. `v0.2-M5` + `v0.4.0` Hardware-Aware `hw/{generic,iris_xe}` Gold Functions, Tier 3 Cinema Atmosphere, Pure-`io_uring` Server Control & Standalone Showcases Implemented & Benchmarked)  
 > **Scope**: Hardware-specialized execution across **UMA Integrated GPUs (2020+)**, **Direct Discrete GPUs**, and **Muxless Hybrid (`dGPU -> iGPU`)** systems, paired with **2025–2026 real-time graphics and simulation mathematics**.  
 > **Related Docs**: [README.md](../README.md) · [BENCHMARK_V01_VS_V02_M1.md](BENCHMARK_V01_VS_V02_M1.md) · [BENCHMARK_V02_M2.md](BENCHMARK_V02_M2.md) · [BENCHMARK_V02_M3.md](BENCHMARK_V02_M3.md) · [BENCHMARK_V02_M4.md](BENCHMARK_V02_M4.md) · [BENCHMARK_V02_M5.md](BENCHMARK_V02_M5.md) · [PLATFORM_AND_RENDER_INTERNALS.md](PLATFORM_AND_RENDER_INTERNALS.md) · [WORKFLOW_CONTROLS_AND_EXTENSIBILITY.md](WORKFLOW_CONTROLS_AND_EXTENSIBILITY.md) · [ARCHITECTURE_COMPARISON.md](ARCHITECTURE_COMPARISON.md) · [TERRAIN_BACKEND_ARCHITECTURE.md](../TERRAIN_BACKEND_ARCHITECTURE.md)
 

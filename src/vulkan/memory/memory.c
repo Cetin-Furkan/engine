@@ -61,11 +61,12 @@ VulkanResult vulkan_find_memory_type(
                 rank = 1;
             }
         } else if ((required_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0) {
+            // Prefer LLC-cached UMA/ReBAR first, then cached system RAM over uncached PCIe BAR.
             if (device_local && host_cached) {
                 rank = 4;
-            } else if (device_local) {
-                rank = 3;
             } else if (host_cached) {
+                rank = 3;
+            } else if (device_local) {
                 rank = 2;
             }
         }

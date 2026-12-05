@@ -148,6 +148,9 @@ static bool solid_busy(const WorldObj *o) {
     if (s == nullptr) {
         return false;
     }
+    if (ecs_get_parent(world_ecs(), o->entity) != ECS_NULL_ENTITY) {
+        return fabsf(s->squash - s->shown_squash) > 1.0e-3f;
+    }
     return s->awake || fabsf(s->squash - s->shown_squash) > 1.0e-3f;
 }
 
@@ -155,8 +158,12 @@ static bool solid_simulate(WorldObj *o, uint32_t time_ms, uint32_t sim_dt_ms, ui
     if (heat_dt != nullptr) {
         *heat_dt = 0u;
     }
-    const SolidData *s = o->data;
+    SolidData *s = o->data;
     if (s == nullptr) {
+        return false;
+    }
+    if (ecs_get_parent(world_ecs(), o->entity) != ECS_NULL_ENTITY) {
+        s->awake = false;
         return false;
     }
     world_step_motion(time_ms, sim_dt_ms);
@@ -450,9 +457,14 @@ bool solid_kind_apply_motion(const MotionBody *bodies, WorldObj *const *objs, ui
         if (dt_s > 0.0f && (s->awake || fabsf(s->squash) > 1.0e-3f || fabsf(s->squash_vel) > 1.0e-2f)) {
             float omega = 18.0f + 16.0f * (1.0f - s->restitution);
             float damp = 4.2f + 4.5f * (1.0f - s->restitution);
-            float acc = -(omega * omega) * s->squash - damp * s->squash_vel;
-            s->squash_vel += acc * dt_s;
-            s->squash += s->squash_vel * dt_s;
+            float rem = dt_s > 0.064f ? 0.064f : dt_s;
+            while (rem > 1.0e-6f) {
+                float h = rem > 0.008f ? 0.008f : rem;
+                float acc = -(omega * omega) * s->squash - damp * s->squash_vel;
+                s->squash_vel += acc * h;
+                s->squash += s->squash_vel * h;
+                rem -= h;
+            }
             if (s->squash < -0.45f) {
                 s->squash = -0.45f;
                 s->squash_vel = 0.0f;

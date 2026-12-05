@@ -95,3 +95,11 @@ const char *concrete_vis_mode_name(ConcreteVisMode mode) {
         default:                return "1: Acoustic Pressure Wave (MPa)";
     }
 }
+
+const char *concrete_solver_name(ConcreteSolverMode solver) {
+    switch (solver) {
+        case CONCRETE_SOLVER_MLA_QUANT:  return "mla_quant";
+        case CONCRETE_SOLVER_ENGRAM_NSA: return "engram_nsa";
+        default:                         return "exact";
+    }
+}

@@ -1,4 +1,5 @@
 #include "system/internal.h"
+#include "gold/gold_cpu.h"
 #include "util/fmt.h"
 #include <string.h>
 #include <sys/utsname.h>
@@ -79,7 +80,11 @@ int system_init(void) {
     fmt_str(&fb, s_sys_caps.mem.has_madv_populate ? "yes" : "no");
     fmt_str(&fb, " | TimerSlack: ");
     fmt_u64(&fb, s_sys_caps.mem.timerslack_ns);
-    fmt_str(&fb, "ns\n");
+    fmt_str(&fb, "ns\n[Gold HW] Profile: ");
+    fmt_str(&fb, gold_profile_name());
+    fmt_str(&fb, " (");
+    fmt_str(&fb, gold_profile_desc());
+    fmt_str(&fb, ")\n");
     fmt_flush_stdout(&fb);
 
     s_sys_caps.is_initialized = true;

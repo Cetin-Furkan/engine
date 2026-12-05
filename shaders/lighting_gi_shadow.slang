@@ -306,7 +306,7 @@ float lighting_sample_pcf5_quad(
     float2 rx = float2(c, -s) * filter_r;
     float2 ry = float2(s,  c) * filter_r;
     float vis = 0.0;
-    [unroll]
+    [loop]
     for (int i = 0; i < 5; ++i) {
         float2 p   = k_vogel5[i];
         float2 off = float2(dot(rx, p), dot(ry, p));
@@ -329,7 +329,7 @@ float lighting_sample_pcf_quad(
     float2 rx = float2(c, -s) * filter_r;
     float2 ry = float2(s,  c) * filter_r;
     float vis = 0.0;
-    [unroll]
+    [loop]
     for (int i = 0; i < 9; ++i) {
         float2 p   = k_vogel9[i];
         float2 off = float2(dot(rx, p), dot(ry, p));
@@ -367,57 +367,68 @@ float lighting_sample_shadow_csm_bda(
 
     LightingExtBlock *ext = (LightingExtBlock *)(env_bda + k_lighting_ext_offset);
     if (ext->ext_magic == k_lighting_ext_magic && ext->csm_count > 0u) {
-        uint cnt = min(ext->csm_count, 4u);
+        uint   cnt    = min(ext->csm_count, 4u);
+        uint   c_sel  = cnt;
+        float3 suv    = float3(0.0);
+        float4 uvb    = float4(0.0);
+        float  edge_d = 0.0;
         for (uint c = 0u; c < cnt; ++c) {
             float  b      = ext->csm_bias[c];
             float3 biased = world_pos + world_nrm * (b * (1.55 - 0.85 * ndl));
             float4 wp     = float4(biased, 1.0);
             uint   r0     = c * 4u;
-            float3 suv    = float3(
+            float3 s_try  = float3(
                 dot(ext->csm_vp[r0 + 0u], wp),
                 dot(ext->csm_vp[r0 + 1u], wp),
                 dot(ext->csm_vp[r0 + 2u], wp));
-            float4 uvb    = ext->csm_uv_bounds[c];
-            float  edge_d = min(min(suv.x - uvb.x, uvb.z - suv.x),
-                                min(suv.y - uvb.y, uvb.w - suv.y));
-            if (edge_d > 0.0 && suv.z > 0.0001 && suv.z < 0.9999) {
-                out_cascade_idx = c;
-                float inv_sr     = sb->inv_shadow_res;
-                bool  use_hi_pcf = (c == 0u && inv_sr < 0.0004);
-                float vis0 = use_hi_pcf
-                    ? lighting_sample_pcf_quad(shadow_map, suv, uvb, filter_r, phi0)
-                    : lighting_sample_pcf5_quad(shadow_map, suv, uvb, filter_r, phi0);
-                float q_span = max(uvb.z - uvb.x, 0.01);
-                float blend_band = q_span * clamp(ext->csm_blend_frac, 0.04, 0.25);
-
-                if (edge_d < blend_band) {
-                    if (c + 1u < cnt) {
-                        uint   c1      = c + 1u;
-                        float  b1      = ext->csm_bias[c1];
-                        float3 biased1 = world_pos + world_nrm * (b1 * (1.55 - 0.85 * ndl));
-                        float4 wp1     = float4(biased1, 1.0);
-                        uint   r1      = c1 * 4u;
-                        float3 suv1    = float3(
-                            dot(ext->csm_vp[r1 + 0u], wp1),
-                            dot(ext->csm_vp[r1 + 1u], wp1),
-                            dot(ext->csm_vp[r1 + 2u], wp1));
-                        float4 uvb1    = ext->csm_uv_bounds[c1];
-                        if (suv1.x > uvb1.x && suv1.x < uvb1.z && suv1.y > uvb1.y && suv1.y < uvb1.w &&
-                            suv1.z > 0.0001 && suv1.z < 0.9999) {
-                            float vis1 = lighting_sample_pcf5_quad(shadow_map, suv1, uvb1, filter_r, phi0);
-                            float t_bl = smoothstep(0.0, blend_band, edge_d);
-                            return lerp(vis1, vis0, t_bl);
-                        }
-                    } else {
-                        float border_fade = smoothstep(0.0, blend_band, edge_d);
-                        return lerp(1.0, vis0, border_fade);
-                    }
-                }
-                return vis0;
+            float4 b_try  = ext->csm_uv_bounds[c];
+            float  e_try  = min(min(s_try.x - b_try.x, b_try.z - s_try.x),
+                                min(s_try.y - b_try.y, b_try.w - s_try.y));
+            if (e_try > 0.0 && s_try.z > 0.0001 && s_try.z < 0.9999) {
+                c_sel  = c;
+                suv    = s_try;
+                uvb    = b_try;
+                edge_d = e_try;
+                break;
             }
         }
-        out_cascade_idx = cnt - 1u;
-        return 1.0;
+        if (c_sel >= cnt) {
+            out_cascade_idx = cnt - 1u;
+            return 1.0;
+        }
+        out_cascade_idx = c_sel;
+        float inv_sr     = sb->inv_shadow_res;
+        bool  use_hi_pcf = (c_sel == 0u && inv_sr < 0.0004);
+        float vis0 = use_hi_pcf
+            ? lighting_sample_pcf_quad(shadow_map, suv, uvb, filter_r, phi0)
+            : lighting_sample_pcf5_quad(shadow_map, suv, uvb, filter_r, phi0);
+        float q_span     = max(uvb.z - uvb.x, 0.01);
+        float blend_band = q_span * clamp(ext->csm_blend_frac, 0.04, 0.25);
+
+        if (edge_d < blend_band) {
+            if (c_sel + 1u < cnt) {
+                uint   c1      = c_sel + 1u;
+                float  b1      = ext->csm_bias[c1];
+                float3 biased1 = world_pos + world_nrm * (b1 * (1.55 - 0.85 * ndl));
+                float4 wp1     = float4(biased1, 1.0);
+                uint   r1      = c1 * 4u;
+                float3 suv1    = float3(
+                    dot(ext->csm_vp[r1 + 0u], wp1),
+                    dot(ext->csm_vp[r1 + 1u], wp1),
+                    dot(ext->csm_vp[r1 + 2u], wp1));
+                float4 uvb1    = ext->csm_uv_bounds[c1];
+                if (suv1.x > uvb1.x && suv1.x < uvb1.z && suv1.y > uvb1.y && suv1.y < uvb1.w &&
+                    suv1.z > 0.0001 && suv1.z < 0.9999) {
+                    float vis1 = lighting_sample_pcf5_quad(shadow_map, suv1, uvb1, filter_r, phi0);
+                    float t_bl = smoothstep(0.0, blend_band, edge_d);
+                    return lerp(vis1, vis0, t_bl);
+                }
+            } else {
+                float border_fade = smoothstep(0.0, blend_band, edge_d);
+                return lerp(1.0, vis0, border_fade);
+            }
+        }
+        return vis0;
     }
 
     // Legacy single-map fallback
@@ -460,75 +471,100 @@ float lighting_sample_shadow_csm_pcss_bda(
         return 0.0;
     }
 
-    float ign      = frac(52.9829189 * frac(dot(sv_pos_xy, float2(0.06711056, 0.00583715))));
-    float phi0     = ign * 6.28318530718;
-    float inv_sr   = sb->inv_shadow_res;
-    float filter_r = inv_sr * 2.20;
+    float ign    = frac(52.9829189 * frac(dot(sv_pos_xy, float2(0.06711056, 0.00583715))));
+    float phi0   = ign * 6.28318530718;
+    float inv_sr = sb->inv_shadow_res;
 
     LightingExtBlock *ext = (LightingExtBlock *)(env_bda + k_lighting_ext_offset);
     if (ext->ext_magic == k_lighting_ext_magic && ext->csm_count > 0u) {
-        uint cnt = min(ext->csm_count, 4u);
+        uint   cnt    = min(ext->csm_count, 4u);
+        uint   c_sel  = cnt;
+        float3 suv    = float3(0.0);
+        float4 uvb    = float4(0.0);
+        float  edge_d = 0.0;
         for (uint c = 0u; c < cnt; ++c) {
             float  b      = ext->csm_bias[c];
             float3 biased = world_pos + world_nrm * (b * (1.55 - 0.85 * ndl));
             float4 wp     = float4(biased, 1.0);
             uint   r0     = c * 4u;
-            float3 suv    = float3(
+            float3 s_try  = float3(
                 dot(ext->csm_vp[r0 + 0u], wp),
                 dot(ext->csm_vp[r0 + 1u], wp),
                 dot(ext->csm_vp[r0 + 2u], wp));
-            float4 uvb    = ext->csm_uv_bounds[c];
-            float  edge_d = min(min(suv.x - uvb.x, uvb.z - suv.x),
-                                min(suv.y - uvb.y, uvb.w - suv.y));
-            if (edge_d > 0.0 && suv.z > 0.0001 && suv.z < 0.9999) {
-                out_cascade_idx = c;
-                float3 row0 = ext->csm_vp[r0 + 0u].xyz;
-                float3 row1 = ext->csm_vp[r0 + 1u].xyz;
-                float3 row2 = ext->csm_vp[r0 + 2u].xyz;
-                float  nr0  = dot(world_nrm, row0) / max(dot(row0, row0), 1.0e-12);
-                float  nr1  = dot(world_nrm, row1) / max(dot(row1, row1), 1.0e-12);
-                float  nr2  = dot(world_nrm, row2) / max(dot(row2, row2), 1.0e-12);
-                float  den  = (nr2 < 0.0) ? min(nr2, -0.22 / max(length(row2), 1.0e-6))
-                                          : max(nr2,  0.22 / max(length(row2), 1.0e-6));
-                float2 dz_duv = float2(-nr0 / den, -nr1 / den);
-
-                float vis0 = (c <= 1u)
-                    ? shadows_eval_pcss_quad(shadow_map, shadow_depth, suv, uvb, dz_duv, inv_sr, phi0, sun_scale, c == 0u, is_cinema)
-                    : lighting_sample_pcf5_quad(shadow_map, suv, uvb, filter_r, phi0);
-
-                float q_span     = max(uvb.z - uvb.x, 0.01);
-                float blend_band = q_span * clamp(ext->csm_blend_frac, 0.04, 0.25);
-                if (edge_d < blend_band) {
-                    if (c + 1u < cnt) {
-                        uint   c1      = c + 1u;
-                        float  b1      = ext->csm_bias[c1];
-                        float3 biased1 = world_pos + world_nrm * (b1 * (1.55 - 0.85 * ndl));
-                        float4 wp1     = float4(biased1, 1.0);
-                        uint   r1      = c1 * 4u;
-                        float3 suv1    = float3(
-                            dot(ext->csm_vp[r1 + 0u], wp1),
-                            dot(ext->csm_vp[r1 + 1u], wp1),
-                            dot(ext->csm_vp[r1 + 2u], wp1));
-                        float4 uvb1    = ext->csm_uv_bounds[c1];
-                        if (suv1.x > uvb1.x && suv1.x < uvb1.z && suv1.y > uvb1.y && suv1.y < uvb1.w &&
-                            suv1.z > 0.0001 && suv1.z < 0.9999) {
-                            float vis1 = lighting_sample_pcf5_quad(shadow_map, suv1, uvb1, filter_r, phi0);
-                            float t_bl = smoothstep(0.0, blend_band, edge_d);
-                            return lerp(vis1, vis0, t_bl);
-                        }
-                    } else {
-                        float border_fade = smoothstep(0.0, blend_band, edge_d);
-                        return lerp(1.0, vis0, border_fade);
-                    }
-                }
-                return vis0;
+            float4 b_try  = ext->csm_uv_bounds[c];
+            float  e_try  = min(min(s_try.x - b_try.x, b_try.z - s_try.x),
+                                min(s_try.y - b_try.y, b_try.w - s_try.y));
+            if (e_try > 0.0 && s_try.z > 0.0001 && s_try.z < 0.9999) {
+                c_sel  = c;
+                suv    = s_try;
+                uvb    = b_try;
+                edge_d = e_try;
+                break;
             }
         }
-        out_cascade_idx = cnt - 1u;
-        return 1.0;
+        if (c_sel >= cnt) {
+            out_cascade_idx = cnt - 1u;
+            return 1.0;
+        }
+        out_cascade_idx = c_sel;
+
+        float q_span = max(uvb.z - uvb.x, 0.01);
+        float vis0;
+        if (c_sel <= 1u) {
+            uint   r0   = c_sel * 4u;
+            float3 row0 = ext->csm_vp[r0 + 0u].xyz;
+            float3 row1 = ext->csm_vp[r0 + 1u].xyz;
+            float3 row2 = ext->csm_vp[r0 + 2u].xyz;
+            float  nr0  = dot(world_nrm, row0) * rcp(max(dot(row0, row0), 1.0e-12));
+            float  nr1  = dot(world_nrm, row1) * rcp(max(dot(row1, row1), 1.0e-12));
+            float  nr2  = dot(world_nrm, row2) * rcp(max(dot(row2, row2), 1.0e-12));
+            float  min_d = 0.22 * rsqrt(max(dot(row2, row2), 1.0e-12));
+            float  den   = (nr2 < 0.0) ? min(nr2, -min_d) : max(nr2, min_d);
+            float  inv_d = -rcp(den);
+            float2 dz_duv = float2(nr0 * inv_d, nr1 * inv_d);
+            vis0 = shadows_eval_pcss_quad(
+                shadow_map, shadow_depth, suv, uvb, dz_duv, inv_sr, phi0, sun_scale, c_sel == 0u, is_cinema);
+        } else {
+            vis0 = lighting_sample_pcf5_quad(shadow_map, suv, uvb, inv_sr * 2.20, phi0);
+        }
+
+        float blend_band = q_span * clamp(ext->csm_blend_frac, 0.04, 0.25);
+        if (edge_d < blend_band) {
+            if (c_sel + 1u < cnt) {
+                uint   c1      = c_sel + 1u;
+                float  b1      = ext->csm_bias[c1];
+                float3 biased1 = world_pos + world_nrm * (b1 * (1.55 - 0.85 * ndl));
+                float4 wp1     = float4(biased1, 1.0);
+                uint   r1      = c1 * 4u;
+                float3 suv1    = float3(
+                    dot(ext->csm_vp[r1 + 0u], wp1),
+                    dot(ext->csm_vp[r1 + 1u], wp1),
+                    dot(ext->csm_vp[r1 + 2u], wp1));
+                float4 uvb1    = ext->csm_uv_bounds[c1];
+                if (suv1.x > uvb1.x && suv1.x < uvb1.z && suv1.y > uvb1.y && suv1.y < uvb1.w &&
+                    suv1.z > 0.0001 && suv1.z < 0.9999) {
+                    float vis1 = lighting_sample_pcf5_quad(shadow_map, suv1, uvb1, inv_sr * 2.20, phi0);
+                    float t_bl = smoothstep(0.0, blend_band, edge_d);
+                    return lerp(vis1, vis0, t_bl);
+                }
+            } else {
+                float border_fade = smoothstep(0.0, blend_band, edge_d);
+                return lerp(1.0, vis0, border_fade);
+            }
+        }
+        return vis0;
     }
 
-    return lighting_sample_shadow_csm_bda(env_bda, shadow_map, world_pos, world_nrm, sv_pos_xy, out_cascade_idx);
+    // Compact 1-tap legacy non-CSM fallback (CSM is always active in Tier 2/3)
+    float3 biased_s = world_pos + world_nrm * (sb->normal_bias * (1.30 - 0.60 * ndl));
+    float4 wp_s     = float4(biased_s, 1.0);
+    float3 suv_s    = float3(dot(sb->light_vp0, wp_s), dot(sb->light_vp1, wp_s), dot(sb->light_vp2, wp_s));
+    float  edge_s   = min(min(suv_s.x, 1.0 - suv_s.x), min(suv_s.y, 1.0 - suv_s.y));
+    if (edge_s <= 0.0 || suv_s.z <= 0.0001 || suv_s.z >= 0.9999) {
+        return 1.0;
+    }
+    float vis_s = shadow_map.SampleCmpLevelZero(suv_s.xy, suv_s.z);
+    return lerp(1.0, vis_s, smoothstep(0.0, 0.04, edge_s));
 }
 
 // Reconstruct world position and evaluate hardware 4-cascade CSM visibility in one shared helper

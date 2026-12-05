@@ -1,4 +1,5 @@
 #include "backend/math/relptr2d.h"
+#include "gold/gold_cpu.h"
 #include <math.h>
 
 // ============================================================================
@@ -34,8 +35,9 @@ uint64_t relptr2d_resolve_addr(uint64_t self_base_addr, RelPtr2D ptr) {
     if (ptr == k_relptr2d_null) {
         return 0ull;
     }
-    int64_t byte_delta = (int64_t)relptr2d_block_delta(ptr) << k_relptr2d_block_shift;
-    return (uint64_t)((int64_t)self_base_addr + byte_delta);
+    int64_t  delta_4k   = (int64_t)relptr2d_block_delta(ptr);
+    uint64_t byte_delta = (uint64_t)delta_4k << k_relptr2d_block_shift;
+    return self_base_addr + byte_delta;
 }
 
 bool relptr2d_verify(RelPtr2D ptr, uint8_t expected_epoch) {
@@ -58,32 +60,19 @@ void relptr2d_grid_xy(RelPtr2D ptr, int16_t *out_dx, int16_t *out_dy, uint8_t *o
     }
 }
 
-static uint16_t part1by1_u8(uint8_t n) {
-    uint16_t v = (uint16_t)n;
-    v = (uint16_t)((v | (v << 4u)) & 0x0F0Fu);
-    v = (uint16_t)((v | (v << 2u)) & 0x3333u);
-    v = (uint16_t)((v | (v << 1u)) & 0x5555u);
-    return v;
-}
-
-static uint8_t compact1by1_u16(uint16_t v) {
-    v &= 0x5555u;
-    v = (uint16_t)((v | (v >> 1u)) & 0x3333u);
-    v = (uint16_t)((v | (v >> 2u)) & 0x0F0Fu);
-    v = (uint16_t)((v | (v >> 4u)) & 0x00FFu);
-    return (uint8_t)v;
-}
-
 uint16_t relptr2d_morton2d_encode(uint8_t x, uint8_t y) {
-    return (uint16_t)(part1by1_u8(x) | (uint16_t)(part1by1_u8(y) << 1u));
+    return (uint16_t)gold_morton2d_encode32((uint16_t)x, (uint16_t)y);
 }
 
 void relptr2d_morton2d_decode(uint16_t morton, uint8_t *out_x, uint8_t *out_y) {
+    uint16_t dx = 0u;
+    uint16_t dy = 0u;
+    gold_morton2d_decode32((uint32_t)morton, &dx, &dy);
     if (out_x != nullptr) {
-        *out_x = compact1by1_u16(morton);
+        *out_x = (uint8_t)dx;
     }
     if (out_y != nullptr) {
-        *out_y = compact1by1_u16((uint16_t)(morton >> 1u));
+        *out_y = (uint8_t)dy;
     }
 }
 
@@ -93,10 +82,10 @@ GpuMathTileHeader gpumath_tile_header_pack(uint32_t block_idx_4k,
                                            uint8_t  flags,
                                            float    min_elev_m,
                                            float    max_elev_m) {
-    float qmin_f = fminf(fmaxf(min_elev_m * 0.5f, 0.0f), 1023.0f);
-    float qmax_f = fminf(fmaxf(max_elev_m * 0.5f, 0.0f), 1023.0f);
-    uint64_t qmin = (uint64_t)((uint32_t)lrintf(qmin_f) & 0x3FFu);
-    uint64_t qmax = (uint64_t)((uint32_t)lrintf(qmax_f) & 0x3FFu);
+    float qmin_f = fminf(fmaxf(floorf(min_elev_m * 0.5f), 0.0f), 1023.0f);
+    float qmax_f = fminf(fmaxf(ceilf(max_elev_m * 0.5f), 0.0f), 1023.0f);
+    uint64_t qmin = (uint64_t)((uint32_t)qmin_f & 0x3FFu);
+    uint64_t qmax = (uint64_t)((uint32_t)qmax_f & 0x3FFu);
     uint64_t blk  = (uint64_t)(block_idx_4k & 0xFFFFFu);
     uint64_t mrt  = (uint64_t)morton_z;
     uint64_t l    = (uint64_t)(lod & 0x0Fu);

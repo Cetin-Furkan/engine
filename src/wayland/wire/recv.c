@@ -152,7 +152,7 @@ static void handle_display_msg(WaylandContext *w, uint16_t opcode,
     if (opcode == 0u) {
         uint32_t bad_id = 0, code = 0, slen = 0;
         if (!wl_take_u32(&p, end, &bad_id) || !wl_take_u32(&p, end, &code) ||
-            !wl_take_u32(&p, end, &slen) || slen == 0 || p + slen > end) {
+            !wl_take_u32(&p, end, &slen) || slen == 0 || (size_t)(end - p) < slen) {
             wl_fail(w, "truncated wl_display.error");
             return;
         }
@@ -177,7 +177,7 @@ static void handle_registry_msg(WaylandContext *w, uint16_t opcode,
     }
     uint32_t name = 0, slen = 0, version = 0;
     if (!wl_take_u32(&p, end, &name) || !wl_take_u32(&p, end, &slen) ||
-        slen == 0 || slen > ENG_WL_NAME || p + slen > end || p[slen - 1] != 0) {
+        slen == 0 || slen > ENG_WL_NAME || (size_t)(end - p) < slen || p[slen - 1] != 0) {
         wl_fail(w, "invalid wl_registry.global");
         return;
     }
@@ -513,10 +513,16 @@ void wayland_on_cqe(WaylandContext *w, const struct io_uring_cqe *cqe) {
         if ((cqe->flags & IORING_CQE_F_MORE) == 0) {
             w->noted_sim_retired++;
         }
-        w->noted_sim         = true;
-        w->noted_sim_last_ud = cqe->user_data;
-        w->noted_sim_res     = cqe->res;
-        w->noted_sim_alive   = (cqe->flags & IORING_CQE_F_MORE) != 0;
+        // Only update noted_sim_last_ud when this CQE is >= previous generation
+        // so a stale canceled gen N-1 cannot overwrite an active gen N!
+        const uint32_t cur_gen  = ring_ud_gen(cqe->user_data);
+        const uint32_t prev_gen = w->noted_sim ? ring_ud_gen(w->noted_sim_last_ud) : 0u;
+        if (!w->noted_sim || (int32_t)(cur_gen - prev_gen) >= 0) {
+            w->noted_sim         = true;
+            w->noted_sim_last_ud = cqe->user_data;
+            w->noted_sim_res     = cqe->res;
+            w->noted_sim_alive   = (cqe->flags & IORING_CQE_F_MORE) != 0;
+        }
         if (cqe->res == -ETIME) {
             w->noted_sim_exp++;
         }
@@ -567,7 +573,13 @@ void wayland_on_cqe(WaylandContext *w, const struct io_uring_cqe *cqe) {
         return;
     }
 
-    const struct io_uring_recvmsg_out *out = (const struct io_uring_recvmsg_out *)buf;
+    // Copy io_uring_recvmsg_out & cmsg control bytes into aligned stack storage:
+    // under IOU_PBUF_RING_INC, buf can land on a 4-byte boundary (e.g. offset 284).
+    struct io_uring_recvmsg_out out_val = {0};
+    if ((uint32_t)cqe->res >= sizeof(out_val)) {
+        memcpy(&out_val, buf, sizeof(out_val));
+    }
+    const struct io_uring_recvmsg_out *out = &out_val;
     uint32_t hdr = (uint32_t)sizeof(*out) + w->control_reserve;
     if ((uint32_t)cqe->res < hdr || (out->flags & (MSG_CTRUNC | MSG_TRUNC)) != 0) {
         if ((uint32_t)cqe->res > sizeof(*out) && out->controllen > 0) {
@@ -578,7 +590,11 @@ void wayland_on_cqe(WaylandContext *w, const struct io_uring_cqe *cqe) {
             if (avail_ctl > out->controllen) {
                 avail_ctl = out->controllen;
             }
-            close_cmsg_fds(buf + sizeof(*out), avail_ctl);
+            alignas(struct cmsghdr) uint8_t ctl_aligned[512];
+            if (avail_ctl <= sizeof(ctl_aligned)) {
+                memcpy(ctl_aligned, buf + sizeof(*out), avail_ctl);
+                close_cmsg_fds(ctl_aligned, avail_ctl);
+            }
         }
         ring_pbuf_finish(w->ring, bid, cqe->flags, cqe->res);
         w->recv_armed = false;
@@ -595,7 +611,11 @@ void wayland_on_cqe(WaylandContext *w, const struct io_uring_cqe *cqe) {
     }
     if (out->controllen > 0) {
         uint32_t ctl_len = out->controllen <= w->control_reserve ? out->controllen : w->control_reserve;
-        park_fds(w, buf + sizeof(*out), ctl_len);
+        alignas(struct cmsghdr) uint8_t ctl_aligned[512];
+        if (ctl_len <= sizeof(ctl_aligned)) {
+            memcpy(ctl_aligned, buf + sizeof(*out), ctl_len);
+            park_fds(w, ctl_aligned, ctl_len);
+        }
     }
     if (w->failed) {
         ring_pbuf_finish(w->ring, bid, cqe->flags, cqe->res);

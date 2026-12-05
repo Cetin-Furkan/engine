@@ -88,7 +88,7 @@ typedef struct PbrMaterialGpu {
 static_assert(sizeof(PbrMaterialGpu) == 128u, "PbrMaterialGpu must be 128 bytes");
 
 static inline uint32_t texture_pbr_pack_u8_clamped(float v) {
-    if (v <= 0.0f) return 0u;
+    if (!(v > 0.0f)) return 0u;
     if (v >= 1.0f) return 255u;
     return (uint32_t)(v * 255.0f + 0.5f);
 }
@@ -97,7 +97,7 @@ static inline uint32_t texture_pbr_pack_coat_aniso(float clearcoat, float coat_r
                                                    float anisotropy, float aniso_rot_rad) {
     const uint32_t c_u8  = texture_pbr_pack_u8_clamped(clearcoat);
     const uint32_t cr_u8 = texture_pbr_pack_u8_clamped(coat_roughness);
-    float a = anisotropy;
+    float a = (anisotropy == anisotropy) ? anisotropy : 0.0f;
     if (a < -1.0f) a = -1.0f;
     if (a >  1.0f) a =  1.0f;
     int32_t a_i8 = (int32_t)(a >= 0.0f ? (a * 127.0f + 0.5f) : (a * 127.0f - 0.5f));
@@ -105,9 +105,8 @@ static inline uint32_t texture_pbr_pack_coat_aniso(float clearcoat, float coat_r
     if (a_i8 >  127) a_i8 =  127;
     const uint32_t a_u8 = (uint32_t)(uint8_t)(int8_t)a_i8;
     constexpr float k_inv_tau = 0.15915494309189534f;
-    float rot_n = aniso_rot_rad * k_inv_tau;
-    rot_n -= (float)(int32_t)rot_n;
-    if (rot_n < 0.0f) rot_n += 1.0f;
+    float rot_n = (aniso_rot_rad == aniso_rot_rad) ? (aniso_rot_rad * k_inv_tau) : 0.0f;
+    rot_n -= __builtin_floorf(rot_n);
     const uint32_t r_u8 = texture_pbr_pack_u8_clamped(rot_n);
     return c_u8 | (cr_u8 << 8u) | (a_u8 << 16u) | (r_u8 << 24u);
 }
@@ -194,6 +193,7 @@ static inline PbrMaterialGpu texture_pbr_material_default(void) {
 [[nodiscard]] int texture_init(VulkanContext *vk);
 void texture_shutdown(VulkanContext *vk);
 void texture_claim_frame(VkSemaphore acquire, uint64_t signal_point);
+void texture_abort_frame(uint64_t signal_point);
 
 [[nodiscard]] bool texture_ensure_ready(void);
 [[nodiscard]] VkDescriptorSetLayout texture_bindless_set_layout(void);
@@ -207,6 +207,9 @@ void texture_claim_frame(VkSemaphore acquire, uint64_t signal_point);
 [[nodiscard]] uint32_t texture_register_material(const PbrMaterialGpu *mat);
 bool texture_get_material_proxy_radiance(uint32_t mat_id, float out_albedo[3],
                                          float out_emissive[3], float *out_roughness);
+// Feature summary bitmask for per-frame shader specialization:
+//   bit 0 = has clearcoat / anisotropy / SSS, bit 1 = has POM, bit 2 = is unlit
+uint32_t texture_material_feature_bits(uint32_t mat_id);
 
 void texture_reset_scene_assets(void);
 void texture_flush_uploads(VkCommandBuffer cmd);

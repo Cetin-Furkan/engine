@@ -2,31 +2,33 @@
 #include <math.h>
 #include <stdlib.h>
 
-int texture_relief_build_flagstone(uint32_t dim, uint32_t seed, TextureReliefPack *out) {
-    if (out == nullptr || dim < 16u) {
-        return -1;
-    }
-    *out = (TextureReliefPack){0};
+typedef struct FlagstoneCtx {
+    float   *h;
+    uint8_t *alb;
+    uint8_t *mr;
+    uint32_t dim;
+    uint32_t seed;
+} FlagstoneCtx;
 
-    const size_t npix   = (size_t)dim * (size_t)dim;
-    const size_t nbytes = npix * 4u;
-    float   *h   = malloc(npix * sizeof(float));
-    uint8_t *alb = malloc(nbytes);
-    uint8_t *mr  = malloc(nbytes);
-    if (h == nullptr || alb == nullptr || mr == nullptr) {
-        free(h);
-        free(alb);
-        free(mr);
-        return -1;
-    }
+static void build_flagstone_rows(uint32_t y0, uint32_t y1, void *vctx) {
+    const FlagstoneCtx *ctx = (const FlagstoneCtx *)vctx;
+    float   *h    = ctx->h;
+    uint8_t *alb  = ctx->alb;
+    uint8_t *mr   = ctx->mr;
+    const uint32_t dim  = ctx->dim;
+    const uint32_t seed = ctx->seed;
+    const float inv_dim = 1.0f / (float)dim;
 
     constexpr int32_t k_rows = 4;
     constexpr int32_t k_cols = 4;
 
-    for (uint32_t y = 0u; y < dim; ++y) {
-        const float v = (float)y / (float)dim;
+    for (uint32_t y = y0; y < y1; ++y) {
+        const float v = (float)y * inv_dim;
+        float   *h_row   = h   + (size_t)y * dim;
+        uint8_t *alb_row = alb + ((size_t)y * dim) * 4u;
+        uint8_t *mr_row  = mr  + ((size_t)y * dim) * 4u;
         for (uint32_t x = 0u; x < dim; ++x) {
-            const float u = (float)x / (float)dim;
+            const float u = (float)x * inv_dim;
 
             // Subtle domain warp breaks synthetic straight CG grid lines into hand-cut stone edges.
             const float wx = (rel_periodic_fbm(u, v, 8, 8, 3u, seed + 11u) - 0.5f) * 0.016f;
@@ -37,13 +39,13 @@ int texture_relief_build_flagstone(uint32_t dim, uint32_t seed, TextureReliefPac
             // Running-bond offset rows (stagger odd rows by half a stone!).
             float gy = vw * (float)k_rows;
             int32_t iy = (int32_t)floorf(gy);
-            int32_t ry = ((iy % k_rows) + k_rows) % k_rows;
+            int32_t ry = iy & (k_rows - 1);
             float   ly = gy - (float)iy; // [0..1] within stone row
 
             float row_off = (ry & 1) ? 0.5f : 0.0f;
             float gx = uw * (float)k_cols + row_off;
             int32_t ix = (int32_t)floorf(gx);
-            int32_t rx = ((ix % k_cols) + k_cols) % k_cols;
+            int32_t rx = ix & (k_cols - 1);
             float   lx = gx - (float)ix; // [0..1] within stone column
 
             // Signed distance inside stone interior (smooth rounded corners via superellipse norm).
@@ -62,8 +64,8 @@ int texture_relief_build_flagstone(uint32_t dim, uint32_t seed, TextureReliefPac
             const float bevel_span  = 0.072f;
             const float d_adj       = dist_edge + edge_chip;
             const float shoulder_t  = rel_smoothstep(mortar_half, mortar_half + bevel_span, d_adj);
-            // Convex stone bevel profile (steeper right out of mortar, softly rounding onto slab top!)
-            const float stone_mask  = powf(shoulder_t, 0.66f);
+            // Convex stone bevel profile (skip expensive powf on flat faces/mortar where shoulder_t is 0 or 1!)
+            const float stone_mask  = (shoulder_t > 0.0f && shoulder_t < 1.0f) ? powf(shoulder_t, 0.66f) : shoulder_t;
 
             // Per-slab subtle variation: height offset, slight planar micro-tilt, warm/cool slate shift.
             const float h_var  = (rel_hash2f(rx, ry, seed + 101u) - 0.5f) * 0.085f;
@@ -72,7 +74,7 @@ int texture_relief_build_flagstone(uint32_t dim, uint32_t seed, TextureReliefPac
             const float tilt   = (lx - 0.5f) * tilt_x + (ly - 0.5f) * tilt_y;
 
             // Natural sedimentary strata + fine mineral micro-pitting on stone face, coarse sand in mortar.
-            const float strata = rel_periodic_fbm(u * 1.0f, v * 1.0f, 12, 6, 4u, seed + 211u);
+            const float strata = rel_periodic_fbm(u, v, 12, 6, 4u, seed + 211u);
             const float micro  = rel_periodic_fbm(u, v, 32, 32, 3u, seed + 257u);
             const float grain  = rel_periodic_vnoise(u, v, 96, 96, seed + 313u);
             float f1 = 0.0f, f2 = 0.0f;
@@ -83,7 +85,7 @@ int texture_relief_build_flagstone(uint32_t dim, uint32_t seed, TextureReliefPac
             const float face_h   = 0.85f + h_var + tilt + (strata - 0.5f) * 0.09f
                                  + (micro - 0.5f) * 0.045f - pitting;
             const float height_v = rel_clampf(mortar_h + (face_h - mortar_h) * stone_mask, 0.02f, 0.99f);
-            h[(size_t)y * dim + x] = height_v;
+            h_row[x] = height_v;
 
             // Physically coupled sandstone-slate albedo + edge-wear highlight + dark earthy mortar.
             const bool  alt_tile = ((rx + ry) & 1) != 0;
@@ -112,18 +114,40 @@ int texture_relief_build_flagstone(uint32_t dim, uint32_t seed, TextureReliefPac
                                                0.42f, 0.82f);
             const float final_rgh = 0.94f + (stone_rgh - 0.94f) * stone_mask;
 
-            const size_t o = ((size_t)y * dim + x) * 4u;
-            alb[o + 0u] = rel_u8(ar);
-            alb[o + 1u] = rel_u8(ag);
-            alb[o + 2u] = rel_u8(ab);
-            alb[o + 3u] = 255u;
+            const size_t ox = (size_t)x * 4u;
+            alb_row[ox + 0u] = rel_u8(ar);
+            alb_row[ox + 1u] = rel_u8(ag);
+            alb_row[ox + 2u] = rel_u8(ab);
+            alb_row[ox + 3u] = 255u;
 
-            mr[o + 0u] = 255u;
-            mr[o + 1u] = rel_u8(final_rgh);
-            mr[o + 2u] = rel_u8(0.03f * stone_mask); // Subtle mineral dielectric sheen
-            mr[o + 3u] = 255u;
+            mr_row[ox + 0u] = 255u;
+            mr_row[ox + 1u] = rel_u8(final_rgh);
+            mr_row[ox + 2u] = rel_u8(0.03f * stone_mask); // Subtle mineral dielectric sheen
+            mr_row[ox + 3u] = 255u;
         }
     }
+}
+
+int texture_relief_build_flagstone(uint32_t dim, uint32_t seed, TextureReliefPack *out) {
+    if (out == nullptr || dim < 16u) {
+        return -1;
+    }
+    *out = (TextureReliefPack){0};
+
+    const size_t npix   = (size_t)dim * (size_t)dim;
+    const size_t nbytes = npix * 4u;
+    float   *h   = malloc(npix * sizeof(float));
+    uint8_t *alb = malloc(nbytes);
+    uint8_t *mr  = malloc(nbytes);
+    if (h == nullptr || alb == nullptr || mr == nullptr) {
+        free(h);
+        free(alb);
+        free(mr);
+        return -1;
+    }
+
+    FlagstoneCtx ctx = { .h = h, .alb = alb, .mr = mr, .dim = dim, .seed = seed };
+    rel_parallel_rows(dim, build_flagstone_rows, &ctx);
 
     uint8_t *nh  = nullptr;
     uint8_t *occ = nullptr;

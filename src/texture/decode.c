@@ -19,7 +19,7 @@ typedef struct PngMemReader {
 
 static void png_read_mem_cb(png_structp png_ptr, png_bytep out, png_size_t count) {
     PngMemReader *r = (PngMemReader *)png_get_io_ptr(png_ptr);
-    if (r == nullptr || r->pos + count > r->len) {
+    if (r == nullptr || count > r->len - r->pos) {
         png_error(png_ptr, "unexpected EOF in PNG buffer");
         return;
     }

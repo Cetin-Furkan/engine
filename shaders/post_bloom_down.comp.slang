@@ -134,7 +134,10 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
         }
 
         if (do_bloom) {
-            float3 pre = min(karis * exp_scale, float3(24.0));
+            // Chromaticity-preserving highlight clamp (keeps saturated neon/fire hues intact!)
+            float3 pre_raw = karis * exp_scale;
+            float  max_c   = max(pre_raw.r, max(pre_raw.g, pre_raw.b));
+            float3 pre     = (max_c > 24.0) ? (pre_raw * (24.0 / max_c)) : pre_raw;
             m0_col = post_soft_threshold(pre, pc.threshold, pc.knee);
             g_mip0[uint2(gx0, gy0)] = float4(m0_col, 1.0);
         }

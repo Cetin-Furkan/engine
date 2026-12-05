@@ -461,6 +461,8 @@ int engine_3d_create_targets(Engine3DRuntime *rt, VulkanContext *vk,
     if (create_rt_image(vk, rt->depth_pool, &slot->depth, width, height, rt->depth_format,
                         rt->samples, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                         VK_IMAGE_ASPECT_DEPTH_BIT, true) != 0) {
+        destroy_rt_image(vk, rt->cover_pool, &slot->coverage);
+        destroy_rt_image(vk, rt->hdr_pool, &slot->hdr);
         slot->used = false;
         *targets = (EngineTargets){0};
         return -1;
@@ -470,6 +472,7 @@ int engine_3d_create_targets(Engine3DRuntime *rt, VulkanContext *vk,
                             rt->samples, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                             VK_IMAGE_ASPECT_COLOR_BIT, true) != 0) {
             destroy_rt_image(vk, rt->depth_pool, &slot->depth);
+            destroy_rt_image(vk, rt->hdr_pool, &slot->hdr);
             slot->used = false;
             *targets = (EngineTargets){0};
             return -1;
@@ -615,6 +618,9 @@ void engine_3d_abort_frame(Engine3DRuntime *rt, uint64_t signal_point) {
     }
     if ((rt->active_flags & ENGINE_3D_SCENE) != 0u) {
         scene_abort_frame(signal_point);
+    }
+    if ((rt->active_flags & ENGINE_3D_TEXTURE) != 0u) {
+        texture_abort_frame(signal_point);
     }
     if ((rt->active_flags & ENGINE_3D_ECS_GPU) != 0u) {
         ecs_gpu_stream_abort_frame(&rt->ecs_stream, signal_point);

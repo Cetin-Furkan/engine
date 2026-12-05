@@ -23,6 +23,9 @@ void scene_begin_frame(uint32_t width, uint32_t height, const SceneViewParams *v
         g_scene.any_real_two_sided = false;
         g_scene.any_alpha_mask     = false;
         g_scene.any_skinned        = false;
+        g_scene.any_pom            = false;
+        g_scene.any_adv_mat        = false;
+        g_scene.any_lit_blend      = false;
         return;
     }
     g_scene.frame_slot         = (uint32_t)(g_scene.frame_counter % K_SCENE_CULL_RING_SLOTS);
@@ -37,6 +40,9 @@ void scene_begin_frame(uint32_t width, uint32_t height, const SceneViewParams *v
     g_scene.any_real_two_sided = false;
     g_scene.any_alpha_mask     = false;
     g_scene.any_skinned        = false;
+    g_scene.any_pom            = false;
+    g_scene.any_adv_mat        = false;
+    g_scene.any_lit_blend      = false;
     g_scene.cur_view           = *view;
     if (g_scene.gpu_ready && g_scene.cull_buf.map != nullptr) {
         SceneCullSlot *cslot = scene_cull_slot_cpu(g_scene.frame_slot);
@@ -372,6 +378,13 @@ static void submit_instance_impl(uint32_t mesh_id, const float world_m[12],
     }
     if (!is_blend && (flags & SCENE_INST_FLAG_SKINNED) != 0u) {
         g_scene.any_skinned = true;
+    }
+    const uint32_t mfeat = (pbr_mat_id != 0u) ? texture_material_feature_bits(pbr_mat_id) : 0u;
+    if (!is_blend) {
+        if ((mfeat & 1u) != 0u) g_scene.any_adv_mat = true;
+        if ((mfeat & 2u) != 0u) g_scene.any_pom     = true;
+    } else if ((mfeat & 4u) == 0u) {
+        g_scene.any_lit_blend = true;
     }
 
     const float bound_scale = mat3x4_spectral_bound(world_m);
@@ -724,7 +737,7 @@ static void bind_bindless_set(VkCommandBuffer cmd, VkPipelineLayout layout) {
 }
 
 static void emit_indirect_draws(VkCommandBuffer cmd, VkPipelineLayout layout, uint32_t phase,
-                                uint32_t width, uint32_t height, uint32_t extra_draw_flags) {
+                                uint32_t width, uint32_t height, uint32_t draw_flags) {
     const bool full_indirect = g_scene.vk->device_info.supports_draw_indirect_count &&
                                g_scene.vk->device_info.supports_multi_draw_indirect &&
                                g_scene.vk->device_info.supports_draw_indirect_first_instance;
@@ -738,7 +751,7 @@ static void emit_indirect_draws(VkCommandBuffer cmd, VkPipelineLayout layout, ui
         .width          = width,
         .height         = height,
         .phase_cmd_mode = full_indirect ? 0u : (phase == 0u ? 1u : 2u),
-        .draw_flags     = (g_scene.any_two_sided ? 1u : 0u) | extra_draw_flags,
+        .draw_flags     = draw_flags,
         .view           = g_scene.cur_view,
     };
 
@@ -807,7 +820,8 @@ static void record_offscreen_pass(VkCommandBuffer cmd, uint32_t width, uint32_t 
     VkRect2D sc = { .offset = { 0, 0 }, .extent = { width, height } };
     vkCmdSetViewport(cmd, 0u, 1u, &vp);
     vkCmdSetScissor(cmd, 0u, 1u, &sc);
-    emit_indirect_draws(cmd, g_scene.draw_layout, phase, width, height, 0u);
+    emit_indirect_draws(cmd, g_scene.draw_layout, phase, width, height,
+                        g_scene.any_two_sided ? 1u : 0u);
     vkCmdEndRendering(cmd);
 }
 
@@ -903,6 +917,7 @@ void scene_prepare_draw(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
     scene_uploads_flush(cmd);
     texture_flush_uploads(cmd);
     prepare_sorted_blend_pairs();
+    lighting_set_has_lit_translucent(g_scene.any_lit_blend);
 
     if (g_scene.cur_instances > 0u && g_scene.geom_slab.address != 0ull) {
         lighting_set_scene_geom(
@@ -1349,7 +1364,12 @@ static void draw_translucent_pass(VkCommandBuffer cmd, uint32_t width, uint32_t 
     if (g_scene.cur_blend_items == 0u) {
         return;
     }
-    if (!vulkan_gfx_bind(g_scene.vk, cmd, &g_scene.meshlet_blend_gfx)) {
+    uint32_t tier = (uint32_t)lighting_get_tier();
+    if (tier > 2u) tier = 2u;
+    const bool dbg = (lighting_debug_view() != LIGHTING_DEBUG_LIT);
+    VulkanGfxLive *blend_pipe = dbg ? &g_scene.meshlet_blend_debug_gfx[tier]
+                                    : &g_scene.meshlet_blend_gfx[tier];
+    if (!vulkan_gfx_bind(g_scene.vk, cmd, blend_pipe)) {
         return;
     }
     lighting_bind_shadow(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_scene.meshlet_layout);
@@ -1419,18 +1439,54 @@ void scene_draw_opaque(VkCommandBuffer cmd, uint32_t width, uint32_t height) {
             }
             did_zpre = true;
         }
-        if (vulkan_gfx_bind(g_scene.vk, cmd, &g_scene.meshlet_gfx)) {
-            vkCmdSetCullMode(cmd, g_scene.any_two_sided ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT);
-            if (did_zpre && !g_scene.any_alpha_mask) {
-                vkCmdSetDepthWriteEnable(cmd, VK_FALSE);
-                vkCmdSetDepthCompareOp(cmd, VK_COMPARE_OP_EQUAL);
-            }
+
+        uint32_t tier = (uint32_t)lighting_get_tier();
+        if (tier > 2u) tier = 2u;
+        const bool dbg = (lighting_debug_view() != LIGHTING_DEBUG_LIT);
+        const uint32_t feat = (lighting_active_light_count() > 0u ? 1u : 0u) |
+                              (g_scene.any_adv_mat ? 2u : 0u) |
+                              (g_scene.any_pom ? 4u : 0u);
+
+        VulkanGfxLive *solid_pipe = dbg ? &g_scene.meshlet_debug_gfx[tier]
+                                        : &g_scene.meshlet_opaque_gfx[tier][feat];
+        if (vulkan_gfx_bind(g_scene.vk, cmd, solid_pipe)) {
             lighting_bind_shadow(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_scene.meshlet_layout);
             bind_bindless_set(cmd, g_scene.meshlet_layout);
-            const uint32_t ml_flags = g_scene.any_two_sided ? 1u : 0u;
-            emit_indirect_draws(cmd, g_scene.meshlet_layout, 0u, width, height, ml_flags);
+
+            // Pass 1: Solid single-sided (+ flipped winding fixed in VS -> hardware BACK cull, 0 discard!)
+            vkCmdSetCullMode(cmd, VK_CULL_MODE_BACK_BIT);
+            vkCmdSetDepthWriteEnable(cmd, did_zpre ? VK_FALSE : VK_TRUE);
+            vkCmdSetDepthCompareOp(cmd, VK_COMPARE_OP_GREATER_OR_EQUAL);
+            emit_indirect_draws(cmd, g_scene.meshlet_layout, 0u, width, height, 2u);
             if (g_scene.used_hiz_this_frame) {
-                emit_indirect_draws(cmd, g_scene.meshlet_layout, 1u, width, height, ml_flags);
+                emit_indirect_draws(cmd, g_scene.meshlet_layout, 1u, width, height, 2u);
+            }
+
+            // Pass 2: Solid real two-sided (hardware NONE cull, still 0 discard!)
+            if (g_scene.any_real_two_sided) {
+                vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
+                emit_indirect_draws(cmd, g_scene.meshlet_layout, 0u, width, height, 4u);
+                if (g_scene.used_hiz_this_frame) {
+                    emit_indirect_draws(cmd, g_scene.meshlet_layout, 1u, width, height, 4u);
+                }
+            }
+        }
+
+        // Pass 3: Alpha-mask cutouts ONLY when present in the frame (isolated alpha-discard pipeline)
+        if (g_scene.any_alpha_mask) {
+            VulkanGfxLive *alpha_pipe = dbg ? &g_scene.meshlet_debug_gfx[tier]
+                                            : &g_scene.meshlet_alpha_gfx[tier];
+            if (vulkan_gfx_bind(g_scene.vk, cmd, alpha_pipe)) {
+                vkCmdSetCullMode(cmd, g_scene.any_two_sided ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT);
+                vkCmdSetDepthWriteEnable(cmd, VK_TRUE);
+                vkCmdSetDepthCompareOp(cmd, VK_COMPARE_OP_GREATER_OR_EQUAL);
+                lighting_bind_shadow(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_scene.meshlet_layout);
+                bind_bindless_set(cmd, g_scene.meshlet_layout);
+                const uint32_t alpha_flags = 8u | (g_scene.any_two_sided ? 1u : 0u);
+                emit_indirect_draws(cmd, g_scene.meshlet_layout, 0u, width, height, alpha_flags);
+                if (g_scene.used_hiz_this_frame) {
+                    emit_indirect_draws(cmd, g_scene.meshlet_layout, 1u, width, height, alpha_flags);
+                }
             }
         }
     }

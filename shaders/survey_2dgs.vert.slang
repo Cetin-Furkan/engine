@@ -94,7 +94,7 @@ VSOutput main(uint vert_id : SV_VulkanVertexID, uint inst_id : SV_VulkanInstance
     float sigma_aa = 0.42 / max(pc.view.zoom, 1.0e-4);
     float eff_su   = sqrt(su * su + sigma_aa * sigma_aa);
     float eff_sv   = sqrt(sv * sv + sigma_aa * sigma_aa);
-    float mip_norm = sqrt((su * sv) / max(eff_su * eff_sv, 1.0e-8));
+    float mip_norm = (su * sv) / max(eff_su * eff_sv, 1.0e-8);
 
     float2 corner_uv = k_quad_uv[vert_id % 6u] * k_quad_ext;
     float  center_z  = (s.elev_m - pc.elev_base_m) * pc.vertical_scale;

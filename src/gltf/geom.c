@@ -71,9 +71,17 @@ void gltf_generate_tangents(ScenePbrCorner *corners, uint32_t corner_count) {
                 oy *= inv;
                 oz *= inv;
             } else {
-                ox = 1.0f;
-                oy = 0.0f;
-                oz = 0.0f;
+                // Guaranteed non-parallel to N (prevents zero bitangent when N == (+-1, 0, 0))
+                const float ax = fabsf(nx) < 0.9f ? 1.0f : 0.0f;
+                const float ay = fabsf(nx) < 0.9f ? 0.0f : 1.0f;
+                const float d = nx * ax + ny * ay;
+                ox = ax - nx * d;
+                oy = ay - ny * d;
+                oz = -nz * d;
+                const float inv = 1.0f / sqrtf(fmaxf(ox * ox + oy * oy + oz * oz, 1.0e-12f));
+                ox *= inv;
+                oy *= inv;
+                oz *= inv;
             }
             const float cx = ny * oz - nz * oy;
             const float cy = nz * ox - nx * oz;

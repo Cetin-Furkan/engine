@@ -1,5 +1,58 @@
 #include "frame/frame_int.h"
 #include "vulkan/bda.h"
+#include <stdlib.h>
+
+static uint32_t s_shot_frame_seen = 0u;
+static bool     s_shot_saved      = false;
+
+static bool screenshot_should_capture(const FrameSlot *frame, bool draw_live, const char **out_path) {
+    if (s_shot_saved || !draw_live || frame->prime_image == VK_NULL_HANDLE) {
+        return false;
+    }
+    const char *path = getenv("ENGINE_SCREENSHOT");
+    if (path == nullptr || path[0] == '\0') {
+        return false;
+    }
+    uint32_t target = 20u;
+    const char *at_env = getenv("ENGINE_SCREENSHOT_FRAME");
+    if (at_env != nullptr && at_env[0] != '\0') {
+        unsigned long v = strtoul(at_env, nullptr, 10);
+        if (v >= 1ul && v <= 10000ul) {
+            target = (uint32_t)v;
+        }
+    }
+    s_shot_frame_seen++;
+    if (s_shot_frame_seen < target) {
+        return false;
+    }
+    *out_path = path;
+    return true;
+}
+
+static void screenshot_write_ppm(const char *path, const uint8_t *bgra, uint32_t w, uint32_t h) {
+    FILE *fp = fopen(path, "wb");
+    if (fp == nullptr) {
+        fprintf(stderr, "[Engine Error] Failed to open screenshot path '%s'\n", path);
+        return;
+    }
+    fprintf(fp, "P6\n%u %u\n255\n", w, h);
+    uint8_t *row = malloc((size_t)w * 3u);
+    if (row != nullptr) {
+        for (uint32_t y = 0u; y < h; ++y) {
+            const uint8_t *src = bgra + (size_t)y * (size_t)w * 4u;
+            for (uint32_t x = 0u; x < w; ++x) {
+                row[x * 3u + 0u] = src[x * 4u + 2u];
+                row[x * 3u + 1u] = src[x * 4u + 1u];
+                row[x * 3u + 2u] = src[x * 4u + 0u];
+            }
+            (void)fwrite(row, 1u, (size_t)w * 3u, fp);
+        }
+        free(row);
+    }
+    fclose(fp);
+    fprintf(stdout, "[Engine] Screenshot saved: %s (%ux%u)\n", path, w, h);
+    fflush(stdout);
+}
 
 // One command buffer: world, clear, HUD, then the acquire signal.
 // The bar is a separate surface and is not recorded here.
@@ -276,7 +329,9 @@ int record_and_submit_clear(VulkanContext *vk, FrameSlot *frame, VkSemaphore acq
     if (use_hdr) {
         vkCmdEndRendering(frame->cmd_buf);
 
-        const uint32_t slot_idx = (frame == &frame_state.slot[1]) ? 1u : 0u;
+        const uint32_t slot_idx = (frame == &frame_state.slot[1]) ? 1u
+                                : (frame == &frame_state.slot[0]) ? 0u
+                                : (uint32_t)(frame_state.front ^ 1);
         app->post_process(frame->cmd_buf, slot_idx,
                           frame->targets.hdr_image, frame->targets.hdr_view,
                           color_image, frame->image_view, frame->view_format,
@@ -355,10 +410,45 @@ int record_and_submit_clear(VulkanContext *vk, FrameSlot *frame, VkSemaphore acq
     }
 
     frame_cmd_finish_present(frame->cmd_buf, vk, frame);
+
+    const char *shot_path = nullptr;
+    DaBuffer    shot_buf  = {0};
+    bool        shot_armed = false;
+    if (screenshot_should_capture(frame, draw_live, &shot_path)) {
+        VkDeviceSize shot_bytes = (VkDeviceSize)frame->image.width * (VkDeviceSize)frame->image.height * 4ull;
+        if (da_buffer_create(vk, shot_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, &shot_buf) == 0 &&
+            shot_buf.map != nullptr) {
+            VkBufferImageCopy2 reg = {
+                .sType             = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+                .bufferOffset      = shot_buf.offset,
+                .imageSubresource  = {
+                    .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .mipLevel       = 0u,
+                    .baseArrayLayer = 0u,
+                    .layerCount     = 1u,
+                },
+                .imageExtent = { .width = frame->image.width, .height = frame->image.height, .depth = 1u },
+            };
+            VkCopyImageToBufferInfo2 ci = {
+                .sType          = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
+                .srcImage       = frame->prime_image,
+                .srcImageLayout = unified_color ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                .dstBuffer      = shot_buf.buffer,
+                .regionCount    = 1u,
+                .pRegions       = &reg,
+            };
+            vkCmdCopyImageToBuffer2(frame->cmd_buf, &ci);
+            shot_armed = true;
+        }
+    }
+
     gpu_timer_end_frame(frame->cmd_buf, frame);
 
     res = vkEndCommandBuffer(frame->cmd_buf);
     if (res != VK_SUCCESS) {
+        if (shot_armed) {
+            da_buffer_destroy(vk, &shot_buf);
+        }
         frame->ts_armed = false;
         abort_app_frame(app, signal_point);
         fprintf(stderr, "[Engine Error] vkEndCommandBuffer failed: %s (%d)\n",
@@ -382,11 +472,21 @@ int record_and_submit_clear(VulkanContext *vk, FrameSlot *frame, VkSemaphore acq
             ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
             : VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
     if (frame_submit_slot_commands(vk, frame, acquire, signal_point, heat_point, wait_stage) != 0) {
+        if (shot_armed) {
+            da_buffer_destroy(vk, &shot_buf);
+        }
         frame->ts_armed = false;
         frame_state.pending_damage_full = true;
         frame_state.pending_damage_set  = true;
         abort_app_frame(app, signal_point);
         return -1;
+    }
+    if (shot_armed) {
+        (void)wait_acquire_point(vk, signal_point);
+        screenshot_write_ppm(shot_path, (const uint8_t *)shot_buf.map,
+                             frame->image.width, frame->image.height);
+        da_buffer_destroy(vk, &shot_buf);
+        s_shot_saved = true;
     }
     frame->acquire_point = signal_point;
     frame_state.sync_point = signal_point;

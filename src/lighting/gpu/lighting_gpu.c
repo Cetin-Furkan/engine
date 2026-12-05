@@ -370,10 +370,56 @@ static bool ensure_env_buffer(void) {
     return true;
 }
 
-static bool ensure_compute_pipelines(void) {
-    if (g_lt.pipe_gbuf != VK_NULL_HANDLE &&
-        g_lt.pipe_hrc != VK_NULL_HANDLE &&
-        g_lt.pipe_ssilvb != VK_NULL_HANDLE) {
+static VkPipeline create_spec_u32_compute_pipe(const void *spv, size_t bytes,
+                                               VkPipelineLayout layout, uint32_t spec_val) {
+    static const VkSpecializationMapEntry k_entry = {
+        .constantID = 0u,
+        .offset     = 0u,
+        .size       = sizeof(uint32_t),
+    };
+    const VkSpecializationInfo spec = {
+        .mapEntryCount = 1u,
+        .pMapEntries   = &k_entry,
+        .dataSize      = sizeof spec_val,
+        .pData         = &spec_val,
+    };
+    const VulkanComputePipeEx pex = {
+        .spv       = spv,
+        .spv_bytes = bytes,
+        .layout    = layout,
+        .spec      = &spec,
+    };
+    return vulkan_compute_pipeline_ex(g_lt.vk, &pex);
+}
+
+static VkPipeline create_spec_gi_compute_pipe(const void *spv, size_t bytes,
+                                              VkPipelineLayout layout, uint32_t gi_variant) {
+    static const VkSpecializationMapEntry k_entries[2] = {
+        { .constantID = 0u, .offset = 0u, .size = sizeof(uint32_t) },
+        { .constantID = 1u, .offset = 4u, .size = sizeof(uint32_t) },
+    };
+    const uint32_t vals[2] = { (gi_variant & 1u), ((gi_variant >> 1u) & 1u) };
+    const VkSpecializationInfo spec = {
+        .mapEntryCount = 2u,
+        .pMapEntries   = k_entries,
+        .dataSize      = sizeof vals,
+        .pData         = vals,
+    };
+    const VulkanComputePipeEx pex = {
+        .spv       = spv,
+        .spv_bytes = bytes,
+        .layout    = layout,
+        .spec      = &spec,
+    };
+    return vulkan_compute_pipeline_ex(g_lt.vk, &pex);
+}
+
+static bool ensure_compute_pipelines(uint32_t gi_variant) {
+    const uint32_t vi = gi_variant & 3u;
+    if (g_lt.pipe_gbuf[vi] != VK_NULL_HANDLE &&
+        g_lt.pipe_hrc[vi] != VK_NULL_HANDLE &&
+        g_lt.pipe_ssilvb[0] != VK_NULL_HANDLE &&
+        g_lt.pipe_ssilvb[1] != VK_NULL_HANDLE) {
         return true;
     }
     if (g_lt.vk == nullptr || g_lt.vk->device == VK_NULL_HANDLE || !lt_ensure_shadow_dsl()) {
@@ -440,19 +486,23 @@ static bool ensure_compute_pipelines(void) {
         }
     }
 
-    if (g_lt.pipe_gbuf == VK_NULL_HANDLE) {
-        g_lt.pipe_gbuf = vulkan_compute_pipeline(g_lt.vk, k_gbuf_comp_spv, sizeof k_gbuf_comp_spv, g_lt.gbuf_layout);
+    if (g_lt.pipe_gbuf[vi] == VK_NULL_HANDLE) {
+        g_lt.pipe_gbuf[vi] = create_spec_gi_compute_pipe(k_gbuf_comp_spv, sizeof k_gbuf_comp_spv, g_lt.gbuf_layout, vi);
     }
-    if (g_lt.pipe_hrc == VK_NULL_HANDLE) {
-        g_lt.pipe_hrc = vulkan_compute_pipeline(g_lt.vk, k_hrc_comp_spv, sizeof k_hrc_comp_spv, g_lt.comp_layout);
+    if (g_lt.pipe_hrc[vi] == VK_NULL_HANDLE) {
+        g_lt.pipe_hrc[vi] = create_spec_gi_compute_pipe(k_hrc_comp_spv, sizeof k_hrc_comp_spv, g_lt.comp_layout, vi);
     }
-    if (g_lt.pipe_ssilvb == VK_NULL_HANDLE) {
-        g_lt.pipe_ssilvb = vulkan_compute_pipeline(g_lt.vk, k_ssilvb_comp_spv, sizeof k_ssilvb_comp_spv, g_lt.ssilvb_layout);
+    if (g_lt.pipe_ssilvb[0] == VK_NULL_HANDLE) {
+        g_lt.pipe_ssilvb[0] = create_spec_u32_compute_pipe(k_ssilvb_comp_spv, sizeof k_ssilvb_comp_spv, g_lt.ssilvb_layout, 0u);
+    }
+    if (g_lt.pipe_ssilvb[1] == VK_NULL_HANDLE) {
+        g_lt.pipe_ssilvb[1] = create_spec_u32_compute_pipe(k_ssilvb_comp_spv, sizeof k_ssilvb_comp_spv, g_lt.ssilvb_layout, 1u);
     }
 
-    return g_lt.pipe_gbuf != VK_NULL_HANDLE &&
-           g_lt.pipe_hrc != VK_NULL_HANDLE &&
-           g_lt.pipe_ssilvb != VK_NULL_HANDLE;
+    return g_lt.pipe_gbuf[vi] != VK_NULL_HANDLE &&
+           g_lt.pipe_hrc[vi] != VK_NULL_HANDLE &&
+           g_lt.pipe_ssilvb[0] != VK_NULL_HANDLE &&
+           g_lt.pipe_ssilvb[1] != VK_NULL_HANDLE;
 }
 
 static bool ensure_gi_slab(uint32_t width, uint32_t height) {
@@ -593,9 +643,13 @@ void lighting_shutdown(VulkanContext *vk) {
     VulkanContext *ctx = vk != nullptr ? vk : g_lt.vk;
     if (ctx != nullptr && ctx->device != VK_NULL_HANDLE) {
         lt_reap_retired_slabs(ctx, true);
-        vulkan_pipe_release(ctx, g_lt.pipe_gbuf);
-        vulkan_pipe_release(ctx, g_lt.pipe_hrc);
-        vulkan_pipe_release(ctx, g_lt.pipe_ssilvb);
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            vulkan_pipe_release(ctx, g_lt.pipe_gbuf[i]);
+            vulkan_pipe_release(ctx, g_lt.pipe_hrc[i]);
+        }
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            vulkan_pipe_release(ctx, g_lt.pipe_ssilvb[i]);
+        }
         if (g_lt.gbuf_layout   != VK_NULL_HANDLE) vkDestroyPipelineLayout(ctx->device, g_lt.gbuf_layout, nullptr);
         if (g_lt.comp_layout   != VK_NULL_HANDLE) vkDestroyPipelineLayout(ctx->device, g_lt.comp_layout, nullptr);
         if (g_lt.ssilvb_layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(ctx->device, g_lt.ssilvb_layout, nullptr);
@@ -613,6 +667,24 @@ void lighting_shutdown(VulkanContext *vk) {
     g_lt = (LightingGpuState){0};
 }
 
+void lighting_set_atmosphere_fog(float density, float height_falloff, float base_z,
+                                 float sun_scatter, const float color_rgb[3], float max_opacity) {
+    g_lt.fog_density        = isfinite(density) ? fmaxf(density, 0.0f) : 0.0f;
+    g_lt.fog_height_falloff = isfinite(height_falloff) ? fmaxf(height_falloff, 0.0f) : 0.0f;
+    g_lt.fog_base_z         = isfinite(base_z) ? base_z : 0.0f;
+    g_lt.fog_sun_scatter    = isfinite(sun_scatter) ? fmaxf(sun_scatter, 0.0f) : 0.0f;
+    g_lt.fog_max_opacity    = isfinite(max_opacity) ? fminf(fmaxf(max_opacity, 0.0f), 0.98f) : 0.80f;
+    if (color_rgb != nullptr) {
+        g_lt.fog_color[0] = isfinite(color_rgb[0]) ? fmaxf(color_rgb[0], 0.0f) : 0.0f;
+        g_lt.fog_color[1] = isfinite(color_rgb[1]) ? fmaxf(color_rgb[1], 0.0f) : 0.0f;
+        g_lt.fog_color[2] = isfinite(color_rgb[2]) ? fmaxf(color_rgb[2], 0.0f) : 0.0f;
+    } else {
+        g_lt.fog_color[0] = 0.0f;
+        g_lt.fog_color[1] = 0.0f;
+        g_lt.fog_color[2] = 0.0f;
+    }
+}
+
 void lighting_reset(void) {
     memset(g_lt.mat_cpu, 0, sizeof g_lt.mat_cpu);
     g_lt.proxy_count   = 0u;
@@ -627,6 +699,7 @@ void lighting_reset(void) {
     g_lt.frame_index   = 0u;
     g_lt.ping_index    = 0u;
     g_lt.ibl_env_dirty = true;
+    lighting_set_atmosphere_fog(0.0f, 0.0f, 0.0f, 0.0f, nullptr, 0.0f);
     lt_ssr_invalidate_history();
     if (g_lt.env_ready && g_lt.env_buf.map != nullptr) {
         uint8_t *base = (uint8_t *)g_lt.env_buf.map;
@@ -701,8 +774,9 @@ void lighting_begin_frame(uint32_t width, uint32_t height, const LightingCameraP
     g_lt.gi_frame_live   = false;
     g_lt.shadow_rendered = false;
     g_lt.csm_plan_ready  = false;
-    g_lt.tile_cull_ran   = false;
-    g_lt.ext_cpu         = (LightingExtBlock){0};
+    g_lt.tile_cull_ran       = false;
+    g_lt.has_lit_translucent = false;
+    g_lt.ext_cpu             = (LightingExtBlock){0};
 
     if (width == 0u || height == 0u || cam == nullptr) {
         return;
@@ -794,6 +868,14 @@ void lighting_submit_light(const LightingLightGpu *light) {
         return;
     }
     g_lt.lights[g_lt.light_count++] = *light;
+}
+
+uint32_t lighting_active_light_count(void) {
+    return g_lt.light_count;
+}
+
+void lighting_set_has_lit_translucent(bool has_lit_blend) {
+    g_lt.has_lit_translucent = has_lit_blend;
 }
 
 void lighting_set_sun_angles(float elev_rad, float azim_rad) {
@@ -1002,11 +1084,41 @@ static void exec_gi_dummy_init(VkCommandBuffer cmd, void *user) {
 }
 
 static void exec_shadow_init_noop(VkCommandBuffer cmd, void *user) {
-    (void)cmd;
     (void)user;
-    if (g_lt.vk != nullptr) {
-        g_lt.shadow_layout = lt_read_layout();
+    if (cmd == VK_NULL_HANDLE || g_lt.vk == nullptr || g_lt.shadow_img == VK_NULL_HANDLE ||
+        g_lt.shadow_view == VK_NULL_HANDLE || g_lt.shadow_dim == 0u) {
+        return;
     }
+    VkImageLayout attach_lay = lt_shadow_attach_layout();
+    lt_transition_image(cmd, g_lt.shadow_img, VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u,
+                        g_lt.shadow_layout, attach_lay,
+                        VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
+                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+    VkRenderingAttachmentInfo depth_att = {
+        .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView   = g_lt.shadow_view,
+        .imageLayout = attach_lay,
+        .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
+        .clearValue  = { .depthStencil = { .depth = 1.0f, .stencil = 0u } },
+    };
+    VkRenderingInfo ri = {
+        .sType            = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea       = { .offset = { 0, 0 }, .extent = { g_lt.shadow_dim, g_lt.shadow_dim } },
+        .layerCount       = 1u,
+        .pDepthAttachment = &depth_att,
+    };
+    vkCmdBeginRendering(cmd, &ri);
+    vkCmdEndRendering(cmd);
+    VkImageLayout rl = lt_read_layout();
+    lt_transition_image(cmd, g_lt.shadow_img, VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u,
+                        attach_lay, rl,
+                        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    g_lt.shadow_layout = rl;
 }
 
 static void exec_shadow_fallback_init(VkCommandBuffer cmd, void *user) {
@@ -1050,7 +1162,7 @@ static void exec_shadow_fallback_init(VkCommandBuffer cmd, void *user) {
 static void exec_gi_gbuf(VkCommandBuffer cmd, void *user) {
     const LightingGraphCtx *ctx = (const LightingGraphCtx *)user;
     LightingComputePush push = { .env_bda = ctx->env_bda };
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_lt.pipe_gbuf);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_lt.pipe_gbuf[ctx->gi_variant & 3u]);
     lighting_bind_shadow(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_lt.gbuf_layout);
     vulkan_cmd_push(cmd, g_lt.gbuf_layout, VK_SHADER_STAGE_COMPUTE_BIT, sizeof push, &push);
     vkCmdDispatch(cmd, (ctx->gi_w + 7u) / 8u, (ctx->gi_h + 7u) / 8u, 1u);
@@ -1059,7 +1171,7 @@ static void exec_gi_gbuf(VkCommandBuffer cmd, void *user) {
 static void exec_gi_hrc(VkCommandBuffer cmd, void *user) {
     const LightingGraphCtx *ctx = (const LightingGraphCtx *)user;
     LightingComputePush push = { .env_bda = ctx->env_bda };
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_lt.pipe_hrc);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_lt.pipe_hrc[ctx->gi_variant & 3u]);
     for (int c = (int)K_LIGHTING_MAX_CASCADES - 1; c >= 0; --c) {
         uint32_t uc    = (uint32_t)c;
         uint32_t cw    = ctx->hrc_w0 >> uc;
@@ -1105,7 +1217,7 @@ static void exec_gi_ssilvb(VkCommandBuffer cmd, void *user) {
         .descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
         .pImageInfo      = &out_info,
     };
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_lt.pipe_ssilvb);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_lt.pipe_ssilvb[0]);
     vulkan_cmd_push_descriptors(g_lt.vk, cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                 g_lt.ssilvb_layout, 0u, 1u, &out_write);
     push.flags = 0u;
@@ -1115,6 +1227,7 @@ static void exec_gi_ssilvb(VkCommandBuffer cmd, void *user) {
     lt_cmd_compute_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_lt.pipe_ssilvb[1]);
     push.flags = 1u;
     vulkan_cmd_push(cmd, g_lt.ssilvb_layout, VK_SHADER_STAGE_COMPUTE_BIT, sizeof push, &push);
     vkCmdDispatch(cmd, (ctx->gi_w + 7u) / 8u, (ctx->gi_h + 7u) / 8u, 1u);
@@ -1144,13 +1257,8 @@ void lighting_prepare(RgGraph *g, uint32_t width, uint32_t height) {
     // casters lazily allocate the full CSM atlas in lighting_shadow_begin_atlas.
     RgResHandle sh_res = RG_INVALID_RES;
     if (g_lt.vk != nullptr) {
-        const bool unified = g_lt.vk->device_info.supports_unified_image_layouts;
         if (g_lt.shadow_ready && g_lt.shadow_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-            sh_res = rg_import_image(g, "ShadowMap", g_lt.shadow_img,
-                                     VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u,
-                                     g_lt.shadow_layout, &g_lt.shadow_layout, unified);
-            RgAccess acc[] = { { sh_res, RG_USE_FRAG_SAMPLED } };
-            rg_add_pass(g, "ShadowInit", RG_PASS_SHADOW, acc, 1u, exec_shadow_init_noop, nullptr);
+            rg_add_pass(g, "ShadowInit", RG_PASS_SHADOW, nullptr, 0u, exec_shadow_init_noop, nullptr);
         } else if (!g_lt.shadow_ready && lt_ensure_shadow_fallback() &&
                    g_lt.shadow_dummy_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
             rg_add_pass(g, "ShadowFallbackInit", RG_PASS_SHADOW, nullptr, 0u,
@@ -1185,9 +1293,11 @@ void lighting_prepare(RgGraph *g, uint32_t width, uint32_t height) {
 
     memcpy(slice, g_lt.mat_cpu, sizeof g_lt.mat_cpu);
 
-    const bool has_gi_content = (g_lt.proxy_count > 0u) || (g_lt.scene_geom.inst_count > 0u) || (g_lt.terrain_bda != 0ull);
-    const bool run_gi         = g_lt.gi_user_on && has_gi_content &&
-                                ensure_compute_pipelines() && ensure_gi_slab(width, height);
+    const uint32_t gi_variant     = ((g_lt.terrain_bda != 0ull) ? 1u : 0u) |
+                                    ((g_lt.proxy_count > 0u) ? 2u : 0u);
+    const bool     has_gi_content = (g_lt.proxy_count > 0u) || (g_lt.scene_geom.inst_count > 0u) || (g_lt.terrain_bda != 0ull);
+    const bool     run_gi         = g_lt.gi_user_on && has_gi_content &&
+                                    ensure_compute_pipelines(gi_variant) && ensure_gi_slab(width, height);
 
     if ((g_lt.terrain_bda != 0ull) != (g_lt.prev_terrain_bda != 0ull) || g_lt.has_ground != g_lt.prev_has_ground) {
         g_lt.history_valid = false;
@@ -1195,8 +1305,9 @@ void lighting_prepare(RgGraph *g, uint32_t width, uint32_t height) {
     g_lt.prev_terrain_bda = g_lt.terrain_bda;
     g_lt.prev_has_ground  = g_lt.has_ground;
 
-    // Schedule 16x16 Screen-Tile 128-Bit Compute Light Culler whenever analytic lights are present
-    const bool culled_lights = lt_light_cull_prepare(g, width, height, slice_bda);
+    // Ensure 16x16 Screen-Tile 128-Bit Compute Light Culler resources before writing LightingExtBlock
+    // (actual dispatch is scheduled after GI-GBuf when GI is active so LightCull performs 2.5D Z culling!)
+    const bool culled_lights = lt_light_cull_ensure(width, height);
     const bool ibl_live      = (g_lt.ibl_ready || (allow_ibl_bake && g_lt.ibl_res_ready)) &&
                                (g_lt.ibl_sh_buf.address != 0ull);
 
@@ -1321,7 +1432,15 @@ void lighting_prepare(RgGraph *g, uint32_t width, uint32_t height) {
     g_lt.ext_cpu.gi_tile_max      = run_gi ? g_lt.gi_tile_max : 0u;
     g_lt.ext_cpu.gi_tiles_bda     = (run_gi && g_lt.gi_tile_max > 0u)
                                   ? (g_lt.gi_slab.address + g_lt.off_tiles) : 0ull;
-    g_lt.ext_cpu.ssr_rgh_thresh   = fmaxf(tier_cfg->ssr_roughness_max, 0.25f) + 0.08f;
+    g_lt.ext_cpu.ssr_rgh_thresh     = fmaxf(tier_cfg->ssr_roughness_max, 0.25f) + 0.08f;
+    g_lt.ext_cpu.fog_density        = g_lt.fog_density;
+    g_lt.ext_cpu.fog_height_falloff = g_lt.fog_height_falloff;
+    g_lt.ext_cpu.fog_base_z         = g_lt.fog_base_z;
+    g_lt.ext_cpu.fog_sun_scatter    = g_lt.fog_sun_scatter;
+    g_lt.ext_cpu.fog_color[0]       = g_lt.fog_color[0];
+    g_lt.ext_cpu.fog_color[1]       = g_lt.fog_color[1];
+    g_lt.ext_cpu.fog_color[2]       = g_lt.fog_color[2];
+    g_lt.ext_cpu.fog_max_opacity    = g_lt.fog_max_opacity;
 
     memcpy(slice + K_LIGHTING_HEADER_OFFSET, &hdr, sizeof hdr);
     memcpy(slice + K_LIGHTING_SHADOW_OFFSET, &g_lt.shadow_cpu, sizeof g_lt.shadow_cpu);
@@ -1331,8 +1450,33 @@ void lighting_prepare(RgGraph *g, uint32_t width, uint32_t height) {
                g_lt.proxies, (size_t)g_lt.proxy_count * sizeof(LightingProxy));
     }
     if (g_lt.light_count > 0u) {
-        memcpy(slice + K_LIGHTING_LIGHTS_OFFSET,
-               g_lt.lights, (size_t)g_lt.light_count * sizeof(LightingLightGpu));
+        LightingLightGpu *dst_lights = (LightingLightGpu *)(slice + K_LIGHTING_LIGHTS_OFFSET);
+        for (uint32_t i = 0u; i < g_lt.light_count; ++i) {
+            LightingLightGpu l = g_lt.lights[i];
+            // Pre-normalize emission direction once on CPU (eliminates per-pixel normalize() in shader!)
+            const float d2 = l.dir[0] * l.dir[0] + l.dir[1] * l.dir[1] + l.dir[2] * l.dir[2];
+            if (d2 > 1.0e-10f) {
+                const float inv_d = 1.0f / sqrtf(d2);
+                l.dir[0] *= inv_d;
+                l.dir[1] *= inv_d;
+                l.dir[2] *= inv_d;
+            }
+            // Pre-convert light color to working space (Rec.2020 when wide_gamut, else clamped Rec.709)
+            const float cr = fmaxf(l.color[0], 0.0f);
+            const float cg = fmaxf(l.color[1], 0.0f);
+            const float cb = fmaxf(l.color[2], 0.0f);
+            if (wide_gamut) {
+                l.color[0] = fmaxf(0.6274038959f * cr + 0.3292830384f * cg + 0.0433130657f * cb, 0.0f);
+                l.color[1] = fmaxf(0.0690972894f * cr + 0.9195403951f * cg + 0.0113623156f * cb, 0.0f);
+                l.color[2] = fmaxf(0.0163914389f * cr + 0.0880133079f * cg + 0.8955952532f * cb, 0.0f);
+            } else {
+                l.color[0] = cr;
+                l.color[1] = cg;
+                l.color[2] = cb;
+            }
+            l.flags |= K_LIGHTING_LIGHT_PREPROCESSED;
+            dst_lights[i] = l;
+        }
     }
     if (g_lt.scene_geom.inst_count > 0u) {
         LightingSceneGeom sg = g_lt.scene_geom;
@@ -1343,16 +1487,20 @@ void lighting_prepare(RgGraph *g, uint32_t width, uint32_t height) {
     }
 
     if (!run_gi) {
+        if (culled_lights) {
+            lt_light_cull_schedule(g, RG_INVALID_RES, slice_bda, 0u);
+        }
         g_lt.gi_frame_live = false;
         g_lt.history_valid = false;
         return;
     }
 
-    g_lt.lg_ctx.env_bda = slice_bda;
-    g_lt.lg_ctx.gi_w    = g_lt.gi_w;
-    g_lt.lg_ctx.gi_h    = g_lt.gi_h;
-    g_lt.lg_ctx.hrc_w0  = g_lt.hrc_w0;
-    g_lt.lg_ctx.hrc_h0  = g_lt.hrc_h0;
+    g_lt.lg_ctx.env_bda     = slice_bda;
+    g_lt.lg_ctx.gi_w        = g_lt.gi_w;
+    g_lt.lg_ctx.gi_h        = g_lt.gi_h;
+    g_lt.lg_ctx.hrc_w0      = g_lt.hrc_w0;
+    g_lt.lg_ctx.hrc_h0      = g_lt.hrc_h0;
+    g_lt.lg_ctx.gi_variant  = gi_variant;
 
     RgResHandle gi_gbuf = rg_import_buffer(g, "GiGbuf", VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE);
     RgResHandle gi_hrc  = rg_import_buffer(g, "GiHrc",  VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE);
@@ -1373,6 +1521,12 @@ void lighting_prepare(RgGraph *g, uint32_t width, uint32_t height) {
         acc_gbuf[acc_gbuf_n++] = (RgAccess){ sh_res, RG_USE_COMPUTE_SAMPLED };
     }
     rg_add_pass(g, "GI-GBuf", RG_PASS_GI, acc_gbuf, acc_gbuf_n, exec_gi_gbuf, &g_lt.lg_ctx);
+
+    // Schedule 2.5D Depth-Bounded LightCull right after GI-GBuf (reads gi_gbuf alongside GI-HRC & SSR!)
+    if (culled_lights) {
+        const uint32_t lc_flags = 1u | (g_lt.has_lit_translucent ? 2u : 0u);
+        lt_light_cull_schedule(g, gi_gbuf, slice_bda, lc_flags);
+    }
 
     RgAccess acc_hrc[] = {
         { gi_gbuf, RG_USE_COMPUTE_READ },
@@ -1399,8 +1553,11 @@ void lighting_prepare(RgGraph *g, uint32_t width, uint32_t height) {
     g_lt.frame_index  += 1u;
 }
 
-bool lighting_toggle_gi(void) {
-    g_lt.gi_user_on = !g_lt.gi_user_on;
+void lighting_set_gi_enabled(bool enabled) {
+    if (g_lt.gi_user_on == enabled) {
+        return;
+    }
+    g_lt.gi_user_on = enabled;
     if (!g_lt.gi_user_on) {
         g_lt.history_valid = false;
         g_lt.gi_frame_live = false;
@@ -1408,6 +1565,10 @@ bool lighting_toggle_gi(void) {
     printf("[Lighting] Global Illumination (SSILVB + HRC): %s\n",
            g_lt.gi_user_on ? "ON" : "OFF");
     fflush(stdout);
+}
+
+bool lighting_toggle_gi(void) {
+    lighting_set_gi_enabled(!g_lt.gi_user_on);
     return true;
 }
 

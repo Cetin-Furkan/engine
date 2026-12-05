@@ -1,8 +1,12 @@
 // Slang 2026 GI Primary Surface & Direct-Radiance G-Buffer Compute Pass
-// Uses 8x8 tile-frustum SLM analytical proxy culling + 1-tap hardware shadow map
-// + perspective/orthographic primary rays + 1-tap scalar DEM heightfield solver.
+// Specialized via constant_id(0) k_spec_has_terrain:
+//   0 = Studio/Scene (SLM s_hdr/s_sb + Hi-Z real mesh depth + SLM analytical proxies + prev_hdr bounce, ZERO DEM dead code!)
+//   1 = Terrain (SLM s_hdr/s_sb + SSD-streamed .epack DEM heightfield + analytical proxies, ZERO Hi-Z/prev_hdr dead code!)
 
 #include "lighting_gi_common.slang"
+
+[[vk::constant_id(0)]] const uint k_spec_has_terrain = 0u;
+[[vk::constant_id(1)]] const uint k_spec_has_proxies = 1u;
 
 [[vk::binding(1, 0)]]
 Sampler2DShadow g_shadow_map;
@@ -20,10 +24,11 @@ groupshared float               s_hiz_d[100];
 groupshared uint                s_tile_proxy_cnt;
 groupshared LightingProxyGpu    s_tile_proxies[32];
 
-float3 gbuf_hiz_view_pos(LightingFrameHeader hdr, float persp, int2 gxy, float d_ndc) {
-    float2 uv  = (float2(gxy) + float2(0.5)) / float2(float(hdr.gi_width), float(hdr.gi_height));
-    float2 fpx = uv * float2(float(hdr.full_width), float(hdr.full_height));
-    return lighting_pixel_to_view_pos(hdr, persp, fpx, lighting_hiz_depth_to_view_z(d_ndc, persp));
+float3 gbuf_hiz_view_pos_fast(float2 scale_xy, float2 bias_xy, float persp, int2 gxy, float d_ndc) {
+    float  vz     = lighting_hiz_depth_to_view_z(d_ndc, persp);
+    float  w_clip = (persp > 1.0e-7) ? max(1.0 - vz * persp, 1.0e-4) : 1.0;
+    float2 vxy    = float2(gxy) * scale_xy + bias_xy;
+    return float3(vxy * w_clip, vz);
 }
 
 bool ray_terrain_slab(uint64_t terrain_dir_bda,
@@ -56,7 +61,7 @@ bool ray_terrain_slab(uint64_t terrain_dir_bda,
                 return false;
             }
         } else {
-            float inv_d = 1.0 / rd[a];
+            float inv_d = rcp(rd[a]);
             float s0    = (bmin[a] - ro[a]) * inv_d;
             float s1    = (bmax[a] - ro[a]) * inv_d;
             if (s0 > s1) {
@@ -89,7 +94,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
         s_sb             = ((LightingShadowBlock *)(pc.env_bda + k_lighting_shadow_offset))[0];
         s_tile_proxy_cnt = 0u;
         s_has_hiz        = 0u;
-        if (s_hdr.scene_hiz_bda != 0ull && s_hdr.terrain_dir_bda == 0ull) {
+        if (k_spec_has_terrain == 0u && s_hdr.scene_hiz_bda != 0ull) {
             LightingHizHeader *hh = (LightingHizHeader *)s_hdr.scene_hiz_bda;
             if (hh->mip_count > 0u) {
                 LightingHizMipInfo m0 = hh->mips[0];
@@ -104,38 +109,43 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
 
     LightingFrameHeader hdr = s_hdr;
     LightingShadowBlock sb  = s_sb;
-    if (hdr.magic != k_lighting_magic || hdr.gbuf_bda == 0ull ||
-        hdr.gi_width == 0u || hdr.gi_height == 0u) {
+    uint gi_w = hdr.gi_width;
+    uint gi_h = hdr.gi_height;
+    if (hdr.magic != k_lighting_magic || hdr.gbuf_bda == 0ull || gi_w == 0u || gi_h == 0u) {
         return;
     }
 
-    // Cooperatively load 10x10 padded Hi-Z Mip 0 tile into SLM (real triangle depth for all meshes/rigs/soft bodies)
-    if (s_has_hiz != 0u) {
+    // Cooperatively load 10x10 padded Hi-Z Mip 0 tile into SLM
+    if (k_spec_has_terrain == 0u && s_has_hiz != 0u) {
         float *hiz_floats = (float *)(hdr.scene_hiz_bda + 256ull);
         LightingHizMipInfo m0 = s_hiz_m0;
         int2 tile_org = int2(gid.xy * 8u) - int2(1, 1);
-        int2 gi_max   = int2(int(hdr.gi_width) - 1, int(hdr.gi_height) - 1);
-        bool same_res = (m0.width == hdr.gi_width && m0.height == hdr.gi_height);
+        int2 gi_max   = int2(int(gi_w) - 1, int(gi_h) - 1);
+        bool same_res = (m0.width == gi_w && m0.height == gi_h);
         for (uint slot = lidx; slot < 100u; slot += 64u) {
             int hy = int(slot / 10u);
             int hx = int(slot - uint(hy) * 10u);
             int2 gc = clamp(tile_org + int2(hx, hy), int2(0), gi_max);
-            uint mx = same_res ? uint(gc.x) : min(uint((float(gc.x) + 0.5) * float(m0.width)  / float(hdr.gi_width)),  m0.width  - 1u);
-            uint my = same_res ? uint(gc.y) : min(uint((float(gc.y) + 0.5) * float(m0.height) / float(hdr.gi_height)), m0.height - 1u);
+            uint mx = same_res ? uint(gc.x) : min(uint((float(gc.x) + 0.5) * float(m0.width)  / float(gi_w)), m0.width  - 1u);
+            uint my = same_res ? uint(gc.y) : min(uint((float(gc.y) + 0.5) * float(m0.height) / float(gi_h)), m0.height - 1u);
             s_hiz_d[slot] = hiz_floats[m0.offset_floats + my * m0.width + mx];
         }
     }
 
-    float4 q     = float4(hdr.qx, hdr.qy, hdr.qz, hdr.qw);
-    float3 cam   = float3(hdr.cam_x, hdr.cam_y, hdr.cam_z);
-    uint   p_cnt = (hdr.proxies_bda != 0ull) ? min(hdr.proxy_count, 128u) : 0u;
+    float4 q      = float4(hdr.qx, hdr.qy, hdr.qz, hdr.qw);
+    float3 cam    = float3(hdr.cam_x, hdr.cam_y, hdr.cam_z);
+    float  persp  = sb.persp;
+    float  full_w = max(float(hdr.full_width),  1.0);
+    float  full_h = max(float(hdr.full_height), 1.0);
+    float  zoom   = max(hdr.zoom, 1.0e-5);
+    float  inv_z  = rcp(zoom);
+    uint   p_cnt  = (hdr.proxies_bda != 0ull) ? min(hdr.proxy_count, 128u) : 0u;
 
     // Cooperative 8x8 tile-frustum sphere culling into zero-latency on-chip SLM
-    if (p_cnt > 0u) {
-        float2 scale_px = float2(float(hdr.full_width), float(hdr.full_height)) /
-                          float2(float(hdr.gi_width),   float(hdr.gi_height));
+    if (k_spec_has_proxies != 0u && p_cnt > 0u) {
+        float2 scale_px = float2(full_w / float(gi_w), full_h / float(gi_h));
         float2 fpx0 = float2(gid.xy * 8u) * scale_px;
-        float2 fpx1 = float2(min(gid.xy * 8u + uint2(8u, 8u), uint2(hdr.gi_width, hdr.gi_height))) * scale_px;
+        float2 fpx1 = float2(min(gid.xy * 8u + uint2(8u, 8u), uint2(gi_w, gi_h))) * scale_px;
         float2 va   = lighting_pixel_to_view_xy(hdr, fpx0);
         float2 vb   = lighting_pixel_to_view_xy(hdr, fpx1);
         float2 vmin = min(va, vb);
@@ -144,21 +154,21 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
         LightingProxyGpu *proxies = (LightingProxyGpu *)hdr.proxies_bda;
         for (uint base = 0u; base < p_cnt; base += 64u) {
             uint i = base + lidx;
-            bool in_tile = false;
             if (i < p_cnt) {
                 LightingProxyGpu pr = proxies[i];
                 float  r  = proxy_bound_radius(pr);
                 float3 vc = view_of(pr.center, q, cam);
-                if (sb.persp > 1.0e-7) {
-                    float w_far  = 1.0 - (vc.z - r) * sb.persp;
-                    float w_near = 1.0 - (vc.z + r) * sb.persp;
+                bool in_tile = false;
+                if (persp > 1.0e-7) {
+                    float w_far  = 1.0 - (vc.z - r) * persp;
+                    float w_near = 1.0 - (vc.z + r) * persp;
                     if (w_far > 0.01) {
                         if (w_near <= 0.08) {
                             in_tile = true;
                         } else {
-                            float  w_c     = max(1.0 - vc.z * sb.persp, 0.08);
-                            float2 pc_proj = vc.xy / w_c;
-                            float2 r_proj  = (float2(r) + abs(pc_proj) * (r * sb.persp)) / w_near;
+                            float  w_c     = max(1.0 - vc.z * persp, 0.08);
+                            float2 pc_proj = vc.xy * rcp(w_c);
+                            float2 r_proj  = (float2(r) + abs(pc_proj) * (r * persp)) * rcp(w_near);
                             in_tile = (pc_proj.x + r_proj.x >= vmin.x && pc_proj.x - r_proj.x <= vmax.x &&
                                        pc_proj.y + r_proj.y >= vmin.y && pc_proj.y - r_proj.y <= vmax.y);
                         }
@@ -177,19 +187,21 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
             }
         }
     }
-    GroupMemoryBarrierWithGroupSync();
+    if (k_spec_has_terrain == 0u || k_spec_has_proxies != 0u) {
+        GroupMemoryBarrierWithGroupSync();
+    }
 
-    if (tid.x >= hdr.gi_width || tid.y >= hdr.gi_height) {
+    if (tid.x >= gi_w || tid.y >= gi_h) {
         return;
     }
 
-    bool   hit_any = false;
-    float2 uv      = (float2(tid.xy) + float2(0.5)) / float2(float(hdr.gi_width), float(hdr.gi_height));
-    float2 full_px = uv * float2(float(hdr.full_width), float(hdr.full_height));
+    bool   hit_any   = false;
+    float2 inv_gi_wh = float2(full_w / float(gi_w), full_h / float(gi_h));
+    float2 full_px   = (float2(tid.xy) + float2(0.5)) * inv_gi_wh;
 
     float3 ro, rd;
     float  best_t;
-    lighting_primary_ray(hdr, sb.persp, full_px, ro, rd, best_t);
+    lighting_primary_ray(hdr, persp, full_px, ro, rd, best_t);
 
     bool   hit_hiz         = false;
     bool   best_is_terrain = false;
@@ -199,24 +211,25 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
     float  best_rgh        = 0.24;
     uint   best_flags      = 0u;
     float  hiz_t           = best_t;
-    float  px_w_hiz        = 1.0 / max(hdr.zoom, 1.0e-4);
+    float  px_w_hiz        = inv_z;
 
-    // 0. True Real-Geometry Screen-Space Hi-Z Depth + Edge-Preserving Normal Reconstruction:
-    //    Populates exact triangles for ALL scene meshes, rigged skeletons, deformed soft bodies,
-    //    and 100+ object imported glTF/Blender scenes with ZERO 32-proxy limit!
-    if (s_has_hiz != 0u) {
+    // 0. True Real-Geometry Screen-Space Hi-Z Depth + Edge-Preserving Normal Reconstruction
+    if (k_spec_has_terrain == 0u && s_has_hiz != 0u) {
         uint cx = gtid.x + 1u;
         uint cy = gtid.y + 1u;
         float d_c = s_hiz_d[cy * 10u + cx];
         if (d_c > 1.0e-6) {
-            float3 p_c = gbuf_hiz_view_pos(hdr, sb.persp, int2(tid.xy), d_c);
+            float2 h_scale = float2( inv_gi_wh.x * inv_z, -inv_gi_wh.y * inv_z);
+            float2 h_bias  = float2((0.5 * inv_gi_wh.x - full_w * 0.5) * inv_z,
+                                    (full_h * 0.5 - 0.5 * inv_gi_wh.y) * inv_z);
+            float3 p_c = gbuf_hiz_view_pos_fast(h_scale, h_bias, persp, int2(tid.xy), d_c);
             float  d_l = s_hiz_d[cy * 10u + (cx - 1u)];
             float  d_r = s_hiz_d[cy * 10u + (cx + 1u)];
             float  d_u = s_hiz_d[(cy - 1u) * 10u + cx];
             float  d_d = s_hiz_d[(cy + 1u) * 10u + cx];
 
-            float  w_c    = (sb.persp > 1.0e-7) ? max(1.0 - p_c.z * sb.persp, 0.08) : 1.0;
-            float  step_w = (float(hdr.full_width) / max(float(hdr.gi_width), 1.0)) * w_c / max(hdr.zoom, 1.0e-4);
+            float  w_c    = (persp > 1.0e-7) ? max(1.0 - p_c.z * persp, 0.08) : 1.0;
+            float  step_w = inv_gi_wh.x * w_c * inv_z;
             px_w_hiz      = step_w * 0.5;
             float  edge_z = step_w * 3.0;
 
@@ -224,52 +237,47 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
             bool   ok_l = (d_l > 1.0e-6);
             bool   ok_r = (d_r > 1.0e-6);
             if (ok_l && ok_r) {
-                float3 p_l = gbuf_hiz_view_pos(hdr, sb.persp, int2(tid.xy) + int2(-1, 0), d_l);
-                float3 p_r = gbuf_hiz_view_pos(hdr, sb.persp, int2(tid.xy) + int2( 1, 0), d_r);
+                float3 p_l = gbuf_hiz_view_pos_fast(h_scale, h_bias, persp, int2(tid.xy) + int2(-1, 0), d_l);
+                float3 p_r = gbuf_hiz_view_pos_fast(h_scale, h_bias, persp, int2(tid.xy) + int2( 1, 0), d_r);
                 float3 dl  = p_c - p_l;
                 float3 dr  = p_r - p_c;
-                if (abs(dl.z) < edge_z && abs(dr.z) < edge_z) {
-                    dpdx = 0.5 * (p_r - p_l);
-                } else {
-                    dpdx = (abs(dr.z) < abs(dl.z)) ? dr : dl;
-                }
+                dpdx = (abs(dl.z) < edge_z && abs(dr.z) < edge_z)
+                     ? (0.5 * (p_r - p_l))
+                     : ((abs(dr.z) < abs(dl.z)) ? dr : dl);
             } else if (ok_r) {
-                dpdx = gbuf_hiz_view_pos(hdr, sb.persp, int2(tid.xy) + int2(1, 0), d_r) - p_c;
+                dpdx = gbuf_hiz_view_pos_fast(h_scale, h_bias, persp, int2(tid.xy) + int2(1, 0), d_r) - p_c;
             } else if (ok_l) {
-                dpdx = p_c - gbuf_hiz_view_pos(hdr, sb.persp, int2(tid.xy) + int2(-1, 0), d_l);
+                dpdx = p_c - gbuf_hiz_view_pos_fast(h_scale, h_bias, persp, int2(tid.xy) + int2(-1, 0), d_l);
             }
 
-            // Screen +Y is downward while view +Y is upward: P_u (y-1) - P_c points +Y in view space
             float3 dpdy = float3(0.0, step_w, 0.0);
             bool   ok_u = (d_u > 1.0e-6);
             bool   ok_d = (d_d > 1.0e-6);
             if (ok_u && ok_d) {
-                float3 p_u = gbuf_hiz_view_pos(hdr, sb.persp, int2(tid.xy) + int2(0, -1), d_u);
-                float3 p_d = gbuf_hiz_view_pos(hdr, sb.persp, int2(tid.xy) + int2(0,  1), d_d);
+                float3 p_u = gbuf_hiz_view_pos_fast(h_scale, h_bias, persp, int2(tid.xy) + int2(0, -1), d_u);
+                float3 p_d = gbuf_hiz_view_pos_fast(h_scale, h_bias, persp, int2(tid.xy) + int2(0,  1), d_d);
                 float3 du  = p_u - p_c;
                 float3 dd  = p_c - p_d;
-                if (abs(du.z) < edge_z && abs(dd.z) < edge_z) {
-                    dpdy = 0.5 * (p_u - p_d);
-                } else {
-                    dpdy = (abs(du.z) < abs(dd.z)) ? du : dd;
-                }
+                dpdy = (abs(du.z) < edge_z && abs(dd.z) < edge_z)
+                     ? (0.5 * (p_u - p_d))
+                     : ((abs(du.z) < abs(dd.z)) ? du : dd);
             } else if (ok_u) {
-                dpdy = gbuf_hiz_view_pos(hdr, sb.persp, int2(tid.xy) + int2(0, -1), d_u) - p_c;
+                dpdy = gbuf_hiz_view_pos_fast(h_scale, h_bias, persp, int2(tid.xy) + int2(0, -1), d_u) - p_c;
             } else if (ok_d) {
-                dpdy = p_c - gbuf_hiz_view_pos(hdr, sb.persp, int2(tid.xy) + int2(0, 1), d_d);
+                dpdy = p_c - gbuf_hiz_view_pos_fast(h_scale, h_bias, persp, int2(tid.xy) + int2(0, 1), d_d);
             }
 
             float3 vn = cross(dpdx, dpdy);
             float  nl = dot(vn, vn);
-            float3 to_eye = (sb.persp > 1.0e-7)
-                          ? normalize(float3(0.0, 0.0, 1.0 / sb.persp) - p_c)
+            float3 to_eye = (persp > 1.0e-7)
+                          ? normalize(float3(0.0, 0.0, rcp(persp)) - p_c)
                           : float3(0.0, 0.0, 1.0);
             vn = (nl > 1.0e-10) ? (vn * rsqrt(nl)) : to_eye;
             if (dot(vn, to_eye) < 0.0) {
                 vn = -vn;
             }
 
-            float3 wp_hiz = lighting_view_to_world(hdr, p_c);
+            float3 wp_hiz = cam + lighting_inv_view_rotate(q, p_c);
             float  th     = dot(wp_hiz - ro, rd);
             if (th > 0.05 && th < best_t) {
                 best_t     = th;
@@ -284,18 +292,16 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
         }
     }
 
-    // 1. Evaluate tile-culled SLM analytical proxies:
-    //    - When Hi-Z is active: SCENE proxies supply exact albedo/emissive for matching Hi-Z hits
-    //      (zero coarse-proxy silhouette bulges on floor/sky!), while non-SCENE proxies (cube.c)
-    //      compete normally in depth.
-    //    - When Hi-Z is inactive: all proxies provide analytical primary depth & normals.
+    // 1. Separate pure-SLM vs global proxy loops (dead-stripped completely when k_spec_has_proxies == 0u!)
+    if (k_spec_has_proxies != 0u) {
     uint  tile_cnt         = s_tile_proxy_cnt;
     float best_mat_dt      = max(px_w_hiz * 60.0, 75.0);
     float proxy_search_max = hit_hiz ? (hiz_t + best_mat_dt) : best_t;
-    if (tile_cnt > 0u && tile_cnt <= 32u) {
+    if (tile_cnt <= 32u) {
         for (uint i = 0u; i < tile_cnt; ++i) {
             LightingProxyGpu pr = s_tile_proxies[i];
-            bool is_scene_pr = (s_has_hiz != 0u) && ((proxy_flags(pr) & k_lighting_proxy_flag_scene) != 0u);
+            bool is_scene_pr = (k_spec_has_terrain == 0u) && (s_has_hiz != 0u) &&
+                               ((proxy_flags(pr) & k_lighting_proxy_flag_scene) != 0u);
             if (is_scene_pr && !hit_hiz) {
                 continue;
             }
@@ -324,11 +330,12 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
                 }
             }
         }
-    } else if (tile_cnt > 32u) {
-        LightingProxyGpu *proxies = (LightingProxyGpu *)hdr.proxies_bda;
+    } else if (p_cnt > 0u) {
+        LightingProxyGpu *proxies_g = (LightingProxyGpu *)hdr.proxies_bda;
         for (uint i = 0u; i < p_cnt; ++i) {
-            LightingProxyGpu pr = proxies[i];
-            bool is_scene_pr = (s_has_hiz != 0u) && ((proxy_flags(pr) & k_lighting_proxy_flag_scene) != 0u);
+            LightingProxyGpu pr = proxies_g[i];
+            bool is_scene_pr = (k_spec_has_terrain == 0u) && (s_has_hiz != 0u) &&
+                               ((proxy_flags(pr) & k_lighting_proxy_flag_scene) != 0u);
             if (is_scene_pr && !hit_hiz) {
                 continue;
             }
@@ -358,14 +365,17 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
             }
         }
     }
+    }
 
-    // 2. SSD-streamed .epack DEM heightfield (1-tap scalar search + secant-refined bisection + 1 full hit decode)
-    if (hdr.terrain_dir_bda != 0ull) {
+    // 2. SSD-streamed .epack DEM heightfield (ONLY compiled in k_spec_has_terrain == 1u!)
+    if (k_spec_has_terrain != 0u && hdr.terrain_dir_bda != 0ull) {
+        uint64_t t_bda  = hdr.terrain_dir_bda;
+        float    e_base = hdr.elev_base_m;
+        float    v_scl  = hdr.vertical_scale;
         float t0 = 0.0, t1 = 0.0;
-        if (ray_terrain_slab(hdr.terrain_dir_bda, hdr.elev_base_m, hdr.vertical_scale,
-                             ro, rd, best_t, t0, t1)) {
+        if (ray_terrain_slab(t_bda, e_base, v_scl, ro, rd, best_t, t0, t1)) {
             uint  steps     = hdr.oracle_mode != 0u ? 20u : 14u;
-            float dt        = (t1 - t0) / float(steps);
+            float dt        = (t1 - t0) * rcp(float(steps));
             float t_prev    = t0;
             float h_prev    = 0.0;
             bool  have_prev = false;
@@ -377,8 +387,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
                 float  tc = t0 + dt * float(s);
                 float3 wp = ro + rd * tc;
                 float  dz = 0.0;
-                if (lighting_sample_terrain_height_fast(
-                        hdr.terrain_dir_bda, hdr.elev_base_m, hdr.vertical_scale, wp.xy, 3, dz)) {
+                if (lighting_sample_terrain_height_fast(t_bda, e_base, v_scl, wp.xy, 3, dz)) {
                     float diff = wp.z - dz;
                     if (diff <= 0.0) {
                         t_hi      = tc;
@@ -398,27 +407,24 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
                 float ha = have_prev ? h_prev : 0.0;
                 float hb = h_hi;
                 if (have_prev) {
-                    [unroll]
+                    [loop]
                     for (int r = 0; r < 4; ++r) {
                         float  tm = 0.5 * (ta + tb);
                         float3 wp = ro + rd * tm;
                         float  dz = 0.0;
-                        if (lighting_sample_terrain_height_fast(
-                                hdr.terrain_dir_bda, hdr.elev_base_m, hdr.vertical_scale, wp.xy, 4, dz)) {
+                        if (lighting_sample_terrain_height_fast(t_bda, e_base, v_scl, wp.xy, 4, dz)) {
                             float dm = wp.z - dz;
                             if (dm <= 0.0) {
-                                tb = tm;
-                                hb = dm;
+                                tb = tm; hb = dm;
                             } else {
-                                ta = tm;
-                                ha = dm;
+                                ta = tm; ha = dm;
                             }
                         } else {
                             ta = tm;
                         }
                     }
                 }
-                float  frac_t  = (ha > 0.0 && hb < 0.0) ? clamp(ha / max(ha - hb, 1.0e-4), 0.0, 1.0) : 0.5;
+                float  frac_t  = (ha > 0.0 && hb < 0.0) ? clamp(ha * rcp(max(ha - hb, 1.0e-4)), 0.0, 1.0) : 0.5;
                 float  t_final = lerp(ta, tb, frac_t);
                 float3 wp_hit  = ro + rd * t_final;
                 float  dz_hit  = 0.0;
@@ -440,19 +446,19 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
 
     // 3. True 3D World-Space Ground Plane z = hdr.ground_z
     if (hdr.has_ground != 0u && rd.z < -0.004) {
-        float tg = (hdr.ground_z - ro.z) / rd.z;
+        float tg = (hdr.ground_z - ro.z) * rcp(rd.z);
         if (tg > 0.05 && tg < best_t - 0.05) {
             float3 gwp = ro + rd * tg;
-            float  gd  = length(gwp.xy - cam.xy);
-            if (gd < 8500.0) {
+            float2 gd2 = gwp.xy - cam.xy;
+            if (dot(gd2, gd2) < (8500.0 * 8500.0)) {
                 best_t          = tg;
                 best_wnrm       = float3(0.0, 0.0, 1.0);
-                    best_alb        = float3(hdr.ground_r, hdr.ground_g, hdr.ground_b);
-                    best_emi        = float3(0.0);
-                    best_rgh        = 0.42;
-                    best_is_terrain = false;
-                    best_flags      = 3u;
-                    hit_any         = true;
+                best_alb        = float3(hdr.ground_r, hdr.ground_g, hdr.ground_b);
+                best_emi        = float3(0.0);
+                best_rgh        = 0.42;
+                best_is_terrain = false;
+                best_flags      = 3u;
+                hit_any         = true;
             }
         }
     }
@@ -469,29 +475,25 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
             hdr, sb, world_pos, best_wnrm, best_alb, best_emi, sun_vis, best_is_terrain);
 
         // Tier 2/3 Infinite Multi-Bounce GI + Dynamic Local-Light Radiance Feedback via prev_hdr!
-        // Reprojects world_pos into previous frame's Karis-filtered HDR mip 1 so dynamic point/spot lights,
-        // glowing combat effects, and 2nd/3rd/4th sun bounces automatically inject into SSILVB + HRC GI!
-        if (!best_is_terrain && (hdr.scene_flags & k_lighting_flag_has_prev_hdr) != 0u) {
-            float  prev_vz = 0.0;
-            float2 puv     = lighting_world_to_prev_gi_uv(hdr, sb.prev_persp, world_pos, prev_vz);
+        if (k_spec_has_terrain == 0u && !best_is_terrain && (hdr.scene_flags & k_lighting_flag_has_prev_hdr) != 0u) {
+            float  prev_vz    = 0.0;
+            float  prev_persp = sb.prev_persp;
+            float2 puv        = lighting_world_to_prev_gi_uv(hdr, prev_persp, world_pos, prev_vz);
             if (all(puv >= float2(0.01)) && all(puv <= float2(0.99))) {
                 bool depth_ok = true;
                 if (hdr.history_valid != 0u && hdr.gi_prev_bda != 0ull) {
-                    uint px = min(uint(puv.x * float(hdr.gi_width)),  hdr.gi_width  - 1u);
-                    uint py = min(uint(puv.y * float(hdr.gi_height)), hdr.gi_height - 1u);
-                    LightingGiTexel ptex = ((LightingGiTexel *)hdr.gi_prev_bda)[py * hdr.gi_width + px];
-                    float prev_wc   = (sb.prev_persp > 1.0e-7) ? max(1.0 - prev_vz * sb.prev_persp, 0.08) : 1.0;
-                    float inv_ppx_w = max(hdr.prev_zoom, 1.0e-4) / prev_wc;
-                    depth_ok = (ptex.view_z > -1.0e19 && abs(ptex.view_z - prev_vz) * inv_ppx_w < 16.0);
+                    uint px = min(uint(puv.x * float(gi_w)), gi_w - 1u);
+                    uint py = min(uint(puv.y * float(gi_h)), gi_h - 1u);
+                    float prev_g_vz = ((float *)hdr.gi_prev_bda)[(py * gi_w + px) * 4u];
+                    float prev_wc   = (prev_persp > 1.0e-7) ? max(1.0 - prev_vz * prev_persp, 0.08) : 1.0;
+                    float inv_ppx_w = max(hdr.prev_zoom, 1.0e-4) * rcp(prev_wc);
+                    depth_ok = (prev_g_vz > -1.0e19 && abs(prev_g_vz - prev_vz) * inv_ppx_w < 16.0);
                 }
                 if (depth_ok) {
                     float3 prev_rad = max(g_prev_hdr.SampleLevel(puv, 1.0).rgb, float3(0.0));
                     if ((hdr.scene_flags & k_lighting_flag_wide_gamut) != 0u) {
                         prev_rad = brdf_rec2020_to_rec709(prev_rad);
                     }
-                    // Strictly contractive, albedo-modulated excess feedback:
-                    // injects dynamic local lights & 2nd/3rd/inf bounces without double-counting
-                    // direct Sun light or ever diverging (loop gain strictly < 0.75)!
                     float3 extra_rad = max(prev_rad - rad, float3(0.0));
                     float3 bounce_in = min(extra_rad, float3(4.5)) * (best_alb * 0.42);
                     rad += bounce_in;
@@ -513,5 +515,5 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
         out_tex.alb_flags     = 0u;
     }
 
-    ((LightingGbufTexelGpu *)hdr.gbuf_bda)[tid.y * hdr.gi_width + tid.x] = out_tex;
+    ((LightingGbufTexelGpu *)hdr.gbuf_bda)[tid.y * gi_w + tid.x] = out_tex;
 }

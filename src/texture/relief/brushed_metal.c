@@ -2,29 +2,32 @@
 #include <math.h>
 #include <stdlib.h>
 
-int texture_relief_build_brushed_metal(uint32_t dim, uint32_t seed,
-                                       bool panel_seams, TextureReliefPack *out) {
-    if (out == nullptr || dim < 16u) {
-        return -1;
-    }
-    *out = (TextureReliefPack){0};
+typedef struct BrushedMetalCtx {
+    float   *h;
+    uint8_t *alb;
+    uint8_t *mr;
+    uint32_t dim;
+    uint32_t seed;
+    bool     panel_seams;
+} BrushedMetalCtx;
 
-    const size_t npix   = (size_t)dim * (size_t)dim;
-    const size_t nbytes = npix * 4u;
-    float   *h   = malloc(npix * sizeof(float));
-    uint8_t *alb = malloc(nbytes);
-    uint8_t *mr  = malloc(nbytes);
-    if (h == nullptr || alb == nullptr || mr == nullptr) {
-        free(h);
-        free(alb);
-        free(mr);
-        return -1;
-    }
+static void build_brushed_metal_rows(uint32_t y0, uint32_t y1, void *vctx) {
+    const BrushedMetalCtx *ctx = (const BrushedMetalCtx *)vctx;
+    float   *h    = ctx->h;
+    uint8_t *alb  = ctx->alb;
+    uint8_t *mr   = ctx->mr;
+    const uint32_t dim         = ctx->dim;
+    const uint32_t seed        = ctx->seed;
+    const bool     panel_seams = ctx->panel_seams;
+    const float    inv_dim     = 1.0f / (float)dim;
 
-    for (uint32_t y = 0u; y < dim; ++y) {
-        const float v = (float)y / (float)dim;
+    for (uint32_t y = y0; y < y1; ++y) {
+        const float v = (float)y * inv_dim;
+        float   *h_row   = h   + (size_t)y * dim;
+        uint8_t *alb_row = alb + ((size_t)y * dim) * 4u;
+        uint8_t *mr_row  = mr  + ((size_t)y * dim) * 4u;
         for (uint32_t x = 0u; x < dim; ++x) {
-            const float u = (float)x / (float)dim;
+            const float u = (float)x * inv_dim;
 
             // Anisotropic directional brushed machining grooves along U.
             const float s1    = rel_periodic_vnoise(u, v, 4, 48, seed + 13u);
@@ -52,10 +55,13 @@ int texture_relief_build_brushed_metal(uint32_t dim, uint32_t seed,
                 // Subtle countersunk corner fastener recesses near each plate corner.
                 float cx = fminf(fabsf(lx - 0.09f), fabsf(lx - 0.91f));
                 float cy = fminf(fabsf(ly - 0.09f), fabsf(ly - 0.91f));
-                float cr = sqrtf(cx * cx + cy * cy);
-                float rim  = rel_smoothstep(0.032f, 0.022f, cr) * (1.0f - rel_smoothstep(0.020f, 0.012f, cr));
-                float hole = rel_smoothstep(0.022f, 0.010f, cr);
-                rivet_dip  = hole * 0.42f - rim * 0.08f;
+                float cr2 = cx * cx + cy * cy;
+                if (cr2 < 0.032f * 0.032f) {
+                    float cr   = sqrtf(cr2);
+                    float rim  = rel_smoothstep(0.032f, 0.022f, cr) * (1.0f - rel_smoothstep(0.020f, 0.012f, cr));
+                    float hole = rel_smoothstep(0.022f, 0.010f, cr);
+                    rivet_dip  = hole * 0.42f - rim * 0.08f;
+                }
             }
 
             const float groove_h = 0.16f + 0.06f * fine;
@@ -64,7 +70,7 @@ int texture_relief_build_brushed_metal(uint32_t dim, uint32_t seed,
                 ? (0.80f + (brush - 0.5f) * 0.16f + (fine - 0.5f) * 0.04f - rivet_dip)
                 : (0.56f + (brush - 0.5f) * 0.62f + (fine - 0.5f) * 0.10f);
             const float hv       = rel_clampf(groove_h + (face_h - groove_h) * panel_mask, 0.04f, 0.99f);
-            h[(size_t)y * dim + x] = hv;
+            h_row[x] = hv;
 
             const float edge_glint = panel_mask * (1.0f - panel_mask) * 4.0f;
             const float face_l = rel_clampf(0.84f + panel_var + (brush - 0.5f) * 0.10f
@@ -78,18 +84,43 @@ int texture_relief_build_brushed_metal(uint32_t dim, uint32_t seed,
             const float rgh_out  = 0.84f + (rgh_face - 0.84f) * panel_mask;
             const float met_out  = panel_seams ? (0.32f + 0.58f * panel_mask) : 0.95f;
 
-            const size_t o = ((size_t)y * dim + x) * 4u;
-            alb[o + 0u] = rel_u8(lum * 0.97f);
-            alb[o + 1u] = rel_u8(lum * 1.00f);
-            alb[o + 2u] = rel_u8(lum * 1.04f);
-            alb[o + 3u] = 255u;
+            const size_t ox = (size_t)x * 4u;
+            alb_row[ox + 0u] = rel_u8(lum * 0.97f);
+            alb_row[ox + 1u] = rel_u8(lum * 1.00f);
+            alb_row[ox + 2u] = rel_u8(lum * 1.04f);
+            alb_row[ox + 3u] = 255u;
 
-            mr[o + 0u] = 255u;
-            mr[o + 1u] = rel_u8(rgh_out);
-            mr[o + 2u] = rel_u8(met_out);
-            mr[o + 3u] = 255u;
+            mr_row[ox + 0u] = 255u;
+            mr_row[ox + 1u] = rel_u8(rgh_out);
+            mr_row[ox + 2u] = rel_u8(met_out);
+            mr_row[ox + 3u] = 255u;
         }
     }
+}
+
+int texture_relief_build_brushed_metal(uint32_t dim, uint32_t seed,
+                                       bool panel_seams, TextureReliefPack *out) {
+    if (out == nullptr || dim < 16u) {
+        return -1;
+    }
+    *out = (TextureReliefPack){0};
+
+    const size_t npix   = (size_t)dim * (size_t)dim;
+    const size_t nbytes = npix * 4u;
+    float   *h   = malloc(npix * sizeof(float));
+    uint8_t *alb = malloc(nbytes);
+    uint8_t *mr  = malloc(nbytes);
+    if (h == nullptr || alb == nullptr || mr == nullptr) {
+        free(h);
+        free(alb);
+        free(mr);
+        return -1;
+    }
+
+    BrushedMetalCtx ctx = {
+        .h = h, .alb = alb, .mr = mr, .dim = dim, .seed = seed, .panel_seams = panel_seams
+    };
+    rel_parallel_rows(dim, build_brushed_metal_rows, &ctx);
 
     uint8_t *nh  = nullptr;
     uint8_t *occ = nullptr;

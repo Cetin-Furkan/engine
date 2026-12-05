@@ -266,8 +266,12 @@ typedef struct SceneGpuState {
     VulkanGfxLive         visbuf_gfx;
     VkPipelineLayout      resolve_layout;
     VulkanGfxLive         resolve_gfx;
-    VulkanGfxLive         meshlet_gfx;
-    VulkanGfxLive         meshlet_blend_gfx;
+    // Lazy SPIR-V specialized meshlet pipelines: [tier 0..2][feat 0..7] (debug=0, discard=0)
+    VulkanGfxLive         meshlet_opaque_gfx[3][8];
+    VulkanGfxLive         meshlet_alpha_gfx[3];
+    VulkanGfxLive         meshlet_debug_gfx[3];
+    VulkanGfxLive         meshlet_blend_gfx[3];
+    VulkanGfxLive         meshlet_blend_debug_gfx[3];
     VulkanGfxLive         shadow_gfx;
 
     uint32_t              frame_slot;
@@ -284,6 +288,9 @@ typedef struct SceneGpuState {
     bool                  any_real_two_sided;
     bool                  any_alpha_mask;
     bool                  any_skinned;
+    bool                  any_pom;
+    bool                  any_adv_mat;
+    bool                  any_lit_blend;
     bool                  shadow_culled_this_frame;
     uint32_t              shadow_cascade_count;
     float                 shadow_clip_vps[K_SCENE_MAX_SHADOW_CASCADES][16];

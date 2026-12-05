@@ -40,6 +40,8 @@ typedef struct LightingGraphCtx {
     uint32_t hrc_h0;
     uint32_t tile_w;
     uint32_t tile_h;
+    uint32_t light_cull_flags;
+    uint32_t gi_variant;       // bit 0 = has_terrain, bit 1 = has_proxies
 } LightingGraphCtx;
 
 typedef struct LightingGpuState {
@@ -54,9 +56,9 @@ typedef struct LightingGpuState {
     VkPipelineLayout      gbuf_layout;
     VkPipelineLayout      comp_layout;
     VkPipelineLayout      ssilvb_layout;
-    VkPipeline            pipe_gbuf;
-    VkPipeline            pipe_hrc;
-    VkPipeline            pipe_ssilvb;
+    VkPipeline            pipe_gbuf[4];    // [has_terrain | (has_proxies << 1)]
+    VkPipeline            pipe_hrc[4];     // [has_terrain | (has_proxies << 1)]
+    VkPipeline            pipe_ssilvb[2];  // [0] = trace,        [1] = denoise
 
     VkImage               gi_tex_img;
     VkDeviceMemory        gi_tex_mem;
@@ -129,6 +131,14 @@ typedef struct LightingGpuState {
     uint32_t              sky_preset_idx;
     bool                  sun_initialized;
 
+    // Analytic exponential height fog + Rayleigh/Mie aerial perspective
+    float                 fog_density;
+    float                 fog_height_falloff;
+    float                 fog_base_z;
+    float                 fog_sun_scatter;
+    float                 fog_color[3];
+    float                 fog_max_opacity;
+
     // 16x16 Screen-Tile 128-Bit Compute Light Culler
     VkPipelineLayout      light_cull_layout;
     VkPipeline            pipe_light_cull;
@@ -138,6 +148,7 @@ typedef struct LightingGpuState {
     uint32_t              tile_h;
     bool                  tile_mask_used;
     bool                  tile_cull_ran;
+    bool                  has_lit_translucent;
 
     // BDA Env ring & GI slab
     DaBuffer              env_buf;
@@ -233,7 +244,8 @@ void          lt_ibl_shutdown(VulkanContext *vk);
 void          lt_ibl_prepare_graph(RgGraph *g, bool allow_bake);
 
 // 16x16 Screen-Tile 128-Bit Compute Light Culler module (light_cull.c)
-bool          lt_light_cull_prepare(RgGraph *g, uint32_t width, uint32_t height, uint64_t env_bda);
+bool          lt_light_cull_ensure(uint32_t width, uint32_t height);
+void          lt_light_cull_schedule(RgGraph *g, RgResHandle gi_gbuf_res, uint64_t env_bda, uint32_t flags);
 void          lt_light_cull_shutdown(VulkanContext *vk);
 
 // Bounded-VNDF Hi-Z SSR + prev_hdr 5-Mip Karis Feedback module (ssr/ssr_pass.c)

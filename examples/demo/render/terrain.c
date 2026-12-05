@@ -110,7 +110,7 @@ static int terrain_ensure_ready(void) {
     if (backend_is_v2_archive()) {
         if (!camera_refresh_turntable_home_z()) {
             float cz = backend_sample_elevation_world_z(0.0f, 0.0f);
-            camera_set_turntable_mode(true);
+            camera_set_scene_3d(true, false, true);
             camera_set_home_pose(0.0f, 0.0f, cz, -0.22f, 0.48f, 0.062f);
         }
     } else {
@@ -330,6 +330,9 @@ void terrain_draw(VkCommandBuffer cmd,
 void terrain_set_pack_path(const char *path) {
     const char *norm = (path != nullptr && path[0] != '\0') ? path : "";
     bool changed = (strcmp(s_pack_path, norm) != 0);
+    if (changed) {
+        s_backend_failed = false;
+    }
     if (changed && s_backend_ready && s_vk != nullptr) {
         if (s_vk->device != VK_NULL_HANDLE) {
             (void)vkDeviceWaitIdle(s_vk->device);

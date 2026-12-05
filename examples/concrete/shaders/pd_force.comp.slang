@@ -26,8 +26,10 @@ void main(uint3 tid : SV_DispatchThreadID) {
     ConcreteMatGpu      *mats   = (ConcreteMatGpu *)pc.mats_bda;
     ConcreteSensorGpu   *sen    = (ConcreteSensorGpu *)pc.sensor_bda;
     uint                *gmask  = (uint *)pc.gmask_bda;
+    float4              *disp   = (float4 *)pc.disp_bda;
 
     ConcreteParticleGpu pi = parts[i];
+    float3 ui     = disp[i].xyz;
     ConcreteMatGpu      mi = mats[min(pi.phase, 2u)];
     float theta_i = fields[i].dilatation;
     float p_i     = fields[i].pressure_pa;
@@ -52,15 +54,17 @@ void main(uint3 tid : SV_DispatchThreadID) {
         float p_j     = fields[b.nbr_idx].pressure_pa;
         float inv_mj  = 1.0 / max(pj.weighted_m, 1.0e-18);
 
-        float3 yv = pj.pos - pi.pos;
+        float3 d0 = pj.rest_pos - pi.rest_pos;
+        float3 du = disp[b.nbr_idx].xyz - ui;
+        float3 yv = d0 + du;
         float  yl = length(yv);
         if (yl < 1.0e-7) {
             continue;
         }
         float3 dir = yv / yl;
-        float  xi  = b.rest_len;
-        float  e   = yl - xi;
-        float  s   = e / xi; // Engineering bond stretch
+        float  xi  = length(d0);
+        float  e   = (2.0 * dot(d0, du) + dot(du, du)) / max(yl + xi, 1.0e-12);
+        float  s   = e / max(xi, 1.0e-7); // Engineering bond stretch
 
         // Deviatoric extensions at endpoints i and j (exact 3D OSB-PD decomposition!)
         float ed_i = e - (theta_i * (1.0 / 3.0)) * xi;

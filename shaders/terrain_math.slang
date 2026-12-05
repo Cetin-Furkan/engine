@@ -349,10 +349,12 @@ public float tile_sample_bicubic_height_grad_m(uint64_t tile_bda, float2 uv, out
     }
 
     int max_i = int(k_tile_dim) - 1;
+    [loop]
     for (int dy = -1; dy <= 2; ++dy) {
         uint cy = uint(clamp(iy + dy, 0, max_i));
         float row_h  = 0.0;
         float row_dx = 0.0;
+        [loop]
         for (int dx = -1; dx <= 2; ++dx) {
             uint cx = uint(clamp(ix + dx, 0, max_i));
             float h = tile_load_height_m(tile_bda, cx, cy);
@@ -578,9 +580,11 @@ public float4 tile_sample_bicubic_imagery(uint64_t tile_bda, float2 uv, float ca
     } else {
         float3 sum = float3(0.0);
         int max_i = int(k_tile_dim) - 1;
+        [loop]
         for (int dy = -1; dy <= 2; ++dy) {
             uint cy = uint(clamp(iy + dy, 0, max_i));
             float3 row = float3(0.0);
+            [loop]
             for (int dx = -1; dx <= 2; ++dx) {
                 uint cx = uint(clamp(ix + dx, 0, max_i));
                 row += epack_load_rgb(words, cx, cy) * wx[dx + 1];
@@ -659,11 +663,11 @@ public float4 overlay_sample_bicubic_rgba(uint64_t pixels_bda, uint width_px, ui
     float4 sum = float4(0.0);
     float3 c_center = float3(0.0);
     float3 c_cross  = float3(0.0);
-    [unroll]
+    [loop]
     for (int dy = -1; dy <= 2; ++dy) {
         uint cy = uint(clamp(iy + dy, 0, max_y));
         float4 row = float4(0.0);
-        [unroll]
+        [loop]
         for (int dx = -1; dx <= 2; ++dx) {
             uint cx = uint(clamp(ix + dx, 0, max_x));
             float4 tex = unpack_rgba8(texels[cy * width_px + cx]);

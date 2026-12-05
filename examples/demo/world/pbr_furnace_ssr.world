@@ -1,0 +1,81 @@
+# ============================================================================
+# Engine v0.4.0 Showcase 1 — PBR Furnace, Bounded-VNDF SSR & Multi-Bounce GI Lab
+# Launch: ./build/release-iris_xe/bin/engine --world=furnace
+#         (or --world=examples/demo/world/pbr_furnace_ssr.world)
+#
+# Showcases:
+#   - Tier 3 Cinema (quality 3) + Multi-Bounce SSILVB/HRC GI + Bounded-VNDF Hi-Z SSR
+#   - Full material gallery: Anisotropic F82 metals (gold, titanium, copper),
+#     Dual-lobe Clearcoat (carpaint, cobalt, porcelain), SSS (jade, marble, wax, skin)
+#   - POM Relief masonry & flagstone bounce walls + specular dark porcelain floor
+#   - Press ` to cycle L1/L2/L3 | F12 to inspect Indirect GI / 32b VBAO / SSR / PCSS
+# ============================================================================
+
+mode 3d
+tab 0
+draw 0
+ground z
+gimbal 1
+hud 1
+plot 0
+text 0
+clear 0.018 0.024 0.038
+quality 3
+gi 1
+bloom 1
+sky golden
+sun 20 38
+fog 0.00018 0.0022 0.0 0.42 0.72 0.62 0.50 0.35
+camera 0 40 165 -0.18 1.20 0.62 turntable persp
+
+# Rear architectural masonry & flagstone bounce colonnade
+pbr box masonry -520 420 150 scale 1.45
+pbr box flagstone -180 440 150 scale 1.45
+pbr box flagstone 180 440 150 scale 1.45
+pbr box masonry 520 420 150 scale 1.45
+
+# Polished obsidian porcelain specular reflector plinths
+pbr cylinder porcelain -360 80 0 scale 1.40
+pbr cylinder porcelain 0 80 0 scale 1.55
+pbr cylinder porcelain 360 80 0 scale 1.40
+
+# Hero Shaderball & TorusKnot Metallic / Clearcoat Row (Front)
+pbr pedestal plinth -420 -90 0
+pbr shaderball carpaint -420 -90 96 scale 1.05 yaw 18 spin 1
+
+pbr pedestal plinth -210 -120 0
+pbr torusknot gold -210 -120 96 scale 1.18 yaw 12 spin 1
+
+pbr pedestal plinth 0 -130 0
+pbr shaderball titanium 0 -130 96 scale 1.12 yaw 0 spin 1
+
+pbr pedestal plinth 210 -120 0
+pbr torusknot copper 210 -120 96 scale 1.18 yaw -12 spin 1
+
+pbr pedestal plinth 420 -90 0
+pbr shaderball cobalt 420 -90 96 scale 1.05 yaw -18 spin 1
+
+# Subsurface Scattering & Emissive Bounce Row (Mid-Rear)
+pbr pedestal plinth -310 180 0
+pbr vase jade -310 180 96 scale 1.04
+
+pbr pedestal plinth -105 205 0
+pbr bust marble -105 205 96 scale 1.06 yaw 16
+
+pbr pedestal plinth 105 205 0
+pbr vase wax 105 205 96 scale 1.04
+
+pbr pedestal plinth 310 180 0
+pbr sphere porcelain 310 180 120 scale 0.96
+
+# Color-bleed GI Emissive Beacons (Cyan Left / Warm Amber Right)
+pbr sphere neon -540 130 140 scale 0.52
+pbr sphere neon 540 130 140 scale 0.52
+
+# Curated 6-Light Area & Rim Studio Rig (Exercises Karis Area Specular + PCSS)
+light spot 0 410 430 0.0 -0.82 -0.57 1.00 0.84 0.58 46.0 1600.0
+light point -480 -190 310 1.00 0.58 0.24 28.0 1450.0
+light point 480 -190 310 0.36 0.78 1.00 28.0 1450.0
+light point -360 270 220 0.18 0.92 0.72 22.0 1100.0
+light point 360 270 220 1.00 0.42 0.22 22.0 1100.0
+light point 0 -320 260 0.92 0.94 1.00 18.0 1300.0

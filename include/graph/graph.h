@@ -66,6 +66,15 @@ typedef struct RgAccess {
 
 typedef void (*RgPassFn)(VkCommandBuffer cmd, void *user);
 
+typedef struct RgVisPair {
+    VkPipelineStageFlags2 stage;
+    VkAccessFlags2        access;
+} RgVisPair;
+
+enum : uint32_t {
+    RG_MAX_VIS_PAIRS = 8u,
+};
+
 typedef struct RgResourceState {
     RgResKind             kind;
     const char           *name;
@@ -83,6 +92,8 @@ typedef struct RgResourceState {
     VkPipelineStageFlags2 read_stages;
     VkPipelineStageFlags2 visible_stages;
     VkAccessFlags2        visible_access;
+    RgVisPair             vis_pairs[RG_MAX_VIS_PAIRS];
+    uint32_t              vis_pair_count;
     bool                  dirty_write;
     bool                  has_readers;
 } RgResourceState;

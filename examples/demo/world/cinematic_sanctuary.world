@@ -1,0 +1,63 @@
+# ============================================================================
+# Engine v0.4.0 Showcase 4 — Golden-Hour Architectural Sanctuary (Cinema Tier 3)
+# Launch: ./build/release-iris_xe/bin/engine --world=sanctuary
+#         (or --world=examples/demo/world/cinematic_sanctuary.world)
+#
+# Showcases:
+#   - Tier 3 Cinema (quality 3) + Analytic Exponential Height Fog + Mie Sun Haze
+#   - Seamless 8-Head Anatomical SDF Humanoid (io_uring .hpack streaming + 11-bone
+#     skinning + 2-bone IK + 90-node GPU AVBD soft tissue + SSS Skin)
+#   - Sunlit stone temple sanctuary colonnade with warm torches & cool twilight fill
+#   - Hero relic gallery (24K Gold Trefoil, Imperial Jade Vase, Carrara Marble Bust)
+# ============================================================================
+
+mode 3d
+tab 0
+draw 0
+ground z
+gimbal 1
+hud 1
+plot 0
+text 0
+clear 0.038 0.028 0.026
+quality 3
+gi 1
+bloom 1
+sky golden
+sun 15 35
+fog 0.00026 0.0028 0.0 0.68 0.86 0.64 0.42 0.48
+camera 0 40 175 -0.14 1.24 0.64 turntable persp
+
+# Centerpiece: Anatomical SSS Humanoid in Contrapposto Stance
+figure 0 70 0 scale 1.08 yaw 12
+
+# Sanctuary Stone Colonnade (6 Temple Pillars + Rear Masonry Altar)
+pbr cylinder masonry -420 -180 0 scale 1.35
+pbr cylinder masonry 420 -180 0 scale 1.35
+pbr cylinder masonry -460 150 0 scale 1.35
+pbr cylinder masonry 460 150 0 scale 1.35
+pbr cylinder flagstone -340 420 0 scale 1.45
+pbr cylinder flagstone 340 420 0 scale 1.45
+pbr box flagstone 0 460 130 scale 1.60
+
+# Sacred Relic Pedestals Flanking the Sanctuary
+pbr pedestal plinth -255 -30 0
+pbr torusknot gold -255 -30 96 scale 1.15 yaw 22 spin 1
+
+pbr pedestal plinth 255 -30 0
+pbr bust marble 255 -30 96 scale 1.02 yaw -24
+
+pbr pedestal plinth -245 245 0
+pbr vase jade -245 245 96 scale 1.02
+
+pbr pedestal plinth 245 245 0
+pbr shaderball copper 245 245 96 scale 1.02 yaw -15 spin 1
+
+# Warm Amber Sanctuary Braziers + Golden Sun Rim + Cool Twilight Sky Fill
+light spot -320 -360 440 0.56 0.64 -0.52 1.00 0.72 0.36 48.0 1800.0
+light point -360 -150 220 1.00 0.48 0.14 32.0 1100.0
+light point 360 -150 220 1.00 0.48 0.14 32.0 1100.0
+light point -380 220 220 1.00 0.52 0.18 28.0 1050.0
+light point 380 220 220 1.00 0.52 0.18 28.0 1050.0
+light point 280 340 360 0.42 0.66 1.00 22.0 1500.0
+light point 0 110 290 1.00 0.84 0.62 16.0 900.0

@@ -1,3 +1,4 @@
+#include "gold/gold_cpu.h"
 #include "scene/scene.h"
 #include <math.h>
 #include <stdlib.h>
@@ -20,15 +21,6 @@ typedef struct HashEntry {
     bool     occupied;
 } HashEntry;
 
-static uint32_t expand_bits_10(uint32_t v) {
-    v &= 0x3FFu;
-    v = (v | (v << 16u)) & 0x030000FFu;
-    v = (v | (v <<  8u)) & 0x0300F00Fu;
-    v = (v | (v <<  4u)) & 0x030C30C3u;
-    v = (v | (v <<  2u)) & 0x09249249u;
-    return v;
-}
-
 static uint32_t morton3d_unit(float ux, float uy, float uz) {
     if (ux < 0.0f) ux = 0.0f; else if (ux > 1.0f) ux = 1.0f;
     if (uy < 0.0f) uy = 0.0f; else if (uy > 1.0f) uy = 1.0f;
@@ -36,24 +28,33 @@ static uint32_t morton3d_unit(float ux, float uy, float uz) {
     uint32_t ix = (uint32_t)(ux * 1023.0f + 0.5f);
     uint32_t iy = (uint32_t)(uy * 1023.0f + 0.5f);
     uint32_t iz = (uint32_t)(uz * 1023.0f + 0.5f);
-    return (expand_bits_10(ix) << 2u) | (expand_bits_10(iy) << 1u) | expand_bits_10(iz);
+    return gold_morton3d_encode30(ix, iy, iz);
+}
+
+static int32_t quant_hash_coord(float v, float scale) {
+    if (!isfinite(v)) {
+        return 0;
+    }
+    double s = (double)v * (double)scale;
+    if (s > 2.0e9) return INT32_MAX;
+    if (s < -2.0e9) return INT32_MIN;
+    return (int32_t)llround(s);
 }
 
 static uint64_t hash_pbr_corner_bits(const ScenePbrCorner *c) {
-    uint32_t words[16];
-    memcpy(words, c, sizeof words);
-    // Normalize -0.0f to +0.0f so bitwise-identical zero coordinates weld cleanly.
-    for (uint32_t i = 0u; i < 16u; ++i) {
-        if (words[i] == 0x80000000u) {
-            words[i] = 0u;
-        }
-    }
-    uint64_t h = 1469598103934665603ull;
-    for (uint32_t i = 0u; i < 16u; ++i) {
-        h ^= (uint64_t)words[i];
-        h *= 1099511628211ull;
-    }
-    return h;
+    // Quantize position, normal, and UV onto tolerance-consistent integer bins
+    // so epsilon-equal vertices weld cleanly into the same hash bucket.
+    int32_t q[8] = {
+        quant_hash_coord(c->x,  1.0e4f),
+        quant_hash_coord(c->y,  1.0e4f),
+        quant_hash_coord(c->z,  1.0e4f),
+        quant_hash_coord(c->nx, 1.0e3f),
+        quant_hash_coord(c->ny, 1.0e3f),
+        quant_hash_coord(c->nz, 1.0e3f),
+        quant_hash_coord(c->u,  1.0e3f),
+        quant_hash_coord(c->v,  1.0e3f),
+    };
+    return gold_fnv1a64(14695981039346656037ull, q, sizeof q);
 }
 
 static bool pbr_corners_equal(const ScenePbrCorner *a, const ScenePbrCorner *b) {
@@ -237,7 +238,11 @@ static int build_meshlets_pbr_impl(const ScenePbrCorner *corners, const uint32_t
 
     // 3. Greedy spatial + vertex-reuse + normal-aligned 64v / 124t meshlet clusterizer.
     uint32_t max_meshlets = tri_total;
-    SceneMeshlet      *out_ml  = calloc(max_meshlets, sizeof(*out_ml));
+    SceneMeshlet      *out_ml  = aligned_alloc(alignof(SceneMeshlet),
+                                               (size_t)max_meshlets * sizeof(*out_ml));
+    if (out_ml != nullptr) {
+        memset(out_ml, 0, (size_t)max_meshlets * sizeof(*out_ml));
+    }
     ScenePackedVertex *out_vx  = malloc((size_t)tri_total * 3u * sizeof(*out_vx));
     uint32_t          *out_tr  = malloc((size_t)tri_total * sizeof(*out_tr));
     uint8_t           *used_t  = calloc(tri_total, sizeof(*used_t));

@@ -57,9 +57,24 @@ float4 main(float4 frag : SV_Position) : SV_Target0 {
         exposed *= clamp(v, 0.5, 1.0);
     }
 
-    bool   wide_gamut = (pc.flags & 8u) != 0u;
+    bool   wide_gamut = (pc.flags &  8u) != 0u;
+    bool   is_unorm   = (pc.flags & 16u) != 0u;
+    bool   is_cinema  = (pc.flags & 32u) != 0u;
     float3 agx_lin    = wide_gamut ? post_agx_punchy_rec2020_to_rec709_linear(exposed)
                                    : post_agx_punchy_linear(exposed);
+    if (is_cinema) {
+        agx_lin = post_cinema_filmic_grade(agx_lin);
+    }
+    if (is_unorm) {
+        // Explicit sRGB OETF + triangular-PDF 1-LSB dither when swapchain is UNORM
+        float2 jitter = float2(float(pc.frame_index & 63u) * 5.588238,
+                               float((pc.frame_index >> 2u) & 63u) * 3.141592);
+        float  r1     = post_ign(frag.xy + jitter);
+        float  r2     = post_ign(frag.xy + jitter + float2(17.0, 29.0));
+        float  tri    = (r1 - r2) * (1.0 / 255.0);
+        float3 srgb   = clamp(post_linear_to_srgb(agx_lin) + float3(tri), float3(0.0), float3(1.0));
+        return float4(srgb, 1.0);
+    }
     float3 final_c    = post_dither_for_srgb_8bit(agx_lin, frag.xy, pc.frame_index);
     return float4(final_c, 1.0);
 }

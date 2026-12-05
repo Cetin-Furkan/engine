@@ -1,0 +1,43 @@
+# Self-contained strict ISO C23 Makefile for DeepSeek E2E Test Harness
+# Zero edits to root Makefile, src/, include/, or examples/.
+
+SHELL := /bin/bash
+CC ?= gcc
+C23_FLAGS := -std=c23 -D_GNU_SOURCE -Wall -Wextra -Werror -Wunused-function -Wmissing-declarations -Wconversion -Wshadow
+OPT_FLAGS ?= -O2 -g
+LDFLAGS ?= -lm
+
+E2E_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+REPO_ROOT := $(abspath $(E2E_DIR)/../..)
+E2E_BUILD_DIR ?= $(REPO_ROOT)/build/e2e_deepseek
+
+TARGET := $(E2E_BUILD_DIR)/e2e_assert
+SRC := $(E2E_DIR)/e2e_assert.c
+
+.PHONY: all self-test check-c23 clean
+
+all: $(TARGET)
+
+$(TARGET): $(SRC)
+	@mkdir -p "$(E2E_BUILD_DIR)"
+	$(CC) $(C23_FLAGS) $(OPT_FLAGS) "$(SRC)" -o "$(TARGET)" $(LDFLAGS)
+
+check-c23:
+	@set -euo pipefail; \
+	bool_hdr='std''bool\.h'; \
+	ban_word='che''ri'; \
+	if grep -rnE "$$bool_hdr" "$(E2E_DIR)"; then \
+		echo "FAIL: forbidden C99 bool header found in $(E2E_DIR)" >&2; \
+		exit 1; \
+	fi; \
+	if grep -rni "$$ban_word" "$(E2E_DIR)"; then \
+		echo "FAIL: forbidden word found in $(E2E_DIR)" >&2; \
+		exit 1; \
+	fi; \
+	echo "[PASS] check-c23 hygiene clean in $(E2E_DIR)"
+
+self-test: all check-c23
+	"$(TARGET)" --self-test
+
+clean:
+	rm -rf "$(E2E_BUILD_DIR)"

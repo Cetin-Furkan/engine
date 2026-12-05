@@ -99,7 +99,8 @@ static void exec_hdr_mip_capture(VkCommandBuffer cmd, void *user) {
 static void exec_ssr_trace_and_reuse(VkCommandBuffer cmd, void *user) {
     const SsrExecCtx *ctx = (const SsrExecCtx *)user;
     if (cmd == VK_NULL_HANDLE || g_lt.vk == nullptr || ctx == nullptr ||
-        g_ssr.pipe_ssr == VK_NULL_HANDLE || g_ssr.ssr_raw_img == VK_NULL_HANDLE ||
+        g_ssr.pipe_ssr_trace == VK_NULL_HANDLE || g_ssr.pipe_ssr_reuse == VK_NULL_HANDLE ||
+        g_ssr.ssr_raw_img == VK_NULL_HANDLE ||
         g_ssr.prev_hdr_view == VK_NULL_HANDLE || g_ssr.dummy_view == VK_NULL_HANDLE) {
         return;
     }
@@ -124,7 +125,7 @@ static void exec_ssr_trace_and_reuse(VkCommandBuffer cmd, void *user) {
                         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     g_ssr.ssr_raw_layout = VK_IMAGE_LAYOUT_GENERAL;
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_ssr.pipe_ssr);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_ssr.pipe_ssr_trace);
 
     VkDescriptorImageInfo p0_imgs[4] = {
         { .sampler = g_ssr.trilinear_samp, .imageView = g_ssr.prev_hdr_view, .imageLayout = rl },
@@ -171,6 +172,7 @@ static void exec_ssr_trace_and_reuse(VkCommandBuffer cmd, void *user) {
     g_ssr.ssr_hist_layout[w_idx] = VK_IMAGE_LAYOUT_GENERAL;
 
     // Pass 1: 4-Neighbor BRDF/Bilateral Spatial Reuse + Variance-Clamped Temporal Blend -> ssr_hist_img[w_idx]
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_ssr.pipe_ssr_reuse);
     VkDescriptorImageInfo p1_imgs[4] = {
         { .sampler = g_ssr.trilinear_samp, .imageView = g_ssr.prev_hdr_view,        .imageLayout = rl },
         { .sampler = g_ssr.linear_samp,    .imageView = prev_view,                  .imageLayout = rl },

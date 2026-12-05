@@ -143,10 +143,11 @@ static ScenePbrCorner eval_pn_midpoint(const ScenePbrCorner *a, const ScenePbrCo
                 float nl_copy[3] = { n_lin[0], n_lin[1], n_lin[2] };
                 (void)geom_norm3(nl_copy);
                 // Guard against inflection overshoot on degenerate sliver triangles.
+                // Exact quadratic Bezier midpoint normal: N(0.5) = 0.25*(n_a + n_b) + 0.5*n_110.
                 if (geom_dot3(qn, nl_copy) > 0.35f) {
-                    mn[0] = qn[0];
-                    mn[1] = qn[1];
-                    mn[2] = qn[2];
+                    mn[0] = 0.25f * (na[0] + nb[0]) + 0.5f * qn[0];
+                    mn[1] = 0.25f * (na[1] + nb[1]) + 0.5f * qn[1];
+                    mn[2] = 0.25f * (na[2] + nb[2]) + 0.5f * qn[2];
                 }
             }
         }

@@ -12,8 +12,8 @@
 #include <stdint.h>
 
 // ============================================================================
-// Engine v2 — Standalone Third-Person Action Game (examples/game/)
-// Built strictly on libengine.a + EngineApp (include/engine/app.h).
+// Engine v0.4.0 — Cinematic Third-Person Action Showcase (examples/game/)
+// Golden-Hour Sunlit Sunken Temple Courtyard on libengine.a + Engine3DRuntime
 // Scale convention: 100 world units = 1.0 meter, Z-up (+Z up, z=0 arena floor).
 // ============================================================================
 
@@ -67,12 +67,18 @@ typedef struct GameRigAsset {
     GltfAnimation *anims;
     uint32_t       anim_count;
     uint32_t       clip_map[GAME_CLIP_COUNT];
-    int32_t        hips_joint;    // Skin joint index for DEF-hips / pelvis (-1 if absent)
-    int32_t        spine_joint;   // Skin joint index for lower spine (-1 if absent)
-    int32_t        thigh_l_joint; // Skin joint index for left thigh (-1 if absent)
-    int32_t        thigh_r_joint; // Skin joint index for right thigh (-1 if absent)
-    float          unit_scale; // Scale so character stands ~180 units (1.80 m)
-    float          foot_z_off; // Vertical offset so feet rest cleanly on z=0
+    int32_t        hips_joint;       // Skin joint index for DEF-hips / pelvis (-1 if absent)
+    int32_t        spine_joint;      // Skin joint index for lower spine (-1 if absent)
+    int32_t        thigh_l_joint;    // Skin joint index for left thigh (-1 if absent)
+    int32_t        thigh_r_joint;    // Skin joint index for right thigh (-1 if absent)
+    int32_t        hand_r_node;      // Node index for DEF-hand.R (held greatsword socket)
+    uint32_t       sword_blade_mesh; // Sculpted beveled steel blade mesh (local hand meters)
+    uint32_t       sword_hilt_mesh;  // Sculpted bronze crossguard/grip/pommel mesh
+    uint32_t       mat_sword_hero;
+    uint32_t       mat_sword_enemy;
+    uint32_t       mat_sword_hilt;
+    float          unit_scale;       // Scale so character stands ~180 units (1.80 m)
+    float          foot_z_off;       // Vertical offset so feet rest cleanly on z=0
     float          local_diag;
 } GameRigAsset;
 
@@ -81,13 +87,13 @@ typedef struct GameGluteSim {
     bool  initialized;
     bool  debug_heat;
     float shake_phase;
-    float prev_anchor_w[2][3]; // Previous world-space cheek bone positions (meters)
-    float prev_vel_w[2][3];    // Previous world-space cheek bone velocities (m/s)
-    float prev_thigh_y[2];     // Previous hip-local thigh vertical lift (meters)
-    float prev_thigh_vy[2];    // Previous hip-local thigh vertical velocity (m/s)
-    float u[2][3];             // Elastic displacement in hips-local glTF meters (+X left, +Y up, -Z back)
-    float v[2][3];             // Elastic velocity in hips-local m/s
-    float u_lag[2][3];         // Secondary lower-fold delayed ripple wave (meters)
+    float prev_anchor_w[2][3];
+    float prev_vel_w[2][3];
+    float prev_thigh_y[2];
+    float prev_thigh_vy[2];
+    float u[2][3];
+    float v[2][3];
+    float u_lag[2][3];
 } GameGluteSim;
 
 typedef struct GameRigInst {
@@ -189,17 +195,22 @@ EcsWorld          *game_world_ecs(void);
 void               game_world_reset_entities(GamePlayer *player, GameEnemy enemies[GAME_MAX_ENEMIES]);
 void               game_world_move_capsule(float pos[3], float vel[3], float radius,
                                            float height, float dt_s, bool *out_grounded);
+void               game_world_resolve_player_enemies(GamePlayer *player,
+                                                     GameEnemy enemies[GAME_MAX_ENEMIES]);
 float              game_world_camera_clip(const float pivot[3], const float dir_from_pivot[3],
                                           float desired_dist);
+void               game_world_step_vfx(float dt_s);
+void               game_world_spawn_sparks(const float pos[3], uint32_t count, bool heavy);
 void               game_world_step_enemies(GamePlayer *player, GameEnemy enemies[GAME_MAX_ENEMIES],
                                            const GameRigAsset *rig_asset, float dt_s,
-                                           float *out_hitstop_s);
+                                           float *out_hitstop_s, float *out_trauma);
 void               game_world_check_player_attack(GamePlayer *player,
                                                   GameEnemy enemies[GAME_MAX_ENEMIES],
-                                                  float *out_hitstop_s);
+                                                  float *out_hitstop_s, float *out_trauma);
 void               game_world_submit_render(const GamePlayer *player,
                                             const GameEnemy enemies[GAME_MAX_ENEMIES],
                                             const GameRigAsset *rig_asset,
+                                            float cam_yaw,
                                             float time_s);
 
 #endif /* ENGINE_GAME_H */

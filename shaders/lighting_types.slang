@@ -143,7 +143,15 @@ struct LightingExtBlock {
     uint     gi_tile_max;
     uint64_t gi_tiles_bda;
     float    ssr_rgh_thresh;
-    uint     pad[17];
+    float    fog_density;
+    float    fog_height_falloff;
+    float    fog_base_z;
+    float    fog_sun_scatter;
+    float    fog_color_r;
+    float    fog_color_g;
+    float    fog_color_b;
+    float    fog_max_opacity;
+    uint     pad[9];
 };
 
 struct LightingProxyGpu {

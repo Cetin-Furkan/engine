@@ -174,8 +174,10 @@ typedef struct LapseGame {
 
     // Input & preview state
     bool          dragging;
+    bool          drag_suppressed;               // Suppress accidental drag after a button click until mouse release
     float         drag_x;
     float         drag_y;
+    float         drag_vx;                       // Instantaneous horizontal flick velocity (px/s)
     int32_t       key_preview_dir;               // -1, 0, +1 (keyboard nudge preview)
     int32_t       hover_btn;                     // -1 left btn, +1 right btn, 2 center/action, 0 none
     float         hover_x, hover_y;              // Last pointer pos in centered coords

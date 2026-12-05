@@ -388,7 +388,9 @@ static void exec_ibl_bake(VkCommandBuffer cmd, void *user) {
         lt_transition_image(
             cmd, g_lt.ibl_env_img, VK_IMAGE_ASPECT_COLOR_BIT, 0u, K_LIGHTING_IBL_ENV_MIPS,
             g_lt.ibl_env_img_layout, VK_IMAGE_LAYOUT_GENERAL,
-            g_lt.ibl_env_img_layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_2_NONE : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            g_lt.ibl_env_img_layout == VK_IMAGE_LAYOUT_UNDEFINED
+                ? VK_PIPELINE_STAGE_2_NONE
+                : (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT),
             g_lt.ibl_env_img_layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_ACCESS_2_NONE : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 

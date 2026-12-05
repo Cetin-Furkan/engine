@@ -1,4 +1,5 @@
 #include "ecs/ecs.h"
+#include "gold/gold_cpu.h"
 #include <math.h>
 #include <string.h>
 
@@ -132,27 +133,35 @@ void ecs_quat_to_mat3(const float q[4], float out_m3[9]) {
 }
 
 void ecs_mat3_to_quat(const float m[9], float out_q[4]) {
+    // Guard against singular / zero-scale matrices (avoid 180-deg Z flip)
+    const float frob2 = m[0]*m[0] + m[1]*m[1] + m[2]*m[2] +
+                        m[3]*m[3] + m[4]*m[4] + m[5]*m[5] +
+                        m[6]*m[6] + m[7]*m[7] + m[8]*m[8];
+    if (!(frob2 > 1.0e-12f)) {
+        out_q[0] = 0.0f; out_q[1] = 0.0f; out_q[2] = 0.0f; out_q[3] = 1.0f;
+        return;
+    }
     float tr = m[0] + m[4] + m[8];
     if (tr > 0.0f) {
-        float s = sqrtf(tr + 1.0f) * 2.0f;
+        float s = sqrtf(fmaxf(tr + 1.0f, 1.0e-12f)) * 2.0f;
         out_q[3] = 0.25f * s;
         out_q[0] = (m[7] - m[5]) / s;
         out_q[1] = (m[2] - m[6]) / s;
         out_q[2] = (m[3] - m[1]) / s;
     } else if (m[0] > m[4] && m[0] > m[8]) {
-        float s = sqrtf(1.0f + m[0] - m[4] - m[8]) * 2.0f;
+        float s = sqrtf(fmaxf(1.0f + m[0] - m[4] - m[8], 1.0e-12f)) * 2.0f;
         out_q[3] = (m[7] - m[5]) / s;
         out_q[0] = 0.25f * s;
         out_q[1] = (m[1] + m[3]) / s;
         out_q[2] = (m[2] + m[6]) / s;
     } else if (m[4] > m[8]) {
-        float s = sqrtf(1.0f + m[4] - m[0] - m[8]) * 2.0f;
+        float s = sqrtf(fmaxf(1.0f + m[4] - m[0] - m[8], 1.0e-12f)) * 2.0f;
         out_q[3] = (m[2] - m[6]) / s;
         out_q[0] = (m[1] + m[3]) / s;
         out_q[1] = 0.25f * s;
         out_q[2] = (m[5] + m[7]) / s;
     } else {
-        float s = sqrtf(1.0f + m[8] - m[0] - m[4]) * 2.0f;
+        float s = sqrtf(fmaxf(1.0f + m[8] - m[0] - m[4], 1.0e-12f)) * 2.0f;
         out_q[3] = (m[3] - m[1]) / s;
         out_q[0] = (m[2] + m[6]) / s;
         out_q[1] = (m[5] + m[7]) / s;
@@ -784,7 +793,10 @@ void ecs_propagate_transforms(EcsWorld *w) {
         ecs_mat3x4_from_trs(pos, rot, scl, local_m);
 
         if (pd != ECS_INVALID_DENSE) {
-            ecs_mat3x4_mul(w->world_m[pd], local_m, w->world_m[d]);
+            const uint32_t pidx = pd;
+            const uint32_t didx = 0u;
+            gold_mat3x4_mul_batch(&w->world_m[d], (const float (*)[12])w->world_m,
+                                  (const float (*)[12])&local_m, &pidx, &didx, 1u);
         } else {
             memcpy(w->world_m[d], local_m, sizeof local_m);
         }

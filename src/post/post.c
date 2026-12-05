@@ -536,8 +536,9 @@ static bool ensure_exposure_and_bloom(uint32_t width, uint32_t height, bool need
 
     uint32_t mw = (width  + 1u) / 2u;
     uint32_t mh = (height + 1u) / 2u;
-    if (mw < 1u) mw = 1u;
-    if (mh < 1u) mh = 1u;
+    // Clamp base mip extent >= 32 so all 6 SPD mips (32..1) satisfy Vulkan mipLevels <= floor(log2(max))+1
+    if (mw < 32u) mw = 32u;
+    if (mh < 32u) mh = 32u;
     for (uint32_t m = 0u; m < k_down_mips; ++m) {
         uint32_t tw = mw >> m;
         uint32_t th = mh >> m;
@@ -771,19 +772,23 @@ static void exec_post_composite(VkCommandBuffer cmd, void *user) {
         };
         vulkan_cmd_push_descriptors(s_vk, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_comp_layout, 0u, 2u, writes);
 
-        uint32_t flags = (ctx->hdr_active      ? 1u : 0u) |
-                         (ctx->run_bloom       ? 2u : 0u) |
-                         (ctx->run_exp         ? 4u : 0u) |
-                         (ctx->wide_gamut_2020 ? 8u : 0u);
+        const bool is_unorm  = (ctx->swap_format == VK_FORMAT_B8G8R8A8_UNORM);
+        const bool is_cinema = ctx->hdr_active && (lighting_get_tier() >= LIGHTING_TIER_CINEMA);
+        uint32_t flags = (ctx->hdr_active      ?  1u : 0u) |
+                         (ctx->run_bloom       ?  2u : 0u) |
+                         (ctx->run_exp         ?  4u : 0u) |
+                         (ctx->wide_gamut_2020 ?  8u : 0u) |
+                         (is_unorm             ? 16u : 0u) |
+                         (is_cinema            ? 32u : 0u);
         PostCompPush push = {
             .exp_bda           = s_exp_ready ? (s_exp_buf.address + k_hist_bytes) : 0ull,
             .width             = ctx->width,
             .height            = ctx->height,
             .flags             = flags,
             .frame_index       = s_frame_index++,
-            .bloom_strength    = 0.14f,
+            .bloom_strength    = is_cinema ? 0.165f : 0.14f,
             .manual_exposure   = 1.00f,
-            .vignette_strength = ctx->hdr_active ? 0.08f : 0.0f,
+            .vignette_strength = ctx->hdr_active ? (is_cinema ? 0.11f : 0.08f) : 0.0f,
         };
         vulkan_cmd_push(cmd, s_comp_layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof push, &push);
         vkCmdDraw(cmd, 3u, 1u, 0u, 0u);

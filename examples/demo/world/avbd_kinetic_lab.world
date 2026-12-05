@@ -1,0 +1,50 @@
+# ============================================================================
+# Engine v0.4.0 Showcase 3 — Coupled 3D Rigid + 2D Soft Hybrid AVBD Kinetic Lab
+# Launch: ./build/release-iris_xe/bin/engine --world=kinetic
+#         (or --world=examples/demo/world/avbd_kinetic_lab.world)
+#
+# Showcases:
+#   - Coupled 3D AVBD rigid stacking, Coulomb friction & velocity restitution
+#   - Multi-tier kinetic cube towers, colliding outer ring & helical non-cube drop
+#   - Simultaneous 2D AVBD deformable soft-body sheet (Tab switches 3D/2D/Hybrid)
+#   - Click any cube or solid to shove & ignite GPU fillet heat diffusion!
+#   - Press 8 to toggle GPU Vulkan Compute AVBD vs CPU reference parity
+# ============================================================================
+
+mode hybrid
+tab 1
+draw 0
+ground z
+sheet 6
+gimbal 1
+hud 1
+plot 0
+text 0
+clear 0.032 0.056 0.092
+quality 2
+gi 1
+bloom 1
+sky daylight
+sun 36 48
+fog 0.00010 0.0018 0.0 0.25 0.58 0.72 0.88 0.25
+camera 0 0 180 -0.44 1.02 0.58 turntable persp
+smooth 1
+
+# Twin 3-Tier Kinetic Drop Towers (Graded Restitution 0.28 vs 0.88)
+tower -290 -180 180 215 3 0.28
+tower 290 -180 180 215 3 0.88
+
+# Central 4-Cube Kinetic Grid Collision Platform
+gridcube 0 190 220 255 255 2 2 0.74 1
+
+# Outer 6-Cube Ground Restitution Arena Ring
+ringcube 0 0 0 540 6 0.62 0
+
+# Ascending Helical Arc of All 6 Elastic Analytical Solids (Tetra -> Torus)
+arcsolid 0 -20 340 390 85 0.16 0.92
+
+# Dramatic Multi-Point Arena Illumination
+light spot 0 -520 620 0.0 0.62 -0.78 1.00 0.90 0.74 42.0 1900.0
+light point -460 320 380 0.34 0.76 1.00 26.0 1500.0
+light point 460 320 380 1.00 0.56 0.26 26.0 1500.0
+light point 0 0 540 0.86 0.92 1.00 18.0 1400.0

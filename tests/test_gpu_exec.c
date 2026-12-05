@@ -30,6 +30,18 @@ static bool mock_vulkan_timeline_retired(VulkanContext *vk, VkSemaphore sem, uin
     return s_mock_sem_done >= point;
 }
 
+static VkResult mock_vkWaitSemaphores(VkDevice dev, const VkSemaphoreWaitInfo *wi,
+                                      uint64_t timeout) {
+    (void)dev;
+    (void)timeout;
+    if (wi != nullptr && wi->semaphoreCount > 0u && wi->pValues != nullptr) {
+        if (s_mock_sem_done < wi->pValues[0]) {
+            s_mock_sem_done = wi->pValues[0];
+        }
+    }
+    return VK_SUCCESS;
+}
+
 static int mock_da_buffer_create(VulkanContext *vk, VkDeviceSize size, VkBufferUsageFlags usage,
                                  bool host_visible, DaBuffer *out) {
     (void)vk;
@@ -97,13 +109,12 @@ static void mock_vkCmdBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint bp, 
     CHECK(p == (VkPipeline)(uintptr_t)0x2222u);
 }
 
-static void mock_vkCmdPushConstants(VkCommandBuffer cmd, VkPipelineLayout layout,
-                                    VkShaderStageFlags stages, uint32_t offset,
-                                    uint32_t size, const void *values) {
+static void mock_vulkan_cmd_push(VkCommandBuffer cmd, VkPipelineLayout layout,
+                                 VkShaderStageFlags stages, uint32_t size,
+                                 const void *values) {
     (void)cmd;
     (void)layout;
     (void)stages;
-    (void)offset;
     CHECK(size == 16u);
     const struct { uint64_t bda; uint32_t cnt; uint32_t flags; } *pc = values;
     s_mock_last_bda = pc->bda;
@@ -125,6 +136,7 @@ static void mock_vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyIn
 }
 
 #define vulkan_timeline_retired    mock_vulkan_timeline_retired
+#define vkWaitSemaphores           mock_vkWaitSemaphores
 #define da_buffer_create           mock_da_buffer_create
 #define da_buffer_destroy          mock_da_buffer_destroy
 #define vkCreatePipelineLayout     mock_vkCreatePipelineLayout
@@ -132,11 +144,12 @@ static void mock_vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyIn
 #define vulkan_compute_pipeline_ex mock_vulkan_compute_pipeline_ex
 #define vulkan_pipe_release        mock_vulkan_pipe_release
 #define vkCmdBindPipeline          mock_vkCmdBindPipeline
-#define vkCmdPushConstants         mock_vkCmdPushConstants
+#define vulkan_cmd_push            mock_vulkan_cmd_push
 #define vkCmdDispatch              mock_vkCmdDispatch
 #define vkCmdPipelineBarrier2      mock_vkCmdPipelineBarrier2
 #include "../src/gpu/exec.c"
 #undef vulkan_timeline_retired
+#undef vkWaitSemaphores
 #undef da_buffer_create
 #undef da_buffer_destroy
 #undef vkCreatePipelineLayout
@@ -144,7 +157,7 @@ static void mock_vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyIn
 #undef vulkan_compute_pipeline_ex
 #undef vulkan_pipe_release
 #undef vkCmdBindPipeline
-#undef vkCmdPushConstants
+#undef vulkan_cmd_push
 #undef vkCmdDispatch
 #undef vkCmdPipelineBarrier2
 

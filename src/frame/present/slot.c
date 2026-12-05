@@ -431,7 +431,9 @@ int alloc_content_image(
     *tranche_kind = "general";
 
     const char *force_prime_env = getenv("ENGINE_FORCE_PRIME");
-    const bool force_prime = (force_prime_env != nullptr && force_prime_env[0] == '1');
+    const char *shot_env        = getenv("ENGINE_SCREENSHOT");
+    const bool force_prime = (force_prime_env != nullptr && force_prime_env[0] == '1') ||
+                             (shot_env != nullptr && shot_env[0] != '\0');
     if (wl->feedback_cross_device || force_prime) {
         // Draw in device-local memory and copy into a buffer the display GPU
         // can import. A color attachment on that buffer is the fallback when

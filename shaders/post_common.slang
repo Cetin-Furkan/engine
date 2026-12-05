@@ -83,13 +83,36 @@ float3 post_agx_punchy_linear(float3 hdr_linear) {
     v = post_agx_contrast_approx(v);
     v = clamp(mul(agx_out, v), float3(0.0), float3(1.0));
 
-    // Subtle AgX "Punchy" look in display-encoded space (crisp blacks, vivid hue-linear mids)
-    float  lw = dot(v, float3(0.2126, 0.7152, 0.0722));
+    // Subtle AgX "Punchy" CDL look in display-encoded space (pow BEFORE luma for exact neutral shadows!)
     v = pow(max(v, float3(0.0)), float3(1.12));
+    float lw = dot(v, float3(0.2126, 0.7152, 0.0722));
     v = clamp(lerp(float3(lw), v, 1.14), float3(0.0), float3(1.0));
 
     // Return linear value so hardware VK_FORMAT_B8G8R8A8_SRGB OETF encodes exact sRGB
     return pow(v, float3(2.2));
+}
+
+// Smooth chroma-preserving gamut compression from linear Rec.2020 into Rec.709 [0, 1]
+// (avoids hard channel clamping that shifts bright saturated gold/red/cyan hues!)
+float3 post_gamut_compress_rec709(float3 c709) {
+    float luma = max(dot(c709, float3(0.2126, 0.7152, 0.0722)), 0.0);
+    float min_c = min(c709.r, min(c709.g, c709.b));
+    if (min_c < 0.0) {
+        float denom = max(luma - min_c, 1.0e-5);
+        float t     = clamp(luma / denom, 0.0, 1.0);
+        c709 = lerp(float3(luma), c709, t);
+    }
+    return clamp(c709, float3(0.0), float3(1.0));
+}
+
+// Subtle Tier 3 Cinema filmic split-tone + micro-contrast polish (preserves neutrals, warms highlights, deepens shadows)
+float3 post_cinema_filmic_grade(float3 lin709) {
+    float  luma     = dot(lin709, float3(0.2126, 0.7152, 0.0722));
+    float  sh_w     = saturate(1.0 - luma * 3.5);
+    float  hi_w     = smoothstep(0.18, 0.88, luma);
+    float3 graded   = lin709 * lerp(float3(1.0), float3(0.975, 0.992, 1.032), sh_w * 0.55)
+                             * lerp(float3(1.0), float3(1.028, 1.006, 0.972), hi_w * 0.65);
+    return clamp(graded, float3(0.0), float3(1.0));
 }
 
 // Official Blender 4.x / EaryChow / Troy Sobotka Rec.2020 AgX ("Punchy" Look):
@@ -117,14 +140,14 @@ float3 post_agx_punchy_rec2020_to_rec709_linear(float3 hdr_rec2020) {
     v = post_agx_contrast_approx(v);
     v = clamp(mul(agx_out_2020, v), float3(0.0), float3(1.0));
 
-    // Subtle AgX "Punchy" CDL look in Rec.2020 display-encoded space
-    float lw = dot(v, float3(0.2627, 0.6780, 0.0593));
+    // Subtle AgX "Punchy" CDL look in Rec.2020 display-encoded space (pow BEFORE luma!)
     v = pow(max(v, float3(0.0)), float3(1.12));
+    float lw = dot(v, float3(0.2627, 0.6780, 0.0593));
     v = clamp(lerp(float3(lw), v, 1.14), float3(0.0), float3(1.0));
 
-    // Decode display gamma to linear Rec.2020, then convert cleanly to linear Rec.709 for sRGB output
+    // Decode display gamma to linear Rec.2020, then smoothly gamut-compress into linear Rec.709
     float3 lin_2020 = pow(v, float3(2.2));
-    return clamp(brdf_rec2020_to_rec709(lin_2020), float3(0.0), float3(1.0));
+    return post_gamut_compress_rec709(brdf_rec2020_to_rec709(lin_2020));
 }
 
 float3 post_linear_to_srgb(float3 c) {

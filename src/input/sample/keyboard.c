@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "input/internal.h"
+#include "gold/gold_cpu.h"
 #include "wayland/internal.h"
 #include "engine/app.h"
 #include "ring/ring.h"
@@ -12,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <xkbcommon/xkbcommon-compose.h>
 #include <xkbcommon/xkbcommon.h>
@@ -197,6 +199,12 @@ static const char *resolve_compose_locale(void) {
 }
 
 static void install_keymap(int fd, uint32_t size) {
+    struct stat st = {0};
+    if (size == 0u || fstat(fd, &st) != 0 || st.st_size < (off_t)size) {
+        close(fd);
+        fprintf(stderr, "[Keyboard] Keymap FD smaller than announced size (%u)\n", size);
+        return;
+    }
     void *mem = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (mem == MAP_FAILED) {
@@ -871,7 +879,36 @@ static bool drain_paste_span(const char *src, uint32_t len, bool is_eof) {
     uint32_t chunk_len = 0u;
     uint32_t i = 0u;
     while (i < safe_end && s_utf8_n < k_utf8_cap) {
+        // AVX-512BW / generic Gold fast path for contiguous printable ASCII runs.
+        const size_t clean = gold_ascii_scan_clean((const uint8_t *)(combined + i),
+                                                   (size_t)(safe_end - i));
+        if (clean > 0u) {
+            uint32_t rem = (uint32_t)clean;
+            while (rem > 0u && s_utf8_n < k_utf8_cap) {
+                uint32_t room = (k_utf8_bytes - 1u) - chunk_len;
+                if (room == 0u) {
+                    enqueue_utf8(chunk, chunk_len);
+                    any_pushed = true;
+                    chunk_len = 0u;
+                    if (s_utf8_n >= k_utf8_cap) {
+                        break;
+                    }
+                    room = k_utf8_bytes - 1u;
+                }
+                uint32_t take = (rem < room) ? rem : room;
+                memcpy(chunk + chunk_len, combined + i, take);
+                chunk_len += take;
+                i += take;
+                rem -= take;
+            }
+            continue;
+        }
         unsigned char b = (unsigned char)combined[i];
+        // Drop stray UTF-8 continuation bytes 0x80..0xBF
+        if ((b & 0xC0u) == 0x80u) {
+            i++;
+            continue;
+        }
         uint32_t cp_len = utf8_expected_len(b);
         if (i + cp_len > safe_end) {
             cp_len = 1u;

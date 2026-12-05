@@ -1,6 +1,7 @@
 #include "game.h"
 #include "ecs/ecs.h"
 #include "scene/geom.h"
+#include "texture/relief.h"
 #include "texture/texture.h"
 #include <ctype.h>
 #include <math.h>
@@ -158,11 +159,237 @@ static uint32_t upload_gltf_tex(const GltfAsset *a, const GltfTextureInfo *ti, b
     return fallback;
 }
 
+// ------------------------------------------------------------------ Procedural Character Armor & Greatsword
+
+static void build_armor_weave_pack(TextureReliefMaterial *out) {
+    out->tex_base = K_TEX_WHITE_SRGB;
+    out->tex_nh   = K_TEX_FLAT_NORMAL;
+    out->tex_mr   = K_TEX_WHITE_LINEAR;
+    out->tex_occ  = K_TEX_WHITE_LINEAR;
+
+    const uint32_t dim = 256u;
+    const size_t   px  = (size_t)dim * dim;
+    float   *hmap = calloc(px, sizeof(float));
+    uint8_t *alb  = calloc(px * 4u, 1u);
+    uint8_t *mr   = calloc(px * 4u, 1u);
+    if (hmap == nullptr || alb == nullptr || mr == nullptr) {
+        free(hmap); free(alb); free(mr);
+        return;
+    }
+
+    for (uint32_t y = 0u; y < dim; ++y) {
+        for (uint32_t x = 0u; x < dim; ++x) {
+            float u = (float)x / (float)dim;
+            float v = (float)y / (float)dim;
+
+            // Fine carbon-kevlar diagonal twill weave + subtle hammered metallic grain + plate seam lines
+            float twill_a = sinf((u * 32.0f + v * 32.0f) * 2.0f * k_pi);
+            float twill_b = sinf((u * 32.0f - v * 32.0f) * 2.0f * k_pi);
+            float weave   = 0.5f + 0.5f * (0.65f * twill_a * twill_b + 0.35f * sinf(u * 64.0f * 2.0f * k_pi));
+
+            // Micro-brushed directional streaks + armor seam grooves every 128 px
+            float brush = 0.5f + 0.5f * sinf(v * 96.0f * 2.0f * k_pi + sinf(u * 12.0f * 2.0f * k_pi) * 0.8f);
+            float sx = fabsf(fmodf(u * 2.0f + 0.5f, 1.0f) - 0.5f);
+            float sy = fabsf(fmodf(v * 2.0f + 0.5f, 1.0f) - 0.5f);
+            float seam = (sx < 0.014f || sy < 0.014f) ? 0.0f : 1.0f;
+
+            float h = (0.58f + 0.24f * weave + 0.14f * brush) * (0.35f + 0.65f * seam);
+            if (h < 0.0f) h = 0.0f;
+            if (h > 1.0f) h = 1.0f;
+            hmap[y * dim + x] = h;
+
+            // Subtle tonal variation in albedo (darker inside weave valleys & plate seams)
+            float shade = (0.78f + 0.22f * weave) * (0.58f + 0.42f * seam);
+            uint8_t av = (uint8_t)(fminf(fmaxf(shade, 0.0f), 1.0f) * 255.0f + 0.5f);
+            size_t idx = ((size_t)y * dim + x) * 4u;
+            alb[idx + 0u] = av;
+            alb[idx + 1u] = av;
+            alb[idx + 2u] = av;
+            alb[idx + 3u] = 255u;
+
+            // MR: G = roughness (satin 0.24..0.44 on raised weave, rougher 0.70 in seams), B = metallic mask
+            float rgh = (seam < 0.5f) ? 0.72f : (0.25f + 0.19f * (1.0f - weave) + 0.06f * brush);
+            float met = (seam < 0.5f) ? 0.35f : 0.92f;
+            mr[idx + 0u] = 255u;
+            mr[idx + 1u] = (uint8_t)(fminf(fmaxf(rgh, 0.04f), 1.0f) * 255.0f + 0.5f);
+            mr[idx + 2u] = (uint8_t)(fminf(fmaxf(met, 0.0f),  1.0f) * 255.0f + 0.5f);
+            mr[idx + 3u] = 255u;
+        }
+    }
+
+    uint8_t *nh  = nullptr;
+    uint8_t *occ = nullptr;
+    (void)texture_relief_bake_nh_from_height(hmap, dim, 2.2f, &nh, &occ);
+
+    uint32_t tb = texture_create_rgba8(alb, dim, dim, true);
+    uint32_t tm = texture_create_rgba8(mr,  dim, dim, false);
+    if (tb != K_TEX_INVALID) out->tex_base = tb;
+    if (tm != K_TEX_INVALID) out->tex_mr   = tm;
+    if (nh != nullptr) {
+        uint32_t tn = texture_create_rgba8(nh, dim, dim, false);
+        if (tn != K_TEX_INVALID) out->tex_nh = tn;
+        free(nh);
+    }
+    if (occ != nullptr) {
+        uint32_t to = texture_create_rgba8(occ, dim, dim, false);
+        if (to != K_TEX_INVALID) out->tex_occ = to;
+        free(occ);
+    }
+
+    free(hmap);
+    free(alb);
+    free(mr);
+}
+
+static void add_tri_pbr(ScenePbrCorner *dst, uint32_t *n,
+                        const float p0[3], const float p1[3], const float p2[3],
+                        float u0, float v0, float u1, float v1, float u2, float v2) {
+    float e1[3] = { p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2] };
+    float e2[3] = { p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2] };
+    float nr[3] = {
+        e1[1] * e2[2] - e1[2] * e2[1],
+        e1[2] * e2[0] - e1[0] * e2[2],
+        e1[0] * e2[1] - e1[1] * e2[0],
+    };
+    float nl = sqrtf(nr[0]*nr[0] + nr[1]*nr[1] + nr[2]*nr[2]);
+    if (nl > 1.0e-7f) { nr[0] /= nl; nr[1] /= nl; nr[2] /= nl; }
+    else              { nr[0] = 0.0f; nr[1] = 0.0f; nr[2] = 1.0f; }
+
+    float tl = sqrtf(e1[0]*e1[0] + e1[1]*e1[1] + e1[2]*e1[2]);
+    float tx = (tl > 1.0e-7f) ? (e1[0] / tl) : 1.0f;
+    float ty = (tl > 1.0e-7f) ? (e1[1] / tl) : 0.0f;
+    float tz = (tl > 1.0e-7f) ? (e1[2] / tl) : 0.0f;
+
+    const float *ps[3] = { p0, p1, p2 };
+    const float  us[3] = { u0, u1, u2 };
+    const float  vs[3] = { v0, v1, v2 };
+    for (int k = 0; k < 3; ++k) {
+        dst[(*n)++] = (ScenePbrCorner){
+            .x = ps[k][0], .y = ps[k][1], .z = ps[k][2],
+            .nx = nr[0], .ny = nr[1], .nz = nr[2],
+            .tx = tx, .ty = ty, .tz = tz, .tw = 1.0f,
+            .u = us[k], .v = vs[k],
+            .r = 1.0f, .g = 1.0f, .b = 1.0f, .a = 1.0f,
+        };
+    }
+}
+
+// Sculpted double-edged fuller-ridged steel greatsword blade along +Z in hand-local meters.
+static uint32_t build_sword_blade_mesh(void) {
+    // 4 diamond cross-section rings + sharp spearpoint tip (base at z=0.06m -> tip at z=0.98m)
+    const float z_rings[4] = { 0.06f, 0.34f, 0.68f, 0.84f };
+    const float w_rings[4] = { 0.036f, 0.031f, 0.025f, 0.017f }; // half-width along X
+    const float t_rings[4] = { 0.0085f, 0.0072f, 0.0056f, 0.0038f }; // half-thickness along Y
+    const float tip[3]     = { 0.0f, 0.0f, 0.98f };
+
+    ScenePbrCorner c[128];
+    uint32_t n = 0u;
+    for (int r = 0; r < 3; ++r) {
+        float a[4][3] = {
+            {  w_rings[r],   0.0f,       z_rings[r] },
+            {  0.0f,         t_rings[r], z_rings[r] },
+            { -w_rings[r],   0.0f,       z_rings[r] },
+            {  0.0f,        -t_rings[r], z_rings[r] },
+        };
+        float b[4][3] = {
+            {  w_rings[r+1], 0.0f,         z_rings[r+1] },
+            {  0.0f,         t_rings[r+1], z_rings[r+1] },
+            { -w_rings[r+1], 0.0f,         z_rings[r+1] },
+            {  0.0f,        -t_rings[r+1], z_rings[r+1] },
+        };
+        for (int s = 0; s < 4; ++s) {
+            int sn = (s + 1) & 3;
+            float u0 = (float)s * 0.25f, u1 = (float)(s + 1) * 0.25f;
+            float v0 = (float)r * 0.33f, v1 = (float)(r + 1) * 0.33f;
+            add_tri_pbr(c, &n, a[s], b[s], b[sn], u0, v0, u0, v1, u1, v1);
+            add_tri_pbr(c, &n, a[s], b[sn], a[sn], u0, v0, u1, v1, u1, v0);
+        }
+    }
+    // Taper to razor tip
+    float top[4][3] = {
+        {  w_rings[3], 0.0f,       z_rings[3] },
+        {  0.0f,       t_rings[3], z_rings[3] },
+        { -w_rings[3], 0.0f,       z_rings[3] },
+        {  0.0f,      -t_rings[3], z_rings[3] },
+    };
+    for (int s = 0; s < 4; ++s) {
+        int sn = (s + 1) & 3;
+        add_tri_pbr(c, &n, top[s], tip, top[sn], 0.0f, 0.85f, 0.5f, 1.0f, 1.0f, 0.85f);
+    }
+    uint32_t id = scene_register_mesh_pbr(c, n, true, true);
+    if (id != K_SCENE_INVALID_MESH) {
+        const float ext[3] = { 0.04f, 0.012f, 0.50f };
+        scene_set_mesh_proxy_shape(id, LIGHTING_PROXY_OBB, ext);
+    }
+    return id;
+}
+
+// Sculpted bronze crossguard, leather-wrapped grip & flared pommel along Z [-0.18..+0.07]m
+static uint32_t build_sword_hilt_mesh(void) {
+    SceneBevelBoxSpec gspec = {
+        .size           = { 0.21f, 0.028f, 0.028f },
+        .bevel_radius   = 0.006f,
+        .bevel_segments = 2u,
+        .uv_world_scale = 4.0f,
+        .flat_bottom    = false,
+    };
+    SceneBevelCylSpec hspec = {
+        .radius          = 0.017f,
+        .height          = 0.22f,
+        .bevel_radius    = 0.005f,
+        .radial_segments = 14u,
+        .bevel_segments  = 2u,
+        .uv_world_scale  = 5.0f,
+        .center_z        = true,
+    };
+    SceneGeomMesh guard = {0}, grip = {0};
+    if (scene_geom_build_bevel_box(&gspec, &guard) != 0 ||
+        scene_geom_build_bevel_cylinder(&hspec, &grip) != 0) {
+        scene_geom_free(&guard);
+        scene_geom_free(&grip);
+        return K_SCENE_INVALID_MESH;
+    }
+    uint32_t tot = guard.corner_count + grip.corner_count;
+    ScenePbrCorner *all = malloc((size_t)tot * sizeof(ScenePbrCorner));
+    if (all == nullptr) {
+        scene_geom_free(&guard);
+        scene_geom_free(&grip);
+        return K_SCENE_INVALID_MESH;
+    }
+    // Position crossguard at z = +0.055m and grip centered at z = -0.065m
+    for (uint32_t i = 0u; i < guard.corner_count; ++i) {
+        all[i] = guard.corners[i];
+        all[i].z += 0.055f;
+    }
+    for (uint32_t i = 0u; i < grip.corner_count; ++i) {
+        ScenePbrCorner v = grip.corners[i];
+        v.z -= 0.065f;
+        all[guard.corner_count + i] = v;
+    }
+    uint32_t id = scene_register_mesh_pbr(all, tot, true, true);
+    free(all);
+    scene_geom_free(&guard);
+    scene_geom_free(&grip);
+    if (id != K_SCENE_INVALID_MESH) {
+        const float ext[3] = { 0.11f, 0.02f, 0.14f };
+        scene_set_mesh_proxy_shape(id, LIGHTING_PROXY_OBB, ext);
+    }
+    return id;
+}
+
 int game_rig_load(const char *path, GameRigAsset *out) {
     if (path == nullptr || out == nullptr) {
         return -1;
     }
-    *out = (GameRigAsset){0};
+    *out = (GameRigAsset){
+        .hips_joint       = -1,
+        .spine_joint      = -1,
+        .thigh_l_joint    = -1,
+        .thigh_r_joint    = -1,
+        .hand_r_node      = -1,
+        .sword_blade_mesh = K_SCENE_INVALID_MESH,
+        .sword_hilt_mesh  = K_SCENE_INVALID_MESH,
+    };
 
     GltfAsset a = {0};
     if (gltf_load_file(path, &a) != 0) {
@@ -200,11 +427,18 @@ int game_rig_load(const char *path, GameRigAsset *out) {
     flash_m.base_color_factor[0] = 1.0f;
     flash_m.base_color_factor[1] = 0.85f;
     flash_m.base_color_factor[2] = 0.72f;
-    flash_m.emissive_factor[0]   = 2.6f;
-    flash_m.emissive_factor[1]   = 0.72f;
-    flash_m.emissive_factor[2]   = 0.30f;
-    flash_m.roughness_factor     = 0.25f;
+    flash_m.emissive_factor[0]   = 3.4f;
+    flash_m.emissive_factor[1]   = 0.92f;
+    flash_m.emissive_factor[2]   = 0.35f;
+    flash_m.roughness_factor     = 0.22f;
     uint32_t flash_mat_id = texture_register_material(&flash_m);
+
+    // Synthesize procedural micro-weave + brushed titanium PBR armor pack for untextured characters
+    TextureReliefMaterial armor_tex = {0};
+    build_armor_weave_pack(&armor_tex);
+    const uint32_t k_armor_tex_flags = PBR_MAT_FLAG_HAS_BASE_TEX | PBR_MAT_FLAG_HAS_MR_TEX |
+                                       PBR_MAT_FLAG_HAS_NORMAL | PBR_MAT_FLAG_HAS_OCC |
+                                       PBR_MAT_FLAG_HAS_TANGENTS;
 
     for (uint32_t m = 0u; m < a.material_count; ++m) {
         const GltfMaterial *gm = &a.materials[m];
@@ -258,44 +492,61 @@ int game_rig_load(const char *path, GameRigAsset *out) {
         PbrMaterialGpu hm = pm;
         PbrMaterialGpu em = pm;
         if (!has_tex) {
-            // Untextured mannequin/armored character: give Hero & Enemy rich distinct PBR looks
+            // Bind procedural carbon-kevlar + hammered titanium micro-detail maps onto character UVs!
             const bool is_joint = str_contains_ci(gm->name, "joint") || (m & 1u) != 0u;
+            hm.tex_base = armor_tex.tex_base; hm.tex_normal = armor_tex.tex_nh;
+            hm.tex_mr   = armor_tex.tex_mr;   hm.tex_occ    = armor_tex.tex_occ;
+            hm.uv_scale[0] = 6.0f; hm.uv_scale[1] = 6.0f;
+            hm.normal_scale = 0.85f; hm.occlusion_strength = 0.78f;
+
+            em.tex_base = armor_tex.tex_base; em.tex_normal = armor_tex.tex_nh;
+            em.tex_mr   = armor_tex.tex_mr;   em.tex_occ    = armor_tex.tex_occ;
+            em.uv_scale[0] = 6.0f; em.uv_scale[1] = 6.0f;
+            em.normal_scale = 0.90f; em.occlusion_strength = 0.82f;
+
             if (!is_joint) {
-                // Hero armor: ceramic titanium white with subtle clearcoat
-                hm.base_color_factor[0] = 0.84f;
-                hm.base_color_factor[1] = 0.88f;
-                hm.base_color_factor[2] = 0.94f;
-                hm.metallic_factor      = 0.14f;
-                hm.roughness_factor     = 0.34f;
-                hm.flags               |= PBR_MAT_FLAG_HAS_CLEARCOAT;
-                hm.coat_aniso_packed    = texture_pbr_pack_coat_aniso(0.35f, 0.16f, 0.0f, 0.0f);
+                // Hero armor: Satin Anisotropic Ivory-Titanium & Royal Slate Carbon-Weave + clearcoat + warm rim SSS
+                hm.base_color_factor[0] = 0.76f;
+                hm.base_color_factor[1] = 0.80f;
+                hm.base_color_factor[2] = 0.88f;
+                hm.metallic_factor      = 0.34f;
+                hm.roughness_factor     = 0.95f;
+                hm.flags               |= k_armor_tex_flags | PBR_MAT_FLAG_HAS_CLEARCOAT |
+                                          PBR_MAT_FLAG_HAS_ANISOTROPY | PBR_MAT_FLAG_HAS_SSS;
+                hm.coat_aniso_packed    = texture_pbr_pack_coat_aniso(0.45f, 0.14f, 0.38f, 0.25f);
+                hm.sss_packed           = texture_pbr_pack_sss(0.95f, 0.62f, 0.42f, 0.24f);
 
-                // Enemy armor: obsidian charcoal steel
-                em.base_color_factor[0] = 0.15f;
-                em.base_color_factor[1] = 0.16f;
-                em.base_color_factor[2] = 0.20f;
-                em.metallic_factor      = 0.32f;
-                em.roughness_factor     = 0.42f;
+                // Enemy armor: Forged Obsidian-Gunmetal Damascus Steel with clearcoat sheen
+                em.base_color_factor[0] = 0.14f;
+                em.base_color_factor[1] = 0.15f;
+                em.base_color_factor[2] = 0.19f;
+                em.metallic_factor      = 0.72f;
+                em.roughness_factor     = 0.92f;
+                em.flags               |= k_armor_tex_flags | PBR_MAT_FLAG_HAS_CLEARCOAT |
+                                          PBR_MAT_FLAG_HAS_ANISOTROPY;
+                em.coat_aniso_packed    = texture_pbr_pack_coat_aniso(0.30f, 0.18f, 0.42f, -0.30f);
             } else {
-                // Hero joints: anodized cobalt steel
-                hm.base_color_factor[0] = 0.12f;
-                hm.base_color_factor[1] = 0.32f;
-                hm.base_color_factor[2] = 0.68f;
-                hm.metallic_factor      = 0.78f;
-                hm.roughness_factor     = 0.26f;
+                // Hero joints: Burnished Antique Bronze-Gold anisotropic metal
+                hm.base_color_factor[0] = 0.78f;
+                hm.base_color_factor[1] = 0.56f;
+                hm.base_color_factor[2] = 0.26f;
+                hm.metallic_factor      = 0.92f;
+                hm.roughness_factor     = 0.78f;
+                hm.flags               |= k_armor_tex_flags | PBR_MAT_FLAG_HAS_ANISOTROPY;
+                hm.coat_aniso_packed    = texture_pbr_pack_coat_aniso(0.0f, 0.0f, 0.55f, 0.0f);
 
-                // Enemy joints: glowing crimson-copper core
-                em.base_color_factor[0] = 0.78f;
+                // Enemy joints: Molten Crimson-Ember core
+                em.base_color_factor[0] = 0.74f;
                 em.base_color_factor[1] = 0.14f;
-                em.base_color_factor[2] = 0.12f;
-                em.metallic_factor      = 0.65f;
-                em.roughness_factor     = 0.28f;
-                em.emissive_factor[0]   = 0.45f;
-                em.emissive_factor[1]   = 0.05f;
-                em.emissive_factor[2]   = 0.04f;
+                em.base_color_factor[2] = 0.10f;
+                em.metallic_factor      = 0.76f;
+                em.roughness_factor     = 0.72f;
+                em.emissive_factor[0]   = 2.8f;
+                em.emissive_factor[1]   = 0.30f;
+                em.emissive_factor[2]   = 0.08f;
+                em.flags               |= k_armor_tex_flags;
             }
         } else {
-            // Textured custom character: preserve exact Hero textures, tint Enemy crimson
             em.base_color_factor[0] *= 1.10f;
             em.base_color_factor[1] *= 0.45f;
             em.base_color_factor[2] *= 0.45f;
@@ -303,6 +554,33 @@ int game_rig_load(const char *path, GameRigAsset *out) {
         hero_mats[m]  = texture_register_material(&hm);
         enemy_mats[m] = texture_register_material(&em);
     }
+
+    // Register sculpted Greatsword materials (anisotropic runic steel + burnished bronze hilt)
+    PbrMaterialGpu ms_hero = texture_pbr_material_default();
+    ms_hero.base_color_factor[0] = 0.88f; ms_hero.base_color_factor[1] = 0.91f; ms_hero.base_color_factor[2] = 0.96f;
+    ms_hero.emissive_factor[0]   = 0.22f; ms_hero.emissive_factor[1]   = 0.48f; ms_hero.emissive_factor[2]   = 0.72f;
+    ms_hero.metallic_factor      = 0.96f;
+    ms_hero.roughness_factor     = 0.14f;
+    ms_hero.flags                = PBR_MAT_FLAG_HAS_ANISOTROPY | PBR_MAT_FLAG_HAS_CLEARCOAT;
+    ms_hero.coat_aniso_packed    = texture_pbr_pack_coat_aniso(0.45f, 0.08f, 0.65f, 0.0f);
+    out->mat_sword_hero          = texture_register_material(&ms_hero);
+
+    PbrMaterialGpu ms_enemy = ms_hero;
+    ms_enemy.base_color_factor[0] = 0.24f; ms_enemy.base_color_factor[1] = 0.22f; ms_enemy.base_color_factor[2] = 0.25f;
+    ms_enemy.emissive_factor[0]   = 1.45f; ms_enemy.emissive_factor[1]   = 0.20f; ms_enemy.emissive_factor[2]   = 0.06f;
+    ms_enemy.roughness_factor     = 0.22f;
+    out->mat_sword_enemy          = texture_register_material(&ms_enemy);
+
+    PbrMaterialGpu ms_hilt = texture_pbr_material_default();
+    ms_hilt.base_color_factor[0] = 0.76f; ms_hilt.base_color_factor[1] = 0.54f; ms_hilt.base_color_factor[2] = 0.24f;
+    ms_hilt.metallic_factor      = 0.92f;
+    ms_hilt.roughness_factor     = 0.24f;
+    ms_hilt.flags                = PBR_MAT_FLAG_HAS_ANISOTROPY;
+    ms_hilt.coat_aniso_packed    = texture_pbr_pack_coat_aniso(0.0f, 0.0f, 0.50f, 0.0f);
+    out->mat_sword_hilt          = texture_register_material(&ms_hilt);
+
+    out->sword_blade_mesh = build_sword_blade_mesh();
+    out->sword_hilt_mesh  = build_sword_hilt_mesh();
 
     PbrMaterialGpu def_m = texture_pbr_material_default();
     uint32_t fallback_mat = texture_register_material(&def_m);
@@ -381,7 +659,11 @@ int game_rig_load(const char *path, GameRigAsset *out) {
                 hmat = hero_mats[gp->material_index];
                 emat = enemy_mats[gp->material_index];
                 const GltfMaterial *gm = &a.materials[gp->material_index];
-                if ((gm->flags & PBR_MAT_FLAG_DOUBLE_SIDED) != 0u) iflags |= SCENE_INST_FLAG_TWO_SIDED;
+                // Strip TWO_SIDED from closed opaque meshes so Early-Z & meshlet cone-culling stay active!
+                if ((gm->flags & PBR_MAT_FLAG_DOUBLE_SIDED) != 0u &&
+                    (gm->flags & (PBR_MAT_FLAG_ALPHA_MASK | PBR_MAT_FLAG_ALPHA_BLEND)) != 0u) {
+                    iflags |= SCENE_INST_FLAG_TWO_SIDED;
+                }
                 if ((gm->flags & PBR_MAT_FLAG_ALPHA_MASK)   != 0u) iflags |= SCENE_INST_FLAG_ALPHA_MASK;
                 if ((gm->flags & PBR_MAT_FLAG_ALPHA_BLEND)  != 0u) iflags |= SCENE_INST_FLAG_ALPHA_BLEND;
             }
@@ -420,6 +702,14 @@ int game_rig_load(const char *path, GameRigAsset *out) {
     out->spine_joint   = -1;
     out->thigh_l_joint = -1;
     out->thigh_r_joint = -1;
+    out->hand_r_node   = -1;
+    for (uint32_t ni = 0u; ni < ncnt; ++ni) {
+        const char *nm = a.nodes[ni].name;
+        if (out->hand_r_node < 0 && str_contains_ci(nm, "hand") &&
+            (str_contains_ci(nm, ".r") || str_contains_ci(nm, "right") || str_contains_ci(nm, "_r"))) {
+            out->hand_r_node = (int32_t)ni;
+        }
+    }
     if (a.skin_count > 0u && a.skins != nullptr && a.skins[0].joints != nullptr) {
         const GltfSkin *sk0 = &a.skins[0];
         for (uint32_t j = 0u; j < sk0->joint_count; ++j) {
@@ -1046,5 +1336,27 @@ void game_rig_submit(const GameRigAsset *asset, const GameRigInst *inst,
         } else {
             scene_submit_instance_pbr(pr->scene_mesh_id, inst_world, mat_id, pr->inst_flags, entity_id);
         }
+    }
+
+    // Submit sculpted PBR Greatsword held directly in DEF-hand.R socket!
+    if (asset->hand_r_node >= 0 && (uint32_t)asset->hand_r_node < ncnt &&
+        asset->sword_blade_mesh != K_SCENE_INVALID_MESH &&
+        asset->sword_hilt_mesh  != K_SCENE_INVALID_MESH) {
+        float hand_world[12];
+        ecs_mat3x4_mul(char_world, node_m[asset->hand_r_node], hand_world);
+
+        // Grip offset inside right palm (+Y along hand bone -> offset 8 cm into palm, blade extending forward +Z)
+        const float grip_pos[3] = { 0.0f, 0.085f, 0.020f };
+        const float grip_rot[4] = { 0.08f, 0.0f, 0.0f, 0.9968f };
+        const float grip_scl[3] = { 1.0f, 1.0f, 1.0f };
+        float grip_m[12], sword_world[12];
+        ecs_mat3x4_from_trs(grip_pos, grip_rot, grip_scl, grip_m);
+        ecs_mat3x4_mul(hand_world, grip_m, sword_world);
+
+        uint32_t blade_mat = (variant == 1u) ? asset->mat_sword_enemy : asset->mat_sword_hero;
+        scene_submit_instance_pbr(asset->sword_blade_mesh, sword_world, blade_mat,
+                                  SCENE_INST_FLAG_PBR, entity_id + 500u);
+        scene_submit_instance_pbr(asset->sword_hilt_mesh, sword_world, asset->mat_sword_hilt,
+                                  SCENE_INST_FLAG_PBR, entity_id + 600u);
     }
 }

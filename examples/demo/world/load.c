@@ -8,7 +8,11 @@
 #include "frame/sheet.h"
 #include "frame/terrain.h"
 #include "frame/text.h"
+#include "lighting/lighting.h"
+#include "lighting/tier.h"
+#include "post/post.h"
 #include "ring/ring.h"
+#include "scene/scene.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -706,26 +710,169 @@ static int place_camera(const char *line, int number) {
     float yaw = 0.0f;
     float pitch = 0.0f;
     float zoom = 1.0f;
-    int turntable = 0;
-    char tail = 0;
-    int got = sscanf(line, "camera %f %f %f %f %f %f %d %c",
-                     &x, &y, &z, &yaw, &pitch, &zoom, &turntable, &tail);
-    if ((got != 3 && got != 5 && got != 6 && got != 7) ||
+    int   turntable = 0;
+    char  opt_a[16] = {0};
+    char  opt_b[16] = {0};
+    int   consumed  = 0;
+    int   got = sscanf(line, "camera %f %f %f %f %f %f%n",
+                       &x, &y, &z, &yaw, &pitch, &zoom, &consumed);
+    if ((got != 3 && got != 5 && got != 6) ||
         !isfinite(x) || !isfinite(y) || !isfinite(z) ||
         (got >= 5 && (!isfinite(yaw) || !isfinite(pitch))) ||
-        (got >= 6 && (!isfinite(zoom) || zoom <= 0.0f)) ||
-        (got == 7 && !flag_bit(turntable))) {
-        fprintf(stderr, "[World] %s:%d camera needs x y z [yaw pitch [zoom [turntable]]]\n",
+        (got >= 6 && (!isfinite(zoom) || zoom <= 0.0f))) {
+        fprintf(stderr, "[World] %s:%d camera needs x y z [yaw pitch [zoom [turntable|orbit [persp|ortho]]]]\n",
                 source_name(), number);
         return -1;
     }
+    bool want_turntable = false;
+    bool has_proj       = false;
+    bool want_persp     = true;
+    if (got == 6) {
+        const char *rest = line + consumed;
+        char extra = 0;
+        int nopt = sscanf(rest, " %15s %15s %c", opt_a, opt_b, &extra);
+        if (nopt > 2) {
+            fprintf(stderr, "[World] %s:%d camera has too many tokens\n", source_name(), number);
+            return -1;
+        }
+        if (nopt >= 1) {
+            if (strcmp(opt_a, "1") == 0 || strcmp(opt_a, "turntable") == 0) {
+                want_turntable = true;
+            } else if (strcmp(opt_a, "0") == 0 || strcmp(opt_a, "orbit") == 0) {
+                want_turntable = false;
+            } else {
+                fprintf(stderr, "[World] %s:%d camera mode must be 0|1|orbit|turntable\n", source_name(), number);
+                return -1;
+            }
+        }
+        if (nopt >= 2) {
+            has_proj = true;
+            if (strcmp(opt_b, "persp") == 0) {
+                want_persp = true;
+            } else if (strcmp(opt_b, "ortho") == 0) {
+                want_persp = false;
+            } else {
+                fprintf(stderr, "[World] %s:%d camera projection must be persp or ortho\n", source_name(), number);
+                return -1;
+            }
+        }
+    }
+    (void)turntable;
     if (got >= 5 && (fabsf(yaw) > 6.2831855f || fabsf(pitch) > 1.5707964f)) {
         yaw   *= 0.017453292519943295f;
         pitch *= 0.017453292519943295f;
     }
-    camera_set_turntable_mode(got == 7 ? (turntable != 0) : false);
+    bool terr = terrain_is_active();
+    if (terr && want_turntable && pitch < 0.0f) {
+        pitch = fabsf(pitch);
+    }
+    bool use_persp = has_proj ? want_persp : (!terr);
+    camera_set_scene_3d(want_turntable, use_persp, terr && want_turntable);
     camera_set_home_pose(x, y, z, got >= 5 ? yaw : 0.0f, got >= 5 ? pitch : 0.0f,
                          got >= 6 ? zoom : 1.0f);
+    return 0;
+}
+
+static int place_sky(const char *line, int number) {
+    char preset[24] = {0};
+    char tail = 0;
+    if (sscanf(line, "sky %23s %c", preset, &tail) != 1) {
+        fprintf(stderr, "[World] %s:%d sky needs daylight|golden|sunset|noon\n", source_name(), number);
+        return -1;
+    }
+    if (strcmp(preset, "daylight") == 0) {
+        lighting_set_sun_angles(0.62f, 0.72f);
+    } else if (strcmp(preset, "golden") == 0) {
+        lighting_set_sun_angles(0.24f, 0.58f);
+    } else if (strcmp(preset, "sunset") == 0 || strcmp(preset, "twilight") == 0) {
+        lighting_set_sun_angles(0.11f, -0.78f);
+    } else if (strcmp(preset, "noon") == 0) {
+        lighting_set_sun_angles(1.18f, 0.25f);
+    } else {
+        fprintf(stderr, "[World] %s:%d unknown sky preset '%s'\n", source_name(), number, preset);
+        return -1;
+    }
+    return 0;
+}
+
+static int place_sun(const char *line, int number) {
+    float elev_deg = 35.0f, azim_deg = 40.0f;
+    char  tail = 0;
+    if (sscanf(line, "sun %f %f %c", &elev_deg, &azim_deg, &tail) != 2 ||
+        !isfinite(elev_deg) || !isfinite(azim_deg)) {
+        fprintf(stderr, "[World] %s:%d sun needs elev_deg azim_deg\n", source_name(), number);
+        return -1;
+    }
+    const float deg2rad = 0.017453292519943295f;
+    lighting_set_sun_angles(elev_deg * deg2rad, azim_deg * deg2rad);
+    return 0;
+}
+
+static int place_fog(const char *line, int number) {
+    float density = 0.0f, falloff = 0.002f, base_z = 0.0f, scatter = 0.3f;
+    float r = 0.6f, g = 0.7f, b = 0.85f, max_op = 0.65f;
+    char  tail = 0;
+    int got = sscanf(line, "fog %f %f %f %f %f %f %f %f %c",
+                     &density, &falloff, &base_z, &scatter, &r, &g, &b, &max_op, &tail);
+    if ((got != 7 && got != 8) ||
+        !isfinite(density) || !isfinite(falloff) || !isfinite(base_z) || !isfinite(scatter) ||
+        !isfinite(r) || !isfinite(g) || !isfinite(b) || !isfinite(max_op)) {
+        fprintf(stderr, "[World] %s:%d fog needs density falloff base_z scatter r g b [max_opacity]\n",
+                source_name(), number);
+        return -1;
+    }
+    const float col[3] = { r, g, b };
+    lighting_set_atmosphere_fog(density, falloff, base_z, scatter, col, max_op);
+    return 0;
+}
+
+static int place_quality(const char *line, int number) {
+    int q = 2;
+    char tail = 0;
+    if (sscanf(line, "quality %d %c", &q, &tail) != 1 || q < 1 || q > 3) {
+        fprintf(stderr, "[World] %s:%d quality needs 1, 2, or 3\n", source_name(), number);
+        return -1;
+    }
+    lighting_set_tier((LightingRenderTier)(q - 1));
+    return 0;
+}
+
+static int place_gi(const char *line, int number) {
+    int on = 1;
+    char tail = 0;
+    if (sscanf(line, "gi %d %c", &on, &tail) != 1 || !flag_bit(on)) {
+        fprintf(stderr, "[World] %s:%d gi needs 0 or 1\n", source_name(), number);
+        return -1;
+    }
+    lighting_set_gi_enabled(on != 0);
+    return 0;
+}
+
+static int place_visbuf(const char *line, int number) {
+    int on = 0;
+    char tail = 0;
+    if (sscanf(line, "visbuf %d %c", &on, &tail) != 1 || !flag_bit(on)) {
+        fprintf(stderr, "[World] %s:%d visbuf needs 0 or 1\n", source_name(), number);
+        return -1;
+    }
+    if (scene_visbuf_active() != (on != 0)) {
+        (void)scene_toggle_visbuf();
+    }
+    return 0;
+}
+
+static int place_bloom(const char *line, int number) {
+    int on = 1;
+    char tail = 0;
+    if (sscanf(line, "bloom %d %c", &on, &tail) != 1 || !flag_bit(on)) {
+        fprintf(stderr, "[World] %s:%d bloom needs 0 or 1\n", source_name(), number);
+        return -1;
+    }
+    PostBenchStats st = {0};
+    post_get_stats(&st);
+    if (st.bloom_enabled != (on != 0)) {
+        (void)post_toggle_bloom();
+    }
     return 0;
 }
 
@@ -793,14 +940,30 @@ static int read_named(const char *rel_path, char *buf, size_t cap, size_t *out_l
         fprintf(stderr, "[World] %s could not be read.\n", path);
         return -1;
     }
-    ssize_t n = read(fd, buf, cap - 1u);
-    close(fd);
-    if (n < 0 || (size_t)n >= cap - 1u) {
-        fprintf(stderr, "[World] %s could not be read.\n", path);
-        return -1;
+    size_t total = 0u;
+    for (;;) {
+        ssize_t n = read(fd, buf + total, (cap - 1u) - total);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(fd);
+            fprintf(stderr, "[World] %s could not be read.\n", path);
+            return -1;
+        }
+        if (n == 0) {
+            break;
+        }
+        total += (size_t)n;
+        if (total >= cap - 1u) {
+            close(fd);
+            fprintf(stderr, "[World] %s exceeds %zu byte document limit.\n", path, cap - 1u);
+            return -1;
+        }
     }
-    buf[n] = '\0';
-    *out_len = (size_t)n;
+    close(fd);
+    buf[total] = '\0';
+    *out_len = total;
     snprintf(s_source, sizeof s_source, "%s", path);
     return 0;
 }
@@ -1126,6 +1289,20 @@ static int parse_document(char *buf, size_t len) {
                 step = place_clear(p, number);
             } else if (match_kw(p, "camera")) {
                 step = place_camera(p, number);
+            } else if (match_kw(p, "sky")) {
+                step = place_sky(p, number);
+            } else if (match_kw(p, "sun")) {
+                step = place_sun(p, number);
+            } else if (match_kw(p, "fog")) {
+                step = place_fog(p, number);
+            } else if (match_kw(p, "quality")) {
+                step = place_quality(p, number);
+            } else if (match_kw(p, "gi")) {
+                step = place_gi(p, number);
+            } else if (match_kw(p, "visbuf")) {
+                step = place_visbuf(p, number);
+            } else if (match_kw(p, "bloom")) {
+                step = place_bloom(p, number);
             } else if (match_kw(p, "smooth")) {
                 step = place_smooth(p, number);
             } else if (match_kw(p, "contours")) {
@@ -1181,7 +1358,7 @@ int world_load_string(const char *doc, const char *source_label) {
         return -1;
     }
     size_t len = strlen(doc);
-    char buf[16384];
+    char buf[65536];
     if (len + 1u >= sizeof buf) {
         return -1;
     }
@@ -1245,7 +1422,7 @@ int world_load(void) {
     s_source[0] = '\0';
     int rc = -1;
     if (place_blueprints() == 0) {
-        char buf[16384];
+        char buf[65536];
         size_t len = 0;
         int doc = open_document(buf, sizeof buf, &len);
         if (doc == 4) {

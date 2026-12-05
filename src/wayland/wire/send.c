@@ -152,9 +152,10 @@ int wl_tx_kick(WaylandContext *w) {
             w->send_msg.msg_controllen = 0u;
         }
 
+        // Attempt inline AF_UNIX write on first try; only arm POLL_FIRST on partial retry.
         sqe->opcode    = IORING_OP_SENDMSG;
         sqe->flags     = IOSQE_FIXED_FILE;
-        sqe->ioprio    = IORING_RECVSEND_POLL_FIRST;
+        sqe->ioprio    = (pkt->sent > 0u) ? IORING_RECVSEND_POLL_FIRST : 0u;
         sqe->fd        = ENG_WL_SOCK_SLOT;
         sqe->addr      = (uint64_t)(uintptr_t)&w->send_msg;
         sqe->msg_flags = MSG_NOSIGNAL;
@@ -165,7 +166,7 @@ int wl_tx_kick(WaylandContext *w) {
 
         sqe->opcode    = IORING_OP_SEND;
         sqe->flags     = IOSQE_FIXED_FILE;
-        sqe->ioprio    = IORING_RECVSEND_POLL_FIRST;
+        sqe->ioprio    = (pkt->sent > 0u) ? IORING_RECVSEND_POLL_FIRST : 0u;
         sqe->fd        = ENG_WL_SOCK_SLOT;
         sqe->addr      = (uint64_t)(uintptr_t)(w->tx_ring + pos);
         sqe->len       = first;
@@ -317,6 +318,22 @@ bool wl_send_blocked(const WaylandContext *w) {
     return w != nullptr && (w->send_queued || w->noted_send || wl_has_client_tx(w));
 }
 
+static int drain_noted_send(WaylandContext *w) {
+    if (!w->noted_send) {
+        return 0;
+    }
+    w->noted_send = false;
+    const bool tracked = w->send_tracks_ack;
+    int prog = wl_tx_step_head(w, w->noted_send_res);
+    w->noted_send_res = 0;
+    if (prog == 0 && tracked) {
+        w->acked_configure_serial = w->configure_serial;
+        w->configure_ack_valid    = true;
+        w->send_tracks_ack        = false;
+    }
+    return prog;
+}
+
 int wl_send_with_fds(WaylandContext *w, const int *fds, uint8_t fd_count) {
     if (w == nullptr) {
         return -EINVAL;
@@ -325,13 +342,9 @@ int wl_send_with_fds(WaylandContext *w, const int *fds, uint8_t fd_count) {
         return -EIO;
     }
 
-    if (w->noted_send) {
-        w->noted_send = false;
-        int prog = wl_tx_step_head(w, w->noted_send_res);
-        w->noted_send_res = 0;
-        if (prog < 0) {
-            return prog;
-        }
+    int noted_rc = drain_noted_send(w);
+    if (noted_rc < 0) {
+        return noted_rc;
     }
 
     if (w->send_len > 0u) {
@@ -393,13 +406,9 @@ int wl_flush_pending(WaylandContext *w) {
     if (w == nullptr) {
         return -EINVAL;
     }
-    if (w->noted_send) {
-        w->noted_send = false;
-        int prog = wl_tx_step_head(w, w->noted_send_res);
-        w->noted_send_res = 0;
-        if (prog < 0) {
-            return prog;
-        }
+    int noted_rc = drain_noted_send(w);
+    if (noted_rc < 0) {
+        return noted_rc;
     }
     if (w->send_len == 0u && w->tx_pkt_count == 0u) {
         return 0;

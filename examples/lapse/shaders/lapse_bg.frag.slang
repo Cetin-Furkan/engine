@@ -27,7 +27,9 @@ float3 srgb3(float3 c) {
 
 [shader("fragment")]
 float4 main([[vk::location(0)]] float2 uv : TEXCOORD0) : SV_Target0 {
-    // uv.y = 0 at top, 1 at bottom in Vulkan NDC (+Y down)
+    // Apply impact screen shake to backdrop UV (+Y down in Vulkan NDC)
+    float2 inv_fb = float2(1.0 / max(float(pc.fb_w), 1.0), 1.0 / max(float(pc.fb_h), 1.0));
+    uv = saturate(uv - float2(pc.shake_x, pc.shake_y) * inv_fb);
     float2 p = float2((uv.x - 0.5) * pc.aspect, 0.5 - uv.y);
     float  y_up = 1.0 - uv.y;
 

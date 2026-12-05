@@ -146,7 +146,7 @@ typedef struct GpuMvsWorkspace {
     float                    prior_elev[k_gmpack_tile_samples];
     float                    out_elev[k_gmpack_tile_samples];
     uint32_t                 io_rgba[k_gmpack_tile_samples];
-    uint32_t                 photo_stage[2][k_mvs_photo_stage_w * k_mvs_photo_stage_h];
+    uint32_t                 photo_stage[k_mvs_max_photos][k_mvs_photo_stage_w * k_mvs_photo_stage_h];
 } GpuMvsWorkspace;
 
 typedef struct SurfelCullPush {
@@ -222,6 +222,7 @@ static struct {
     uint32_t              mvs_job_slot;
     uint32_t              mvs_job_node;
     uint32_t              mvs_job_tick;
+    uint64_t              mvs_job_gpu_point;
     bool                  enabled_2dgs;
     bool                  initialized;
 } s_gs;
@@ -575,10 +576,9 @@ static bool prepare_mvs_workspace_for_tile(uint32_t slot_index, uint32_t node_in
 
     uint32_t ph_cnt = ds->photo_count < k_mvs_max_photos ? ds->photo_count : k_mvs_max_photos;
     for (uint32_t i = 0u; i < ph_cnt; ++i) {
-        uint32_t *stage_ptr = (i < 2u) ? ws->photo_stage[i] : nullptr;
-        uint64_t  stage_bda = (i < 2u) ? (base + offsetof(GpuMvsWorkspace, photo_stage) +
-                                          (uint64_t)i * sizeof(ws->photo_stage[0]))
-                                       : 0ull;
+        uint32_t *stage_ptr = ws->photo_stage[i];
+        uint64_t  stage_bda = base + offsetof(GpuMvsWorkspace, photo_stage) +
+                              (uint64_t)i * sizeof(ws->photo_stage[0]);
         stage_photo_thumbnail(&ds->photos[i], stage_ptr, stage_bda, &ws->photos[i]);
     }
 
@@ -628,18 +628,28 @@ static void retire_completed_mvs_job(void) {
     if (!s_gs.mvs_job_inflight || s_gs.mvs_cpu == nullptr) {
         return;
     }
-    if ((s_gs.frame_tick - s_gs.mvs_job_tick) < k_mvs_retire_frames) {
+    const uint64_t gpu_done = surfel_gpu_done_point();
+    if (s_gs.mvs_job_gpu_point != 0ull) {
+        if (s_gs.mvs_job_gpu_point > gpu_done) {
+            return;
+        }
+    } else if ((s_gs.frame_tick - s_gs.mvs_job_tick) < k_mvs_retire_frames) {
         return;
     }
-    s_gs.mvs_job_inflight = false;
 
     uint32_t slot = s_gs.mvs_job_slot;
     uint32_t nid  = s_gs.mvs_job_node;
     if (!g_backend.initialized || g_backend.gpu_tiles == nullptr ||
         slot >= backend_slot_cap() || nid >= k_gmpack_node_count ||
         g_backend.slot_to_node[slot] != nid) {
+        s_gs.mvs_job_inflight = false;
         return;
     }
+    // Wait until the GPU has also finished any terrain draw reading this tile slot
+    if (g_backend.slot_gpu_point[slot] > gpu_done || g_backend.slot_inflight[slot] != 0u) {
+        return;
+    }
+    s_gs.mvs_job_inflight = false;
 
     if (g_backend.fuse_scratch == nullptr) {
         g_backend.fuse_scratch = aligned_alloc(4096u, sizeof(GpuMathTileBlock));
@@ -899,7 +909,7 @@ void backend_gpu_survey_record_compute(VkCommandBuffer cmd, const TerrainCullPar
                 .pad0    = 0u,
             };
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_gs.mvs_pipe);
-            vkCmdPushConstants(cmd, s_gs.mvs_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof mvs_pc, &mvs_pc);
+            vulkan_cmd_push(cmd, s_gs.mvs_layout, VK_SHADER_STAGE_COMPUTE_BIT, sizeof mvs_pc, &mvs_pc);
             uint32_t groups_xy = (k_gmpack_tile_dim + 7u) / 8u;
             vkCmdDispatch(cmd, groups_xy, groups_xy, 1u);
 
@@ -917,10 +927,11 @@ void backend_gpu_survey_record_compute(VkCommandBuffer cmd, const TerrainCullPar
             };
             vkCmdPipelineBarrier2(cmd, &mvs_dep);
 
-            s_gs.mvs_job_inflight = true;
-            s_gs.mvs_job_slot     = job.slot_index;
-            s_gs.mvs_job_node     = job.node_index;
-            s_gs.mvs_job_tick     = s_gs.frame_tick;
+            s_gs.mvs_job_inflight  = true;
+            s_gs.mvs_job_slot      = job.slot_index;
+            s_gs.mvs_job_node      = job.node_index;
+            s_gs.mvs_job_tick      = s_gs.frame_tick;
+            s_gs.mvs_job_gpu_point = s_gs.cur_gpu_point;
             s_gs.mvs_dispatches++;
         }
     }

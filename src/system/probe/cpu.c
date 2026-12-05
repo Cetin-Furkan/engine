@@ -123,15 +123,19 @@ void system_probe_cpu(SystemCpuInfo *out) {
         const uint64_t xcr0  = osxsave ? read_xcr0() : 0ull;
         const bool os_avx    = osxsave && ((xcr0 & 0x6ull) == 0x6ull);
         const bool os_avx512 = os_avx && ((xcr0 & 0xe0ull) == 0xe0ull);
-        out->has_fma  = os_avx && ((ecx & (1u << 12)) != 0u);
-        out->has_f16c = os_avx && ((ecx & (1u << 29)) != 0u);
+        out->has_fma    = os_avx && ((ecx & (1u << 12)) != 0u);
+        out->has_crc32c = (ecx & (1u << 20)) != 0u;
+        out->has_f16c   = os_avx && ((ecx & (1u << 29)) != 0u);
 
         if (max_leaf >= 7u) {
             unsigned int eax7 = 0, ebx7 = 0, ecx7 = 0, edx7 = 0;
             __cpuid_count(7, 0, eax7, ebx7, ecx7, edx7);
-            out->has_avx2    = os_avx && ((ebx7 & (1u << 5)) != 0u);
-            out->has_bmi2    = (ebx7 & (1u << 8)) != 0u;
-            out->has_avx512f = os_avx512 && ((ebx7 & (1u << 16)) != 0u);
+            out->has_avx2      = os_avx && ((ebx7 & (1u << 5)) != 0u);
+            out->has_bmi2      = (ebx7 & (1u << 8)) != 0u;
+            out->has_avx512f   = os_avx512 && ((ebx7 & (1u << 16)) != 0u);
+            out->has_avx512bw  = os_avx512 && ((ebx7 & (1u << 30)) != 0u);
+            out->has_avx512vl  = os_avx512 && ((ebx7 & (1u << 31)) != 0u);
+            out->has_movdir64b = (ecx7 & (1u << 28)) != 0u;
         }
     }
 

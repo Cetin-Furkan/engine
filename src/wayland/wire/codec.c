@@ -140,6 +140,17 @@ static void clear_id_slot(WaylandContext *w, uint32_t id) {
         w->bar_opaque_w  = 0;
         w->bar_opaque_h  = 0;
     }
+    if (id == w->bar_viewport_id)       w->bar_viewport_id       = 0;
+    if (id == w->fractional_scale_id)   w->fractional_scale_id   = 0;
+    if (id == w->fifo_id)               w->fifo_id               = 0;
+    if (id == w->commit_timer_id)       w->commit_timer_id       = 0;
+    if (id == w->presentation_fb_id)    w->presentation_fb_id    = 0;
+    if (id == w->relative_pointer_id)   w->relative_pointer_id   = 0;
+    if (id == w->locked_pointer_id)     w->locked_pointer_id     = 0;
+    if (id == w->data_device_id)        w->data_device_id        = 0;
+    if (id == w->pointer_id)            w->pointer_id            = 0;
+    if (id == w->keyboard_id)           w->keyboard_id           = 0;
+    if (id == w->cursor_shape_device_id) w->cursor_shape_device_id = 0;
 }
 
 static void push_free_id(WaylandContext *w, uint32_t id) {
@@ -159,6 +170,7 @@ void wl_free_id(WaylandContext *w, uint32_t id) {
     if (w == nullptr || id == 0 || id == w->display_id || id > ENG_WL_CLIENT_ID_MAX) {
         return;
     }
+    wayland_untrack_buffer(w, id);
     clear_id_slot(w, id);
     push_free_id(w, id);
 }

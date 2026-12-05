@@ -48,14 +48,14 @@ int ring_update_timeout_abs(RingContext *r, uint64_t deadline_ns, uint64_t targe
     if (sqe == nullptr) {
         return -ENOSPC;
     }
-    r->timeout_update_ts.tv_sec  = (long long)(deadline_ns / 1000000000ull);
-    r->timeout_update_ts.tv_nsec = (long long)(deadline_ns % 1000000000ull);
+    // Linux 7.x io_uring supports IORING_TIMEOUT_IMMEDIATE_ARG on TIMEOUT_UPDATE:
+    // deadline_ns travels inline in sqe->addr2 with zero shared-timespec overwrite race.
     sqe->opcode        = IORING_OP_TIMEOUT_REMOVE;
     sqe->flags         = IOSQE_CQE_SKIP_SUCCESS;
     sqe->fd            = -1;
     sqe->addr          = target_ud;
-    sqe->addr2         = (uint64_t)(uintptr_t)&r->timeout_update_ts;
-    sqe->timeout_flags = IORING_TIMEOUT_UPDATE | IORING_TIMEOUT_ABS;
+    sqe->addr2         = deadline_ns;
+    sqe->timeout_flags = IORING_TIMEOUT_UPDATE | IORING_TIMEOUT_ABS | IORING_TIMEOUT_IMMEDIATE_ARG;
     sqe->user_data     = update_ud;
     return 0;
 }

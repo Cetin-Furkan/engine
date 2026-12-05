@@ -1,4 +1,5 @@
 #include "system/internal.h"
+#include "gold/gold_cpu.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
@@ -72,7 +73,7 @@ void system_vma_advise_arena(void *addr, size_t len) {
     (void)madvise(addr, len, MADV_HUGEPAGE);
 #endif
     if (madvise(addr, len, MADV_POPULATE_WRITE) != 0) {
-        memset(addr, 0, len);
+        gold_zero_nt(addr, len);
     }
 }
 

@@ -224,6 +224,22 @@ static void finalize_indexed_meshlet(const ScenePbrCorner *verts,
         }
     }
 
+    uint32_t final_flags = meshlet_flags;
+    if (skin_packed != nullptr && vc > 0u) {
+        uint8_t  bone_votes[128] = {0};
+        uint32_t best_bone = 0u;
+        uint32_t best_cnt  = 0u;
+        for (uint32_t k = 0u; k < vc; ++k) {
+            uint32_t b = skin_packed[local_gverts[k]] & 0x7Fu;
+            uint32_t cnt = ++bone_votes[b];
+            if (cnt > best_cnt) {
+                best_cnt  = cnt;
+                best_bone = b;
+            }
+        }
+        final_flags = (meshlet_flags & ~0x7Fu) | (best_bone & 0x7Fu);
+    }
+
     *out_ml = (SceneMeshlet){
         .origin          = { bmin[0], bmin[1], bmin[2] },
         .vert_offset     = v_base,
@@ -236,7 +252,7 @@ static void finalize_indexed_meshlet(const ScenePbrCorner *verts,
         .vert_count      = (uint8_t)vc,
         .tri_count       = (uint8_t)tc,
         .mesh_id         = 0u,
-        .flags           = meshlet_flags,
+        .flags           = final_flags,
     };
 }
 
@@ -258,7 +274,8 @@ int scene_build_meshlets_indexed_skinned_pbr(
     uint32_t vx_cap = ml_cap * K_SCENE_MESHLET_MAX_VERTS;
     uint32_t tr_cap = tri_total;
 
-    SceneMeshlet      *meshlets  = malloc((size_t)ml_cap * sizeof(*meshlets));
+    SceneMeshlet      *meshlets  = aligned_alloc(alignof(SceneMeshlet),
+                                                 (size_t)ml_cap * sizeof(*meshlets));
     ScenePackedVertex *vertices  = malloc((size_t)vx_cap * sizeof(*vertices));
     uint32_t          *triangles = malloc((size_t)tr_cap * sizeof(*triangles));
     uint32_t          *v_epoch   = calloc(vert_count, sizeof(*v_epoch));
@@ -291,12 +308,16 @@ int scene_build_meshlets_indexed_skinned_pbr(
         if (cur_tc > 0u &&
             (cur_tc >= K_SCENE_MESHLET_MAX_TRIS || cur_vc + add > K_SCENE_MESHLET_MAX_VERTS)) {
             if (ml_out >= ml_cap) {
+                uint32_t old_cap = ml_cap;
                 ml_cap *= 2u;
-                SceneMeshlet *nm = realloc(meshlets, (size_t)ml_cap * sizeof(*meshlets));
+                SceneMeshlet *nm = aligned_alloc(alignof(SceneMeshlet),
+                                                 (size_t)ml_cap * sizeof(*meshlets));
                 if (nm == nullptr) {
                     free(meshlets); free(vertices); free(triangles); free(v_epoch); free(v_local);
                     return -1;
                 }
+                memcpy(nm, meshlets, (size_t)old_cap * sizeof(*meshlets));
+                free(meshlets);
                 meshlets = nm;
             }
             if (vx_out + cur_vc > vx_cap) {
@@ -342,12 +363,16 @@ int scene_build_meshlets_indexed_skinned_pbr(
 
     if (cur_tc > 0u) {
         if (ml_out >= ml_cap) {
+            uint32_t old_cap = ml_cap;
             ml_cap++;
-            SceneMeshlet *nm = realloc(meshlets, (size_t)ml_cap * sizeof(*meshlets));
+            SceneMeshlet *nm = aligned_alloc(alignof(SceneMeshlet),
+                                             (size_t)ml_cap * sizeof(*meshlets));
             if (nm == nullptr) {
                 free(meshlets); free(vertices); free(triangles); free(v_epoch); free(v_local);
                 return -1;
             }
+            memcpy(nm, meshlets, (size_t)old_cap * sizeof(*meshlets));
+            free(meshlets);
             meshlets = nm;
         }
         if (vx_out + cur_vc > vx_cap) {
@@ -555,11 +580,19 @@ float scene_stream_score_patch(const HpackPatchEntry *patch,
         return 0.0f; // Too small on screen -> LOD0 base cage is pixel-accurate
     }
 
-    // 4. Patch-level outward normal cone front-facing check
+    // 4. Patch-level outward normal cone front-facing check (cofactor = inverse-transpose * det)
+    const float a00 = world_m[0], a01 = world_m[1], a02 = world_m[2];
+    const float a10 = world_m[4], a11 = world_m[5], a12 = world_m[6];
+    const float a20 = world_m[8], a21 = world_m[9], a22 = world_m[10];
+    const float c00 = a11 * a22 - a12 * a21, c01 = a12 * a20 - a10 * a22, c02 = a10 * a21 - a11 * a20;
+    const float c10 = a02 * a21 - a01 * a22, c11 = a00 * a22 - a02 * a20, c12 = a01 * a20 - a00 * a21;
+    const float c20 = a01 * a12 - a02 * a11, c21 = a02 * a10 - a00 * a12, c22 = a00 * a11 - a01 * a10;
+    const float det = a00 * c00 + a01 * c01 + a02 * c02;
+    const float sgn = det < 0.0f ? -1.0f : 1.0f;
     const float wn[3] = {
-        world_m[0] * patch->cone_axis[0] + world_m[1] * patch->cone_axis[1] + world_m[2]  * patch->cone_axis[2],
-        world_m[4] * patch->cone_axis[0] + world_m[5] * patch->cone_axis[1] + world_m[6]  * patch->cone_axis[2],
-        world_m[8] * patch->cone_axis[0] + world_m[9] * patch->cone_axis[1] + world_m[10] * patch->cone_axis[2],
+        sgn * (c00 * patch->cone_axis[0] + c01 * patch->cone_axis[1] + c02 * patch->cone_axis[2]),
+        sgn * (c10 * patch->cone_axis[0] + c11 * patch->cone_axis[1] + c12 * patch->cone_axis[2]),
+        sgn * (c20 * patch->cone_axis[0] + c21 * patch->cone_axis[1] + c22 * patch->cone_axis[2]),
     };
     const float wn_len = sqrtf(wn[0] * wn[0] + wn[1] * wn[1] + wn[2] * wn[2]);
     float facing_w = 1.0f;

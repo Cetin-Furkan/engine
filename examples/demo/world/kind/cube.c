@@ -585,7 +585,13 @@ static bool cube_record_poke_pending(const WorldObj *o) {
 
 static bool cube_busy(const WorldObj *o) {
     const CubeData *c = o->data;
-    return c != nullptr && c->awake;
+    if (c == nullptr) {
+        return false;
+    }
+    if (ecs_get_parent(world_ecs(), o->entity) != ECS_NULL_ENTITY) {
+        return false;
+    }
+    return c->awake;
 }
 
 static void cube_shove(WorldObj *o, Coord hit) {
@@ -607,6 +613,7 @@ static void cube_shove(WorldObj *o, Coord hit) {
         c->vz += 480.0f * c->restitution;
     }
     c->awake = true;
+    (void)cube_heat_poke(c->heat, hit.x - o->at.x, hit.y - o->at.y, hit.z - o->at.z);
     world_note_motion_epoch();
     s_motion_drew = true;
     printf("[Cube] Shoved.\n");
@@ -818,6 +825,9 @@ static bool cube_simulate(WorldObj *o, uint32_t time_ms, uint32_t sim_dt_ms, uin
     uint32_t one = cube_heat_interval(c->heat, sim_dt_ms);
     if (heat_dt != nullptr) {
         *heat_dt = one;
+    }
+    if (ecs_get_parent(world_ecs(), o->entity) != ECS_NULL_ENTITY) {
+        c->awake = false;
     }
     return pulse || c->awake;
 }

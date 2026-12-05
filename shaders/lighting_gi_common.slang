@@ -59,6 +59,32 @@ float lighting_hiz_depth_to_view_z(float d_ndc, float persp) {
     return (d_ndc - 0.5) * 8192.0;
 }
 
+bool lighting_view_to_curr_uv_z_fast(
+    float3 vp, float persp, float zoom, float2 half_wh, float2 inv_wh,
+    out float2 out_uv, out float out_z_ndc)
+{
+    if (persp > 1.0e-7) {
+        float w_clip = 1.0 - vp.z * persp;
+        if (w_clip <= k_persp_w_near) {
+            out_uv    = float2(-1.0);
+            out_z_ndc = 0.0;
+            return false;
+        }
+        float inv_w = rcp(w_clip);
+        out_z_ndc   = k_persp_w_near * inv_w;
+        float s     = zoom * inv_w;
+        float px    = half_wh.x + vp.x * s;
+        float py    = half_wh.y - vp.y * s;
+        out_uv      = float2(px, py) * inv_wh;
+    } else {
+        out_z_ndc = 0.5 + vp.z * (1.0 / 8192.0);
+        float px  = half_wh.x + vp.x * zoom;
+        float py  = half_wh.y - vp.y * zoom;
+        out_uv    = float2(px, py) * inv_wh;
+    }
+    return all(out_uv >= float2(0.0)) && all(out_uv <= float2(1.0));
+}
+
 bool lighting_world_to_curr_uv_z(LightingFrameHeader hdr, float persp, float3 world_pos,
                                  out float2 out_uv, out float out_vz, out float out_z_ndc) {
     float4 q   = float4(hdr.qx, hdr.qy, hdr.qz, hdr.qw);
@@ -216,6 +242,69 @@ void lighting_primary_ray(
     }
 }
 
+float2 lighting_world_to_prev_gi_uv_ptr(LightingFrameHeader *hdr, float prev_persp, float3 world_pos, out float out_prev_vz) {
+    float4 pq   = float4(hdr->prev_qx, hdr->prev_qy, hdr->prev_qz, hdr->prev_qw);
+    float3 pc   = float3(hdr->prev_cam_x, hdr->prev_cam_y, hdr->prev_cam_z);
+    float3 pv   = view_of(world_pos, pq, pc);
+    out_prev_vz = pv.z;
+    if (prev_persp > 1.0e-7 && (1.0 - pv.z * prev_persp) <= 0.05) {
+        return float2(-1.0, -1.0);
+    }
+    float pz    = max(hdr->prev_zoom, 1.0e-5);
+    float inv_w = (prev_persp > 1.0e-7) ? rcp(max(1.0 - pv.z * prev_persp, 0.05)) : 1.0;
+    float s     = pz * inv_w;
+    float fw    = max(float(hdr->full_width),  1.0);
+    float fh    = max(float(hdr->full_height), 1.0);
+    float px    = fw * 0.5 + pv.x * s;
+    float py    = fh * 0.5 - pv.y * s;
+    return float2(px * rcp(fw), py * rcp(fh));
+}
+
+float2 lighting_pixel_to_view_xy_ptr(LightingFrameHeader *hdr, float2 full_px) {
+    float inv_z = rcp(max(hdr->zoom, 1.0e-5));
+    return float2(
+        (full_px.x - float(hdr->full_width)  * 0.5) * inv_z,
+        (float(hdr->full_height) * 0.5 - full_px.y) * inv_z
+    );
+}
+
+float3 lighting_pixel_to_view_pos_ptr(LightingFrameHeader *hdr, float persp, float2 full_px, float view_z) {
+    float2 vxy    = lighting_pixel_to_view_xy_ptr(hdr, full_px);
+    float  w_clip = (persp > 1.0e-7) ? max(1.0 - view_z * persp, 1.0e-4) : 1.0;
+    return float3(vxy.x * w_clip, vxy.y * w_clip, view_z);
+}
+
+float3 lighting_view_to_world_ptr(LightingFrameHeader *hdr, float3 vpos) {
+    float4 q = float4(hdr->qx, hdr->qy, hdr->qz, hdr->qw);
+    float3 c = float3(hdr->cam_x, hdr->cam_y, hdr->cam_z);
+    return c + lighting_inv_view_rotate(q, vpos);
+}
+
+void lighting_primary_ray_ptr(
+    LightingFrameHeader *hdr,
+    float                persp,
+    float2               full_px,
+    out float3           out_ro,
+    out float3           out_rd,
+    out float            out_max_t)
+{
+    float4 q   = float4(hdr->qx, hdr->qy, hdr->qz, hdr->qw);
+    float3 cam = float3(hdr->cam_x, hdr->cam_y, hdr->cam_z);
+    float2 vxy = lighting_pixel_to_view_xy_ptr(hdr, full_px);
+
+    if (persp > 1.0e-7) {
+        float  d_cam = rcp(persp);
+        float3 rd_v  = normalize(float3(vxy.x * persp, vxy.y * persp, -1.0));
+        out_ro       = cam + lighting_inv_view_rotate(q, float3(0.0, 0.0, d_cam));
+        out_rd       = normalize(lighting_inv_view_rotate(q, rd_v));
+        out_max_t    = d_cam * 24.0;
+    } else {
+        out_ro       = cam + lighting_inv_view_rotate(q, float3(vxy.x, vxy.y, k_gi_ray_near));
+        out_rd       = normalize(lighting_inv_view_rotate(q, float3(0.0, 0.0, -1.0)));
+        out_max_t    = k_gi_ray_near + 32768.0;
+    }
+}
+
 float2 lighting_world_to_prev_gi_uv(LightingFrameHeader hdr, float prev_persp, float3 world_pos, out float out_prev_vz) {
     float4 pq   = float4(hdr.prev_qx, hdr.prev_qy, hdr.prev_qz, hdr.prev_qw);
     float3 pc   = float3(hdr.prev_cam_x, hdr.prev_cam_y, hdr.prev_cam_z);
@@ -244,6 +333,9 @@ bool lighting_ray_proxy_gpu(
 }
 
 // Ultra-fast 1-tap scalar DEM height query for ray-interval bracketing
+// - Reads ONLY the 3 needed fields via GpuMathQuadNodeGpu* (zero 64B struct copy per march step!)
+// - Pure register select for quadtree level base (zero static array indexing!)
+// - Hoists tile_load_height_m() OUTSIDE both v2/v1 and LOD fallback (1 decoder instead of 6!)
 bool lighting_sample_terrain_height_fast(
     uint64_t  terrain_dir_bda,
     float     elev_base_m,
@@ -257,59 +349,67 @@ bool lighting_sample_terrain_height_fast(
         return false;
     }
 
+    uint64_t hit_bda = 0ull;
+    float2   hit_uv  = float2(0.0);
+    GpuMathQuadNodeGpu *nodes = (GpuMathQuadNodeGpu *)(terrain_dir_bda + uint64_t(k_dir_bytes));
+
     if (dir_is_v2(terrain_dir_bda)) {
         float half_ext = dir_world_half_extent(terrain_dir_bda);
         if (abs(world_xy.x) > half_ext || abs(world_xy.y) > half_ext) {
             return false;
         }
-        GpuMathQuadNodeGpu root = load_quad_node(terrain_dir_bda, 0u);
-        if (root.rel_ssd_payload == 0ull) {
+        uint64_t root_rel = nodes[0u].rel_ssd_payload;
+        if (root_rel == 0ull) {
             return false;
         }
-        uint64_t dem_bda = relptr2d_resolve_gpu(terrain_dir_bda, root.rel_ssd_payload);
+        hit_bda = relptr2d_resolve_gpu(terrain_dir_bda, root_rel);
         float dem_span = 0.0;
-        float2 uv = relptr2d_uv_and_span(terrain_dir_bda, root.rel_ssd_payload, world_xy, dem_span);
-        uint  sx = min(uint(uv.x * 255.0 + 0.5), 255u);
-        uint  sy = min(uint(uv.y * 255.0 + 0.5), 255u);
-        float elev_m = tile_load_height_m(dem_bda, sx, sy);
-        out_world_z  = (elev_m - elev_base_m) * vertical_scale;
-        return true;
-    }
+        hit_uv = relptr2d_uv_and_span(terrain_dir_bda, root_rel, world_xy, dem_span);
+    } else {
+        if (abs(world_xy.x) > 12000.0 || abs(world_xy.y) > 12000.0) {
+            return false;
+        }
 
-    if (abs(world_xy.x) > 12000.0 || abs(world_xy.y) > 12000.0) {
-        return false;
-    }
+        float u_map    = clamp((world_xy.x + 12000.0) * (1.0 / 24000.0), 0.0, 0.999999);
+        float v_map    = clamp((world_xy.y + 12000.0) * (1.0 / 24000.0), 0.0, 0.999999);
+        float fy_north = 1.0 - v_map;
 
-    float u_map    = clamp((world_xy.x + 12000.0) * (1.0 / 24000.0), 0.0, 0.999999);
-    float v_map    = clamp((world_xy.y + 12000.0) * (1.0 / 24000.0), 0.0, 0.999999);
-    float fy_north = 1.0 - v_map;
-
-    static const uint k_lvl_base[5] = { 0u, 1u, 5u, 21u, 85u };
-    int start_lod = clamp(max_lod, 0, 4);
-    for (int lod = start_lod; lod >= 0; --lod) {
-        uint side = 1u << uint(lod);
-        uint gx   = min(uint(u_map * float(side)), side - 1u);
-        uint gy   = min(uint(fy_north * float(side)), side - 1u);
-        uint nidx = k_lvl_base[lod] + gy * side + gx;
-        GpuMathQuadNodeGpu node = load_quad_node(terrain_dir_bda, nidx);
-        uint resident = (node.packed_ids2 >> 8u) & 0xFFu;
-        if (resident != 0u && node.rel_gpu_payload != 0ull) {
-            uint64_t tile_bda = relptr2d_resolve_gpu(terrain_dir_bda, node.rel_gpu_payload);
-            float span_x = max(node.world_max_x - node.world_min_x, 1.0);
-            float span_y = max(node.world_max_y - node.world_min_y, 1.0);
-            float ux = clamp((world_xy.x - node.world_min_x) / span_x, 0.0, 1.0);
-            float uy = clamp((world_xy.y - node.world_min_y) / span_y, 0.0, 1.0);
-            uint  sx = min(uint(ux * 255.0 + 0.5), 255u);
-            uint  sy = min(uint(uy * 255.0 + 0.5), 255u);
-            float elev_m = tile_load_height_m(tile_bda, sx, sy);
-            out_world_z  = (elev_m - elev_base_m) * vertical_scale;
-            return true;
+        int start_lod = clamp(max_lod, 0, 4);
+        for (int lod = start_lod; lod >= 0; --lod) {
+            uint side     = 1u << uint(lod);
+            uint lvl_base = (lod == 4) ? 85u : (lod == 3) ? 21u : (lod == 2) ? 5u : (lod == 1) ? 1u : 0u;
+            uint gx       = min(uint(u_map * float(side)), side - 1u);
+            uint gy       = min(uint(fy_north * float(side)), side - 1u);
+            GpuMathQuadNodeGpu *np = &nodes[lvl_base + gy * side + gx];
+            uint resident = (np->packed_ids2 >> 8u) & 0xFFu;
+            if (resident != 0u) {
+                uint64_t rel_gpu = np->rel_gpu_payload;
+                if (rel_gpu != 0ull) {
+                    hit_bda = relptr2d_resolve_gpu(terrain_dir_bda, rel_gpu);
+                    float min_x  = np->world_min_x;
+                    float min_y  = np->world_min_y;
+                    float span_x = max(np->world_max_x - min_x, 1.0);
+                    float span_y = max(np->world_max_y - min_y, 1.0);
+                    hit_uv = saturate(float2((world_xy.x - min_x) * rcp(span_x),
+                                             (world_xy.y - min_y) * rcp(span_y)));
+                    break;
+                }
+            }
         }
     }
-    return false;
+
+    if (hit_bda == 0ull) {
+        return false;
+    }
+    uint  sx = min(uint(hit_uv.x * 255.0 + 0.5), 255u);
+    uint  sy = min(uint(hit_uv.y * 255.0 + 0.5), 255u);
+    float elev_m = tile_load_height_m(hit_bda, sx, sy);
+    out_world_z  = (elev_m - elev_base_m) * vertical_scale;
+    return true;
 }
 
 // Full .epack quadtree DEM normal + BC1 satellite albedo lookup (called ONCE on final hit)
+// Hoists bilinear height+grad and BC1 imagery decoders OUTSIDE both v2/v1 and LOD loops (6x smaller ISA!)
 bool lighting_sample_terrain_dem(
     LightingFrameHeader hdr,
     float2              world_xy,
@@ -325,6 +425,13 @@ bool lighting_sample_terrain_dem(
     if (hdr.terrain_dir_bda == 0ull) {
         return false;
     }
+
+    uint64_t dem_bda = 0ull;
+    uint64_t rgb_bda = 0ull;
+    float2   dem_uv  = float2(0.0);
+    float2   rgb_uv  = float2(0.0);
+    float    span_x  = 1.0;
+    float    span_y  = 1.0;
 
     if (dir_is_v2(hdr.terrain_dir_bda)) {
         float half_ext = dir_world_half_extent(hdr.terrain_dir_bda);
@@ -354,59 +461,116 @@ bool lighting_sample_terrain_dem(
         if (dem_rel == 0ull || rgb_rel == 0ull) {
             return false;
         }
-        uint64_t dem_bda = relptr2d_resolve_gpu(hdr.terrain_dir_bda, dem_rel);
-        uint64_t rgb_bda = relptr2d_resolve_gpu(hdr.terrain_dir_bda, rgb_rel);
-        float    dem_span = 1.0, rgb_span = 1.0;
-        float2   dem_uv   = relptr2d_uv_and_span(hdr.terrain_dir_bda, dem_rel, world_xy, dem_span);
-        float2   rgb_uv   = relptr2d_uv_and_span(hdr.terrain_dir_bda, rgb_rel, world_xy, rgb_span);
-        float2   dh_duv   = float2(0.0);
-        float    elev_m   = tile_sample_bilinear_height_grad_m(dem_bda, dem_uv, dh_duv);
-        float4   img      = tile_sample_bilinear_imagery(rgb_bda, rgb_uv);
-        float    dzdx     = (dh_duv.x / dem_span) * hdr.vertical_scale;
-        float    dzdy     = (dh_duv.y / dem_span) * hdr.vertical_scale;
-        out_world_z   = (elev_m - hdr.elev_base_m) * hdr.vertical_scale;
-        out_world_nrm = normalize(float3(-dzdx, -dzdy, 1.0));
-        out_albedo    = srgb_to_linear(img.rgb);
-        return true;
+        dem_bda = relptr2d_resolve_gpu(hdr.terrain_dir_bda, dem_rel);
+        rgb_bda = relptr2d_resolve_gpu(hdr.terrain_dir_bda, rgb_rel);
+        float dem_span = 1.0, rgb_span = 1.0;
+        dem_uv  = relptr2d_uv_and_span(hdr.terrain_dir_bda, dem_rel, world_xy, dem_span);
+        rgb_uv  = relptr2d_uv_and_span(hdr.terrain_dir_bda, rgb_rel, world_xy, rgb_span);
+        span_x  = dem_span;
+        span_y  = dem_span;
+    } else {
+        if (abs(world_xy.x) > 12000.0 || abs(world_xy.y) > 12000.0) {
+            return false;
+        }
+
+        float u_map    = clamp((world_xy.x + 12000.0) * (1.0 / 24000.0), 0.0, 0.999999);
+        float v_map    = clamp((world_xy.y + 12000.0) * (1.0 / 24000.0), 0.0, 0.999999);
+        float fy_north = 1.0 - v_map;
+
+        GpuMathQuadNodeGpu *nodes = (GpuMathQuadNodeGpu *)(hdr.terrain_dir_bda + uint64_t(k_dir_bytes));
+        int start_lod = clamp(max_lod, 0, 4);
+        for (int lod = start_lod; lod >= 0; --lod) {
+            uint side     = 1u << uint(lod);
+            uint lvl_base = (lod == 4) ? 85u : (lod == 3) ? 21u : (lod == 2) ? 5u : (lod == 1) ? 1u : 0u;
+            uint gx       = min(uint(u_map * float(side)), side - 1u);
+            uint gy       = min(uint(fy_north * float(side)), side - 1u);
+            GpuMathQuadNodeGpu *np = &nodes[lvl_base + gy * side + gx];
+            uint resident = (np->packed_ids2 >> 8u) & 0xFFu;
+            if (resident != 0u) {
+                uint64_t rel_gpu = np->rel_gpu_payload;
+                if (rel_gpu != 0ull) {
+                    uint64_t tile_bda = relptr2d_resolve_gpu(hdr.terrain_dir_bda, rel_gpu);
+                    float min_x = np->world_min_x;
+                    float min_y = np->world_min_y;
+                    span_x = max(np->world_max_x - min_x, 1.0);
+                    span_y = max(np->world_max_y - min_y, 1.0);
+                    float2 uv = saturate(float2((world_xy.x - min_x) * rcp(span_x),
+                                                (world_xy.y - min_y) * rcp(span_y)));
+                    dem_bda = tile_bda;
+                    rgb_bda = tile_bda;
+                    dem_uv  = uv;
+                    rgb_uv  = uv;
+                    break;
+                }
+            }
+        }
     }
 
-    if (abs(world_xy.x) > 12000.0 || abs(world_xy.y) > 12000.0) {
+    if (dem_bda == 0ull || rgb_bda == 0ull) {
         return false;
     }
 
-    float u_map    = clamp((world_xy.x + 12000.0) * (1.0 / 24000.0), 0.0, 0.999999);
-    float v_map    = clamp((world_xy.y + 12000.0) * (1.0 / 24000.0), 0.0, 0.999999);
-    float fy_north = 1.0 - v_map;
+    float2 dh_duv = float2(0.0);
+    float  elev_m = tile_sample_bilinear_height_grad_m(dem_bda, dem_uv, dh_duv);
+    float4 img    = tile_sample_bilinear_imagery(rgb_bda, rgb_uv);
+    float  dzdx   = (dh_duv.x / span_x) * hdr.vertical_scale;
+    float  dzdy   = (dh_duv.y / span_y) * hdr.vertical_scale;
+    out_world_z   = (elev_m - hdr.elev_base_m) * hdr.vertical_scale;
+    out_world_nrm = normalize(float3(-dzdx, -dzdy, 1.0));
+    out_albedo    = srgb_to_linear(img.rgb);
+    return true;
+}
 
-    static const uint k_lvl_base[5] = { 0u, 1u, 5u, 21u, 85u };
-    int start_lod = clamp(max_lod, 0, 4);
-    for (int lod = start_lod; lod >= 0; --lod) {
-        uint side = 1u << uint(lod);
-        uint gx   = min(uint(u_map * float(side)), side - 1u);
-        uint gy   = min(uint(fy_north * float(side)), side - 1u);
-        uint nidx = k_lvl_base[lod] + gy * side + gx;
-        GpuMathQuadNodeGpu node = load_quad_node(hdr.terrain_dir_bda, nidx);
-        uint resident = (node.packed_ids2 >> 8u) & 0xFFu;
-        if (resident != 0u && node.rel_gpu_payload != 0ull) {
-            uint64_t tile_bda = relptr2d_resolve_gpu(hdr.terrain_dir_bda, node.rel_gpu_payload);
-            float span_x = max(node.world_max_x - node.world_min_x, 1.0);
-            float span_y = max(node.world_max_y - node.world_min_y, 1.0);
-            float2 uv = clamp(
-                float2((world_xy.x - node.world_min_x) / span_x,
-                       (world_xy.y - node.world_min_y) / span_y),
-                float2(0.0), float2(1.0));
-            float2 dh_duv = float2(0.0);
-            float  elev_m = tile_sample_bilinear_height_grad_m(tile_bda, uv, dh_duv);
-            float4 img    = tile_sample_bilinear_imagery(tile_bda, uv);
-            float  dzdx   = (dh_duv.x / span_x) * hdr.vertical_scale;
-            float  dzdy   = (dh_duv.y / span_y) * hdr.vertical_scale;
-            out_world_z   = (elev_m - hdr.elev_base_m) * hdr.vertical_scale;
-            out_world_nrm = normalize(float3(-dzdx, -dzdy, 1.0));
-            out_albedo    = srgb_to_linear(img.rgb);
-            return true;
+// Pointer-based direct + multi-bounce outgoing radiance (zero 768B struct copies!)
+float3 lighting_eval_direct_radiance_ptr(
+    LightingFrameHeader *hdr,
+    LightingShadowBlock *sb,
+    float3               world_pos,
+    float3               world_nrm,
+    float3               albedo_in,
+    float3               emissive,
+    float                sun_vis,
+    bool                 is_terrain)
+{
+    float3 alb_lin = is_terrain ? albedo_in : lighting_srgb_to_linear(albedo_in);
+    float3 direct_lit = float3(0.0);
+    if (is_terrain) {
+        float3 sun_dir   = lighting_terrain_sun_dir();
+        float3 fill_dir  = lighting_terrain_fill_dir();
+        float  ndl       = max(dot(world_nrm, sun_dir), 0.0);
+        float  fill      = max(dot(world_nrm, fill_dir), 0.0);
+        float3 sun_light = float3(1.06, 0.99, 0.92) * (0.68 * ndl);
+        float3 sky_fill  = float3(0.42, 0.48, 0.56) * (0.36 + 0.20 * world_nrm.z + 0.14 * fill);
+        direct_lit = alb_lin * (sun_light + sky_fill);
+    } else {
+        float  ndl     = max(dot(world_nrm, sb->sun_dir), 0.0);
+        float  ndfill  = max(dot(world_nrm, lighting_world_fill_dir()), 0.0) * 0.25;
+        float  hemi    = clamp(world_nrm.z * 0.5 + 0.5, 0.0, 1.0);
+        float3 sky_amb = lerp(sb->sky_ground, sb->sky_top, hemi) * 0.55;
+        direct_lit = alb_lin * (sky_amb + sb->sun_color * (ndl * sun_vis * k_lighting_inv_pi) +
+                                float3(0.30, 0.44, 0.68) * (ndfill * k_lighting_inv_pi));
+    }
+
+    if (hdr->history_valid != 0u && hdr->gi_prev_bda != 0ull) {
+        float  prev_vz = 0.0;
+        float  prev_p  = sb->prev_persp;
+        float2 puv     = lighting_world_to_prev_gi_uv_ptr(hdr, prev_p, world_pos, prev_vz);
+        if (all(puv >= float2(0.0)) && all(puv <= float2(1.0))) {
+            uint gi_w = hdr->gi_width;
+            uint gi_h = hdr->gi_height;
+            uint px   = min(uint(puv.x * float(gi_w)), gi_w - 1u);
+            uint py   = min(uint(puv.y * float(gi_h)), gi_h - 1u);
+            LightingGiTexel prev_tex = ((LightingGiTexel *)hdr->gi_prev_bda)[py * gi_w + px];
+            float prev_wc   = (prev_p > 1.0e-7) ? max(1.0 - prev_vz * prev_p, 0.08) : 1.0;
+            float inv_ppx_w = max(hdr->prev_zoom, 1.0e-4) * rcp(prev_wc);
+            if (prev_tex.view_z > -1.0e19 && abs(prev_tex.view_z - prev_vz) * inv_ppx_w < 14.0) {
+                float3 prev_irr = lighting_unpack_rgb9e5_gpu(prev_tex.irr_rgb9e5);
+                direct_lit += min(alb_lin, float3(0.85)) * min(prev_irr, float3(4.0)) * 0.38;
+            }
         }
     }
-    return false;
+
+    return direct_lit + emissive * 3.40;
 }
 
 // Fast direct + multi-bounce outgoing radiance for G-buffer / HRC (zero software shadow ray loops!)

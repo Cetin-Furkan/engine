@@ -1,4 +1,5 @@
 // Slang 2026 Indirect Hardware MSAA & Translucent Meshlet Vertex Shader
+// Pointer-based BDA reads eliminate 224B struct copies & VS register spills!
 
 #include "scene_common.slang"
 
@@ -50,19 +51,43 @@ MeshletVSOut main(uint vert_id : SV_VulkanVertexID, uint vulkan_inst_id : SV_Vul
     uint inst_id    = pair >> 16u;
     uint meshlet_id = pair & 0xFFFFu;
     uint prim_id    = vert_id / 3u;
-    uint corner     = vert_id % 3u;
+    uint corner     = vert_id - prim_id * 3u;
 
-    SceneMeshlet ml = ((SceneMeshlet *)pc.meshlets_bda)[meshlet_id];
-    if (prim_id >= uint(ml.tri_count)) {
+    SceneMeshlet *ml = &((SceneMeshlet *)pc.meshlets_bda)[meshlet_id];
+    if (prim_id >= uint(ml->tri_count)) {
         return out;
     }
 
-    uint packed_tri = ((uint *)pc.triangles_bda)[ml.tri_offset + prim_id];
-    uint local_v    = (packed_tri >> (corner * 8u)) & 0xFFu;
-    ScenePackedVertex pv   = ((ScenePackedVertex *)pc.vertices_bda)[ml.vert_offset + local_v];
-    SceneInstance     inst = ((SceneInstance *)(pc.cull_slot_bda + k_slot_off_instances))[inst_id];
+    SceneInstance *inst = &((SceneInstance *)(pc.cull_slot_bda + k_slot_off_instances))[inst_id];
+    uint iflags = inst->flags;
 
-    SceneVertXform xf = scene_transform_vertex_pbr(pv, ml, inst, pc.cull_slot_bda, pc.view, pc.width, pc.height);
+    // Opaque pass filters (mirrors scene_visbuf.vert):
+    //   draw_flags bit 1 = solid single-sided + flipped winding fixed in VS (hardware BACK cull, 0 discard!)
+    //   draw_flags bit 2 = solid two-sided (hardware NONE cull, 0 discard!)
+    //   draw_flags bit 3 = alpha-mask cutouts only (alpha-discard pipeline)
+    if ((pc.draw_flags & 2u) != 0u) {
+        if ((iflags & (k_scene_flag_alpha_mask | k_scene_flag_two_sided)) != 0u) {
+            return out;
+        }
+        if ((iflags & k_scene_flag_flip_winding) != 0u && corner != 0u) {
+            corner = 3u - corner;
+        }
+    } else if ((pc.draw_flags & 4u) != 0u) {
+        if ((iflags & k_scene_flag_alpha_mask) != 0u ||
+            (iflags & k_scene_flag_two_sided) == 0u) {
+            return out;
+        }
+    } else if ((pc.draw_flags & 8u) != 0u) {
+        if ((iflags & k_scene_flag_alpha_mask) == 0u) {
+            return out;
+        }
+    }
+
+    uint packed_tri       = ((uint *)pc.triangles_bda)[ml->tri_offset + prim_id];
+    uint local_v          = (packed_tri >> (corner * 8u)) & 0xFFu;
+    ScenePackedVertex *pv = &((ScenePackedVertex *)pc.vertices_bda)[ml->vert_offset + local_v];
+
+    SceneVertXform xf = scene_transform_vertex_pbr_ptr(pv, ml, inst, pc.cull_slot_bda, pc.view, pc.width, pc.height);
     out.sv_pos       = xf.clip;
     out.v_nrm        = xf.view_nrm;
     out.v_tan        = float4(xf.view_tan, xf.has_tan ? xf.bitan_sign : 0.0);
@@ -71,8 +96,8 @@ MeshletVSOut main(uint vert_id : SV_VulkanVertexID, uint vulkan_inst_id : SV_Vul
     out.v_emit       = xf.emit;
     out.v_view_pos   = xf.view_pos;
     out.v_roughness  = xf.roughness;
-    out.v_pbr_mat_id = inst.pbr_mat_id;
-    out.v_inst_flags = inst.flags;
+    out.v_pbr_mat_id = inst->pbr_mat_id;
+    out.v_inst_flags = iflags;
     out.v_cluster_id = (inst_id << 11u) ^ (meshlet_id + 1u);
     return out;
 }

@@ -370,7 +370,10 @@ int world_builder_commit(const WorldBuilder *wb) {
         solid_kind_reset();
         mesh_kind_reset();
         terrain_kind_reset();
+        model_kind_reset();
+        showcase_kind_reset();
         light_kind_reset();
+        world_scene_assets_reset();
         spin_clear();
         return -1;
     }

@@ -1,6 +1,9 @@
 #include "ring/internal.h"
+#include "gold/gold_cpu.h"
 #include <stdio.h>
 #include <string.h>
+
+static_assert(sizeof(struct io_uring_sqe) == 64u, "io_uring_sqe must be 64 bytes");
 
 struct io_uring_sqe *ring_sqe(RingContext *r) {
     uint32_t head = __atomic_load_n(r->sq_khead, __ATOMIC_ACQUIRE);
@@ -9,7 +12,7 @@ struct io_uring_sqe *ring_sqe(RingContext *r) {
         return nullptr;
     }
     struct io_uring_sqe *sqe = &r->sqes[next & r->sq_mask];
-    memset(sqe, 0, sizeof(*sqe));
+    gold_zero64(sqe);
     r->sq_pending++;
     return sqe;
 }

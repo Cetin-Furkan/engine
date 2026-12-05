@@ -84,12 +84,16 @@ void ring_pbuf_finish(RingContext *r, uint16_t bid, uint32_t cqe_flags, int32_t 
     if (r == nullptr || bid >= ENG_PBUF_ENTRIES || r->pbuf == nullptr) {
         return;
     }
-    if (r->pbuf_inc_on && (cqe_flags & IORING_CQE_F_BUF_MORE) != 0 && cqe_res > 0) {
-        uint32_t next_off = r->pbuf_bid_off[bid] + (uint32_t)cqe_res;
-        if (next_off <= ENG_PBUF_LEN) {
-            r->pbuf_bid_off[bid] = next_off;
-            return;
+    // Linux 6.12+/7.x incremental pbuf invariant: whenever IORING_CQE_F_BUF_MORE
+    // is set, the kernel still owns this bid (even on cqe_res <= 0). Never recycle it.
+    if (r->pbuf_inc_on && (cqe_flags & IORING_CQE_F_BUF_MORE) != 0) {
+        if (cqe_res > 0) {
+            const uint32_t next_off = r->pbuf_bid_off[bid] + (uint32_t)cqe_res;
+            if (next_off <= ENG_PBUF_LEN) {
+                r->pbuf_bid_off[bid] = next_off;
+            }
         }
+        return;
     }
     ring_pbuf_recycle(r, bid);
 }

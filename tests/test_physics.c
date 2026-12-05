@@ -250,7 +250,70 @@ int main(void) {
         return 1;
     }
 
-    printf("test_physics: ok (AVBD 3x3 LDL^T 1e18 + 1000:1 mass stack + %u-color CSR graph [%u verts, %u cons] + Rockafellar-Wets contact + 2D soft patch + 3D heterogeneous bone/muscle/flesh [%.2f vs %.2f])\n",
+    // 6. v0.4.0 Realism checks: Coulomb stick-slip friction, velocity restitution, & zero-length spring safety
+    AvbdVertex fric_v = { .pos = {0.0f, 0.0f, 0.50f}, .vel = {4.0f, 0.0f, -1.0f}, .inv_mass = 1.0f };
+    AvbdConstraint fric_c = {
+        .kind             = AVBD_CON_CONTACT_PLANE,
+        .vert_a           = 0u,
+        .vert_b           = UINT32_MAX,
+        .hash_key         = 9001u,
+        .normal_or_target = {0.0f, 0.0f, 1.0f},
+        .rest_or_offset   = 0.5f,
+        .stiffness_min    = 2.0e4f,
+        .stiffness_max    = 1.0e8f,
+        .penalty_k        = 2.0e4f,
+        .beta_ramp        = 4.0f,
+        .compliance_pad   = 0.65f, // Coulomb mu = 0.65
+    };
+    for (uint32_t s = 0u; s < 30u; ++s) {
+        (void)avbd_solve_step(&fric_v, 1u, &fric_c, 1u, 1.0f / 60.0f, grav_down, 6u);
+    }
+    if (!isfinite(fric_v.vel[0]) || fabsf(fric_v.vel[0]) >= 3.2f) {
+        fprintf(stderr, "FAIL: Coulomb friction did not decelerate sliding body (vx=%.3f)\n", (double)fric_v.vel[0]);
+        return 1;
+    }
+
+    AvbdVertex bounce_v = {
+        .pos = {0.0f, 0.0f, 0.52f}, .vel = {0.0f, 0.0f, -6.0f},
+        .inv_mass = 1.0f, .restitution = 0.75f,
+    };
+    AvbdConstraint bounce_c = {
+        .kind             = AVBD_CON_CONTACT_PLANE,
+        .vert_a           = 0u,
+        .vert_b           = UINT32_MAX,
+        .hash_key         = 9002u,
+        .normal_or_target = {0.0f, 0.0f, 1.0f},
+        .rest_or_offset   = 0.5f,
+        .stiffness_min    = 5.0e4f,
+        .stiffness_max    = 1.0e8f,
+        .penalty_k        = 5.0e4f,
+        .beta_ramp        = 4.0f,
+    };
+    (void)avbd_solve_step(&bounce_v, 1u, &bounce_c, 1u, 1.0f / 60.0f, grav_down, 6u);
+    if (!isfinite(bounce_v.vel[2]) || bounce_v.vel[2] < 3.0f) {
+        fprintf(stderr, "FAIL: velocity-level restitution failed to bounce (vz=%.3f)\n", (double)bounce_v.vel[2]);
+        return 1;
+    }
+
+    AvbdVertex z_v[2] = {
+        { .pos = {0.0f, 0.0f, 0.0f}, .inv_mass = 1.0f },
+        { .pos = {0.0f, 0.0f, 0.0f}, .inv_mass = 1.0f },
+    };
+    AvbdConstraint z_c = {
+        .kind = AVBD_CON_SPRING_3D, .vert_a = 0u, .vert_b = 1u,
+        .rest_or_offset = 1.0f, .stiffness_min = 1000.0f, .stiffness_max = 1.0e6f,
+        .penalty_k = 1000.0f, .beta_ramp = 4.0f,
+    };
+    (void)avbd_solve_step(z_v, 2u, &z_c, 1u, 1.0f / 60.0f, grav_zero, 6u);
+    float z_sep = sqrtf((z_v[1].pos[0] - z_v[0].pos[0]) * (z_v[1].pos[0] - z_v[0].pos[0]) +
+                        (z_v[1].pos[1] - z_v[0].pos[1]) * (z_v[1].pos[1] - z_v[0].pos[1]) +
+                        (z_v[1].pos[2] - z_v[0].pos[2]) * (z_v[1].pos[2] - z_v[0].pos[2]));
+    if (!isfinite(z_sep) || z_sep < 0.85f) {
+        fprintf(stderr, "FAIL: zero-length collapsed spring did not separate cleanly (sep=%.3f)\n", (double)z_sep);
+        return 1;
+    }
+
+    printf("test_physics: ok (AVBD 3x3 LDL^T 1e18 + 1000:1 mass stack + %u-color CSR graph [%u verts, %u cons] + Rockafellar-Wets contact + Coulomb friction + restitution + zero-len spring + 2D soft patch + 3D heterogeneous [%.2f vs %.2f])\n",
            num_colors, (uint32_t)k_vcap, con_n, (double)peak_muscle, (double)peak_flesh);
     return 0;
 }

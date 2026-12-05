@@ -1598,9 +1598,13 @@ bool backend_overlay_commit_upload(void) {
                                                         ov.blend_weight);
         if (n_tex > 0u) {
             backend_epack_encode_tile(scratch, &g_backend.gpu_tiles[s]);
-            g_backend.slot_dirty[s]     = 1u;
-            g_backend.dirty_slots_mask |= (1ull << (s & 63u));
-            g_backend.dirty_slot_count++;
+            if (g_backend.slot_dirty[s] == 0u) {
+                g_backend.slot_dirty[s] = 1u;
+                if (s < 64u) {
+                    g_backend.dirty_slots_mask |= (1ull << s);
+                }
+                g_backend.dirty_slot_count++;
+            }
             gpu_slots_baked++;
             texels_baked += n_tex;
             if (g_backend.fused_cache[node_idx] == nullptr) {

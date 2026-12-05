@@ -20,10 +20,10 @@ enum : uint32_t {
     K_AVBD_MAGIC         = 0x44425641u, // "AVBD"
     K_AVBD_MAX_VERTS     = 256u,
     K_AVBD_MAX_CONS      = 512u,
-    K_AVBD_MAX_CSR_EDGES = 1024u,
+    K_AVBD_MAX_CSR_EDGES = 2048u,
     K_AVBD_MAX_COLORS    = 16u,
-    K_AVBD_WARM_CACHE    = 512u,
-    K_AVBD_SLICE_BYTES   = 65536u,      // 64 KiB per frame ring slot (256 KiB total)
+    K_AVBD_WARM_CACHE    = 1024u,       // Power-of-two O(1) open-addressing warm-start hash table
+    K_AVBD_SLICE_BYTES   = 131072u,     // 128 KiB per frame ring slot (512 KiB total, multi-island safe)
 };
 
 enum : uint32_t {

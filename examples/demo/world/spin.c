@@ -72,6 +72,10 @@ bool spin_advance(Spin *s, uint32_t time_ms, bool log_start) {
     if (dt < k_turn_period_ms) {
         milli += (int32_t)(k_milli_per_ms * dt);
     }
+    milli %= k_turn_milli;
+    if (milli < 0) {
+        milli += k_turn_milli;
+    }
     s->live_milli = milli;
     if (milli == s->shown_milli) {
         if (dt >= k_turn_period_ms) {
@@ -101,6 +105,7 @@ bool spin_toggle(Spin *s) {
     if (s->infinite) {
         s->infinite = false;
         s->spinning = false;
+        s->rest_milli = s->live_milli;
         return false;
     }
     s->infinite = true;

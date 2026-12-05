@@ -249,6 +249,9 @@ uint32_t lapse_font_push_wrapped(const LapseFont *f,
                   scale, align, rgba, 0.0f, 0.0f, 0.0f);
         lines++;
         p = last_good;
+        while (*p == ' ') {
+            ++p;
+        }
         if (*p == '\n') {
             ++p;
         }

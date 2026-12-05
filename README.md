@@ -1,14 +1,21 @@
-# Engine (`v0.3.0`)
+# Engine (`v0.4.0`)
 
-**Pure ISO C23 (`-std=c23`) · Linux 7.1+ `io_uring` · Raw Wayland Wire · DRM Timeline Explicit Sync · Vulkan 1.4 BDA + Push Descriptors + Lazy Bindless PBR · Slang 2026 (SPIR-V 1.6)**
+**Pure ISO C23 (`-std=c23`) · Linux 7.3+/7.4 Raw `io_uring` · Raw Wayland Wire · DRM Timeline Explicit Sync · Vulkan 1.4 BDA + Push Descriptors + Lazy Bindless PBR · Slang 2026 (SPIR-V 1.6) · Hardware-Aware Gold Functions (`generic` & `iris_xe`)**
 
-`Engine` is a 3D, 2D, and geospatial simulation/graphics platform written from scratch in strict ISO C23 and Slang 2026. A clean `make release` builds two standalone executables from the same `src/` platform core:
-- **`build/release/bin/engine` (`4.85 MiB` / `5,081,776 B`)**: Full 10-world + glTF 2.0 / Blender `.blend` Rigged PBR Studio showcase (`examples/demo/`), with all **`56` SPIR-V 1.6 shader modules** in `build/release/gen/` and the SDF font `#embed`ded directly inside the executable.
-- **`build/release/bin/minimal` (`0.42 MiB` / `442,560 B`)**: Pure-seam standalone application (`examples/minimal/`, `2` `#embed`ded SPIR-V 1.6 modules) supplying **only** the 7 `[REQUIRED]` hooks in [`include/engine/app.h`](include/engine/app.h), advancing on the issued `8 ms` simulation cursor, drawing a single transient BDA vertex buffer, handling `click` + `key`, settling into `Loop idle`, and containing zero demo, terrain, scene, physics, lighting, graph, post, ecs, gizmo, texture, gltf, gpu, engine-3d, FreeType, or image-codec symbols.
+`Engine` is a 3D, 2D, physics, networking, and geospatial simulation/graphics platform written from scratch in strict ISO C23 and Slang 2026. A clean `make release` builds the two core showcase executables from the same `src/` + `hw/` platform core (and `make all-targets` / `make all-targets-iris-xe` builds all **13** standalone apps & tools):
+- **`build/release/bin/engine` (`4.94 MiB` / `5,176,536 B`)**: Full 10-world + 5 `.world` Showcase Suite + glTF 2.0 / Blender `.blend` Rigged PBR Studio (`examples/demo/`), with all **`56` SPIR-V 1.6 shader modules** in `build/release/gen/` and the SDF font `#embed`ded directly inside the executable.
+- **`build/release/bin/minimal` (`0.44 MiB` / `459,112 B`)**: Pure-seam standalone application (`examples/minimal/`, `2` `#embed`ded SPIR-V 1.6 modules) supplying **only** the 7 `[REQUIRED]` hooks in [`include/engine/app.h`](include/engine/app.h), advancing on the issued `8 ms` simulation cursor, drawing a single transient BDA vertex buffer, handling `click` + `key`, settling into `Loop idle`, and containing zero demo, terrain, scene, physics, lighting, graph, post, ecs, gizmo, texture, gltf, gpu, engine-3d, FreeType, or image-codec symbols.
+- **Standalone Showcase Apps & Simulators (`make all-targets` / `make all-targets-iris-xe`)**:
+  - **`bin/cinema_sanctuary`**: **Tier 3 Cinema — Submerged Tiled Stairwell Sanctuary** (`examples/cinema_sanctuary/`) running in `~15.8 ms` (`~63 FPS`) on Intel Iris Xe with **48-step shadow-mapped raymarched volumetric god-rays**, **physical underwater Snell's-window Gerstner water ceiling**, **12,300 3D instanced grass blades & 6-species backlit wildflowers**, **28-tap Vogel optical Bokeh Depth-of-Field**, **900 illuminated floating motes**, **5-mip Karis bloom**, and **AgX Punchy filmic grading**.
+  - **`bin/game`**: **Cinematic Golden-Hour Sunlit Temple Courtyard** third-person action showcase (Tier 3 Cinema PBR, wet rainwater flagstone SSR, bronze tripod braziers + dynamic firelight, GPU billboard particle VFX + translucent sword ribbon, exponential height fog & Mie scattering, dynamic over-the-shoulder trauma camera).
+  - **`bin/fluid_flip`**: **100% GPU 3D Position-Based Fluid (PBF) Dam-Break & Wave-Tank Simulator** (`examples/fluid_flip/`) running `24,576` particles in `~6.8 ms/frame` on Intel Iris Xe using Gold 3-pass Wave16 hierarchical prefix sums (`shaders/gold/gold_prefix_sum.comp.slang`) and `libgold_app.a`.
+  - **`bin/gi_studio`**: **Interactive Cinema GI, SSR & Material Laboratory** (`examples/gi_studio/`) built purely on `Engine3DRuntime` + `libengine.a` + `libgold_app.a` (21-object Cornell-adjacent studio, real-time PBR metallic/roughness & anisotropy/clearcoat sweeps, live GI/SSR/Tier/Sky toggles, `~24.4 ms` Tier 3 Cinema on Iris Xe).
+  - **`bin/lapse`**: **Mars 418: The Quiet Earth** (`examples/lapse/`), a pure-Vulkan 2D narrative card game with zero-wakeup `Loop idle` quiescence.
+  - **`bin/concrete`, `bin/concrete_rve`, `bin/granbox`, `bin/aggregates`, `bin/sand`, `bin/sim_server`**: 100% GPU peridynamics/granular physics simulators plus a pure Linux 7.4 `io_uring` multi-client Controller/Spectator + Authenticated Admin Control Plane remote compute server (`examples/sim_net/`).
 
 It uses **no windowing libraries** (`SDL`, `GLFW`), **no protocol wrappers** (`libwayland-client`), **no ring wrappers** (`liburing`), **no Vulkan WSI swapchain** (`VK_KHR_swapchain`), and **zero `VkDescriptorPool` / `VkDescriptorSet` allocations in the platform core, `bin/minimal`, or untextured worlds (`World 0`)** (an optional single persistent `UPDATE_AFTER_BIND | PARTIALLY_BOUND` bindless set is created lazily only when PBR textures are loaded). A single thread talks straight to the Linux kernel over a registered `io_uring` instance, speaks the Wayland binary wire protocol over a `16 KiB` packet ring, presents exported `DMA-BUF` images synchronized with Linux DRM `drm_syncobj` timelines (polling GPU retirement with `timeout = 0` — zero blocking waits on the frame-thread success path), addresses structured GPU buffers via raw 64-bit GPU pointers (`VK_KHR_buffer_device_address`), sets dynamic raster/depth state via Vulkan 1.4 Extended Dynamic State, and binds sampled depth/shadow/visibility views inline through `VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT` layouts (`vkCmdPushDescriptorSet2`).
 
-> **Measured Release Hardware (`v0.3.0`)**: All release figures, benchmarks, and [`doc/IDLE_VERIFICATION_LOG.txt`](doc/IDLE_VERIFICATION_LOG.txt) were measured on **Intel(R) Iris(R) Xe Graphics (`TGL GT2`, 11th Gen Intel Core i7-1165G7, Mesa 26.2.6, Vulkan 1.4.354, Linux 7.4)** running the `UMA_IGPU` profile. `DISCRETE_DIRECT` and `HYBRID_MUXLESS` remain active execution profiles in `src/` (exercised via `ENGINE_GPU_PROFILE=discrete|hybrid` overrides on this host; separate native discrete/hybrid hardware logs are not attached to this commit).
+> **Measured Release Hardware (`v0.4.0`)**: All release figures, benchmarks, and [`doc/IDLE_VERIFICATION_LOG.txt`](doc/IDLE_VERIFICATION_LOG.txt) were measured on **Intel(R) Iris(R) Xe Graphics (`TGL GT2`, 11th Gen Intel Core i7-1165G7, Mesa 26.2.6, Vulkan 1.4.354, Linux 7.4)** running the `UMA_IGPU` profile (`HW_TARGET=generic` portable baseline into `build/<mode>/`, and `HW_TARGET=iris_xe` Tiger Lake AVX-512 + Iris Xe Wave16 hardware-specialized build into `build/<mode>-iris_xe/`). `DISCRETE_DIRECT` and `HYBRID_MUXLESS` remain active execution profiles in `src/` (exercised via `ENGINE_GPU_PROFILE=discrete|hybrid` overrides on this host; separate native discrete/hybrid hardware logs are not attached to this commit).
 
 ---
 
@@ -19,9 +26,9 @@ It uses **no windowing libraries** (`SDL`, `GLFW`), **no protocol wrappers** (`l
 | **[`doc/PLATFORM_AND_RENDER_INTERNALS.md`](doc/PLATFORM_AND_RENDER_INTERNALS.md)** | Low-level walkthrough of `src/`: `io_uring` arena flags & `EngineRelay`, `16 KiB` Wayland wire packet ring, WSI-free `DMA-BUF` + DRM syncobj swapchain, `timeout = 0` timeline polling, 4-slice transient BDA ring, `#embed`ded Slang 2026 pipelines, and the `--print-gc-sections` dead-code gate. |
 | **[`doc/WORKFLOW_CONTROLS_AND_EXTENSIBILITY.md`](doc/WORKFLOW_CONTROLS_AND_EXTENSIBILITY.md)** | `EngineApp` (`include/engine/app.h`: 7 `[REQUIRED]` + 24 `[OPTIONAL]` hooks), `examples/minimal/` vs `examples/demo/`, keyboard/mouse routing, capability masking (`PolicyMask` & sealing), `F1`–`F10` world switching, `.world` / `sheet.world` / `.manifest` / `window.chrome` DSLs, and C23 `WorldBuilder`. |
 | **[`TERRAIN_BACKEND_ARCHITECTURE.md`](TERRAIN_BACKEND_ARCHITECTURE.md)** | World 8's $24\times 24\text{ km}$ Baklan & Beşparmak Dağı `.epack`/`.gmpack` streaming backend, `RelPtr2D` packed tile-relative offsets, 64-bit tile headers, 64-byte `GpuMathStreamCell` host closures, GPU `vkCmdDrawIndirectCount` culling, Brown-Conrady calibration, MVS, and WGS84 fusion. |
-| **[`doc/ARCHITECTURE_COMPARISON.md`](doc/ARCHITECTURE_COMPARISON.md)** | Concrete layer-by-layer comparison of `Engine` (`v0.3.0`) against Unreal/Unity/Godot, `SDL3`/`GLFW` + `VkSwapchainKHR` stacks, and `GDAL` + `Cesium` + offline photogrammetry pipelines—including honest trade-offs. |
-| **[`doc/V02_GPU_PROFILES_AND_2026_ALGORITHMS.md`](doc/V02_GPU_PROFILES_AND_2026_ALGORITHMS.md)** | Dual-architecture profile specification (`UMA_IGPU`, `DISCRETE_DIRECT`, `HYBRID_MUXLESS`) and implemented mathematical kernels (`.epack` v1, quantized meshlets, `SSILVB`, Split `HRC`, single-owner GPU `AVBD`, tangent-quad `2DGS`). |
-| **[`doc/IDLE_VERIFICATION_LOG.txt`](doc/IDLE_VERIFICATION_LOG.txt)** | Measured `v0.3.0` Wayland boot & `Loop idle` logs for both `build/release/bin/minimal` and `build/release/bin/engine --world=0` on Intel Iris Xe (`TGL GT2`), verifying `sim_timer=0` and zero GPU submits after `Loop idle`. |
+| **[`doc/ARCHITECTURE_COMPARISON.md`](doc/ARCHITECTURE_COMPARISON.md)** | Concrete layer-by-layer comparison of `Engine` (`v0.4.0`) against Unreal/Unity/Godot, `SDL3`/`GLFW` + `VkSwapchainKHR` stacks, and `GDAL` + `Cesium` + offline photogrammetry pipelines—including honest trade-offs. |
+| **[`doc/V02_GPU_PROFILES_AND_2026_ALGORITHMS.md`](doc/V02_GPU_PROFILES_AND_2026_ALGORITHMS.md)** | Dual-architecture profile specification (`UMA_IGPU`, `DISCRETE_DIRECT`, `HYBRID_MUXLESS`), hardware-aware `hw/{generic,iris_xe}` Gold Functions, and implemented mathematical kernels (`.epack` v1, quantized meshlets, `SSILVB`, Split `HRC`, single-owner GPU `AVBD`, tangent-quad `2DGS`). |
+| **[`doc/IDLE_VERIFICATION_LOG.txt`](doc/IDLE_VERIFICATION_LOG.txt)** | Measured `v0.4.0` Wayland boot & `Loop idle` logs for both `build/release/bin/minimal` and `build/release/bin/engine --world=0` on Intel Iris Xe (`TGL GT2`), verifying `sim_timer=0` and zero GPU submits after `Loop idle`. |
 | **[`doc/BENCHMARK_V01_VS_V02_M1.md`](doc/BENCHMARK_V01_VS_V02_M1.md)** .. **[`doc/BENCHMARK_V02_M5.md`](doc/BENCHMARK_V02_M5.md)** | Milestone-by-milestone empirical progression reports (`M1` through `M5`) measured on Intel Iris Xe (`TGL GT2`). |
 | **[`pointers.md`](pointers.md)** | Layout reference for `RelPtr2D` (packed 64-bit tile offset), `GpuMathTileHeader` (64-bit compact node header), and `GpuMathStreamCell` (64-byte host closure). |
 | **[`doc/engineers_note.md`](doc/engineers_note.md)** | Build segregation (`build/debug` vs `build/release`), semantic version tagging, and Vulkan/DRM runtime contracts. |
@@ -33,8 +40,8 @@ It uses **no windowing libraries** (`SDL`, `GLFW`), **no protocol wrappers** (`l
 1. [Why We Built Directly on Linux 7.1+ and Vulkan 1.4](#1-why-we-built-directly-on-linux-71-and-vulkan-14)
 2. [How `Engine` Compares to Other Engines & Stacks](#2-how-engine-compares-to-other-engines--stacks)
 3. [How the Platform Works (`src/` vs Hosted Programs)](#3-how-the-platform-works-src-vs-hosted-programs)
-4. [What `v0.3.0` Delivers in This Binary](#4-what-v030-delivers-in-this-binary)
-5. [Roadmap (`v0.4+` — Not in `v0.3.0`)](#5-roadmap-v04--not-in-v030)
+4. [What `v0.4.0` Delivers in This Binary](#4-what-v040-delivers-in-this-binary)
+5. [Roadmap (`v0.5+` — Not in `v0.4.0`)](#5-roadmap-v05--not-in-v040)
 6. [Quick Start: Build, Test, Run & GPU Selection](#6-quick-start-build-test-run--gpu-selection)
 7. [Selectable Worlds (`--world=0..9` & Live `F1`–`F10` Switching)](#7-selectable-worlds---world09--live-f1f10-switching)
 8. [Interactive Controls Reference](#8-interactive-controls-reference)
@@ -55,9 +62,9 @@ Conventional Linux graphics stacks pass every frame through five or six general-
 
 ## 2. How `Engine` Compares to Other Engines & Stacks
 
-| Area | Typical Engine (`UE5` / `Unity` / `Godot`) | Custom Native (`SDL3`/`GLFW` + Vulkan WSI) | **`Engine` (`v0.3.0`)** |
+| Area | Typical Engine (`UE5` / `Unity` / `Godot`) | Custom Native (`SDL3`/`GLFW` + Vulkan WSI) | **`Engine` (`v0.4.0`)** |
 | :--- | :--- | :--- | :--- |
-| **Compiled Footprint** | `80 MiB` – `500+ MiB` + external shader/pak folders | `5 MiB` – `30 MiB` + wrapper `.so`s + external `.spv`s | **`4.85 MiB` (`engine`, `56` `.spv` `#embed`ded)** · **`0.42 MiB` (`minimal`, `2` `.spv`)** |
+| **Compiled Footprint** | `80 MiB` – `500+ MiB` + external shader/pak folders | `5 MiB` – `30 MiB` + wrapper `.so`s + external `.spv`s | **`4.94 MiB` (`engine`, `56` `.spv` `#embed`ded)** · **`0.44 MiB` (`minimal`, `2` `.spv`)** |
 | **Host RAM Footprint** | `400 MiB` – `2+ GiB` even on an empty viewport | `120 MiB` – `300+ MiB` | **`26.89 MiB` RSS (`World 0`)** · **`30.04 MiB` RSS (`showcase.world` w/ Hi-Z GI + AVBD + `.hpack` streaming)** |
 | **Idle Resource Usage** | Continuous tick loop (`60–240 Hz` CPU/GPU wakeups) | Poll loop or coarse event wait | **`0.0%` CPU & `0.0%` GPU**. Cancels multishot `IORING_OP_TIMEOUT`, logs `Loop idle` (`sim_timer=0`) |
 | **OS I/O & Timers** | Thread pools + `epoll`/`poll` + mutexes/`futex` | `poll()` on socket + blocking file `read()` | **Single-issuer `io_uring`** (`NO_MMAP`, `DEFER_TASKRUN`, `REGISTERED_FD_ONLY`, `1 ns` timer slack) |
@@ -87,9 +94,19 @@ The repository is separated across [`EngineApp`](include/engine/app.h):
 
 ---
 
-## 4. What `v0.3.0` Delivers in This Binary
+## 4. What `v0.4.0` Delivers in This Binary
 
-- **Pure Empty Boot (`World 0`) & Second Hosted Program (`bin/minimal`)**: `./build/release/bin/engine` boots `World 0` at **`26.89 MiB` RSS** with zero objects and `0.00 MiB` lazy GI/post/physics/terrain/texture/gpu_exec allocations (`3` submits -> `Loop idle`), while `./build/release/bin/minimal` exercises the issued `8 ms` sim cursor, 1 transient BDA draw, `click`/`key`, and `Loop idle` in a `0.42 MiB` binary with zero demo/FreeType/terrain/physics/lighting/graph/post/ecs/gizmo/texture/gltf/gpu/engine-3d symbols.
+- **Hardware-Aware Compile Tree & Gold Functions (`hw/{generic,iris_xe}`, `include/gold/`, `src/gold/`, `src/gold_app/`, `shaders/gold/`)**:
+  - **Segregated hardware-aware builds**: `HW_TARGET=generic` (default portable x86-64 + SPIR-V 1.6 into `build/<mode>/`) and `HW_TARGET=iris_xe` (Tiger Lake AVX-512F/BW/VL/VBMI2/BMI2/F16C/MOVDIR64B/CRC32C + Intel Iris Xe TGL GT2 96-EU Wave16/32 + `VK_EXT_subgroup_size_control` full-subgroups into `build/<mode>-iris_xe/`).
+  - **Core CPU Gold Library (`include/gold/gold_cpu.h`)**: Hardware-accelerated, bit-exact parity-tested (`test_gold`) kernels promoted into core subsystems — `gold_store64_atomic` (`MOVDIR64B`), `gold_zero_nt` (non-temporal cache-line zeroing), `gold_find_u32`/`gold_find_u64` (AVX-512), `gold_crc32c` (hardware SSE4.2), `gold_fnv1a64`, `gold_morton2d_encode32/decode32` & `gold_morton3d_encode30/decode30` (`PDEP`/`PEXT`), `gold_f32_to_f16_rtne`/`gold_f16_to_f32` (`F16C`), `gold_pack_rgb9e5`/`unpack_rgb9e5`, `gold_oct_encode/decode_snorm16/snorm8`, `gold_planar_delta_encode/decode_u16`, `gold_ascii_scan_clean`, and `gold_mat3x4_mul_batch`.
+  - **App-Level & Slang Gold Library (`libgold_app.a`, `shaders/gold/`)**: Reusable SDF font (`GoldFont`), GPU-instanced UI (`GoldUiContext`), 3D orbit/damped camera (`GoldOrbitCam`), open-addressing Engram table (`GoldEngram`), and shared Slang kernels (`gold_math.slang`, `gold_subgroup.slang`, 3-pass Wave16 hierarchical `gold_prefix_sum.comp.slang`).
+- **Pure Linux 7.4 `io_uring` Server Control Plane (`examples/sim_net/`, `bin/sim_server`)**: Rewritten zero-wrapper raw `io_uring` reactor (`SINGLE_ISSUER | DEFER_TASKRUN | NO_SQARRAY | SUBMIT_ALL | CQSIZE`, generation-tagged `user_data`, `IORING_REGISTER_SYNC_CANCEL`, multishot `ACCEPT`, multishot `RECV` + `PBUF_RING` `INC`, `SENDMSG`/`SENDMSG_ZC`), Gold CRC32C header+payload framing & F16C/AVX-512 planar delta codec, **multi-client Controller + Spectator broadcasting**, TCP keepalive/heartbeat eviction, lockstep backpressure, and an **Authenticated Live Admin Control Plane** (`LIST_SESSIONS`, `HEALTH_TELEMETRY`, `PAUSE/RESUME/STEP/RESET`, `SET_PARAMS`, `KICK`, `DRAIN_SHUTDOWN`).
+- **Cinematic Realism, Tier 3 Cinema Grade & Standalone Showcase Apps (`examples/game/`, `examples/fluid_flip/`, `examples/gi_studio/`, `examples/demo/world/*.world`)**:
+  - **Tier 3 Cinema Atmosphere & Post (`shaders/lighting.slang`, `src/post/`)**: Analytic exponential height fog + Rayleigh/Mie aerial perspective + volumetric sun scattering, Vulkan screen-Y-down TBN handedness fix, baked mean roughness/metallic proxy radiance unlocking accurate SSR & multi-bounce GI, AgX Punchy CDL `pow`-before-luma ordering, smooth Rec.2020→Rec.709 gamut compression, and subtle filmic lens/vignette polish.
+  - **Cinematic `bin/game`**: Overhauled into a **Golden-Hour Sunlit Temple Courtyard** with wet rainwater flagstone SSR, fluted temple columns & architraves, sculpted bronze tripod braziers + flickering dynamic firelight, carbon-kevlar + anisotropic titanium character armor + SSS + held glowing greatsword, GPU billboard fire/ember/dust/spark VFX + translucent sword ribbon, and dynamic trauma-shake over-the-shoulder camera (`~33.2 ms` Tier 3 Cinema on Iris Xe).
+  - **Standalone `bin/fluid_flip` & `bin/gi_studio`**: 100% GPU 3D Position-Based Fluid wave tank (`24,576` particles in `~6.8 ms/frame` on Iris Xe via Gold Wave16 3-pass prefix sum) and standalone `Engine3DRuntime` Cinema GI/SSR/Material Lab (`~24.4 ms` Tier 3 Cinema, `31.1 MiB RSS`), plus 4 new `.world` showcases (`--world=furnace|lights|kinetic|sanctuary`) and new `.world` DSL directives (`sky`, `sun`, `fog`, `quality`, `gi`, `visbuf`, `bloom`).
+- **Upgraded Core AVBD & DeepSeek Granular/Concrete Physics (`src/physics/`, `examples/{granbox,concrete,concrete_rve,aggregates,sand}`)**: O(1) open-addressing warm-start hash table & O(1) spatial-hash self-collision, Welsh-Powell 64-color bitmask graph coloring, SPD spring Hessian + scale-invariant $LDL^\top$ regularization, Coulomb stick-slip friction, velocity-level restitution, adaptive primal acceleration warm-start, sub-stepping, and Wave16 subgroup reductions + Gold 3-pass prefix sums across the granular & peridynamics solvers (`bench_deepseek_physics --smoke`: `16/16` pass).
+- **Pure Empty Boot (`World 0`) & Second Hosted Program (`bin/minimal`)**: `./build/release/bin/engine` boots `World 0` at **`26.89 MiB` RSS** with zero objects and `0.00 MiB` lazy GI/post/physics/terrain/texture/gpu_exec allocations (`3` submits -> `Loop idle`), while `./build/release/bin/minimal` exercises the issued `8 ms` sim cursor, 1 transient BDA draw, `click`/`key`, and `Loop idle` in a `0.44 MiB` binary with zero demo/FreeType/terrain/physics/lighting/graph/post/ecs/gizmo/texture/gltf/gpu/engine-3d symbols.
 - **Autonomous GPU Instruction Executor & Indirect GPU-Driven Pipelines (`src/gpu/`, `shaders/gpu_exec.comp.slang`)**: Persistent GPU-resident instruction stream (`GPU_OP_AVBD_TO_SCENE_DEFORM`, `GPU_OP_PACK_INDIRECT_DISPATCH`, `GPU_OP_FILL_U32`, `GPU_OP_COPY_U32`) executing GPU-to-GPU work (`physics_channel_solved_bda()` $\to$ `scene_deform_slot_bda()` soft-tissue deformation and indirect workgroup packing) in a single compute pass with **zero CPU readback or polling**, paired with multi-workgroup + `vkCmdDispatchIndirect` Scene Culling, Hi-Z, 4-Cascade GPU Shadow Culling, always-on MSAA Early-Z pre-pass, zero-copy BDA shader material/instance pointers with trimmed live ranges (eliminating register spills on Iris Xe), multi-island GPU `AVBD` with dual SLM caches, and 4-slot batched indirect `2DGS`/terrain filtering.
 - **Vulkan 1.4 Core, Render Graph v2 & Zero-Staging `HostImageCopy` (`src/vulkan/`, `src/graph/`, `src/texture/`)**: `VK_EXT_host_image_copy` direct linear-to-optimal texture uploads with batched mipgen, `VulkanTimelineCache` per-frame zero-syscall timeline retirement polling (`vulkan_timeline_{poll,cached,retired}`), `VK_EXT_subgroup_size_control` Wave32/Wave16 compute pipelines (`vulkan_compute_pipeline_ex`), `VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE`, `SLANG_OPT=-O1` register-friendly SPIR-V 1.6 codegen, and Render Graph v2 wave barrier coalescing (`TOP_OF_PIPE` start + stage-exact end timestamps, 4 stage-exact memory barriers).
 - **Reusable Opt-In 3D Engine Runtime & O(dirty) ECS$\to$GPU BDA Streaming (`src/engine/`, `src/ecs/ecs_gpu.c`)**: `Engine3DRuntime` (`include/engine/runtime3d.h`) unifies the pooled Reverse-Z Depth + MSAA Coverage + Linear HDR targets, ordered LIFO init/shutdown, timeline claim/abort fan-out, RG post chain, `EngineBenchAccum`, and Wayland-agnostic `ring_wait_pidfd()` across hosted 3D apps (`examples/demo/` and `examples/game/`), while `EcsRenderable` SoA components stream dirty-only 96 B records into a lazy 4-slice timeline-guarded BDA `EcsGpuStream`.
@@ -113,12 +130,12 @@ The repository is separated across [`EngineApp`](include/engine/app.h):
 
 ---
 
-## 5. Roadmap (`v0.4+` — Not in `v0.3.0`)
+## 5. Roadmap (`v0.5+` — Not in `v0.4.0`)
 
-The following capabilities are **active `v0.4+` work** and are **not** claimed as part of `v0.3.0`:
+The following capabilities are **active `v0.5+` work** and are **not** claimed as part of `v0.4.0`:
 1. **GPU-Compressed KTX2 (`BC7`/`ASTC`) Textures & Async Mip Streaming**: Zero-transcode block-compressed texture residency over `io_uring` for multi-gigabyte PBR scenes.
 2. **Hardware `VK_KHR_ray_query` (`VkAccelerationStructureKHR`) Off-Screen GI & Reflections**: Optional hardware TLAS/BLAS ray tracing on RT-capable GPUs complementing the current screen-space Hi-Z `SSILVB` + Split `HRC` solver for off-screen bounces and sharp glossy reflections.
-3. **Zero-Copy `io_uring` Networking, Compute Audio & Native Discrete/Muxless Telemetry**: Secondary worker rings, native PipeWire/ALSA audio, and commit-pinned benchmark logs on physical discrete NVIDIA/AMD and muxless hardware alongside this Intel Iris Xe baseline.
+3. **Additional Hardware-Aware Targets (`hw/rdna3/`, `hw/ada/`, `hw/arm_sve/`), Compute Audio & Native Discrete/Muxless Telemetry**: Extending the `hw/<target>/` compile tree beyond `generic` and `iris_xe`, native PipeWire/ALSA audio, and commit-pinned benchmark logs on physical discrete NVIDIA/AMD and muxless hardware alongside this Intel Iris Xe baseline.
 
 ---
 
@@ -130,17 +147,22 @@ The following capabilities are **active `v0.4+` work** and are **not** claimed a
 
 ### Build & Verify
 ```bash
-# 1. Build debug binaries (build/debug/bin/engine + build/debug/bin/minimal)
+# 1. Build portable debug binaries (HW_TARGET=generic -> build/debug/bin/{engine,minimal})
 make
 
-# 2. Build LTO release binaries (build/release/bin/engine [4.85 MiB] + build/release/bin/minimal [0.42 MiB])
+# 2. Build portable LTO release binaries (build/release/bin/engine [4.94 MiB] + build/release/bin/minimal [0.44 MiB])
 make release
 
-# 3. Build only the standalone minimal EngineApp target
-make minimal
+# 3. Build Intel Iris Xe / Tiger Lake hardware-aware LTO release binaries (build/release-iris_xe/bin/*)
+make release-iris-xe
+make all-targets-iris-xe    # All 13 binaries compiled with AVX-512/BMI2/F16C/CRC32C + Iris Xe Wave16
 
-# 4. Run all 27 automated unit, failure-path, symbol-purity, doc-truth & Loop-idle test suites
+# 4. Build all 13 portable binaries (engine, minimal, game, lapse, fluid_flip, gi_studio, sim_server, physics sims)
+make all-targets
+
+# 5. Run all 38 automated unit, GPU, Gold parity, network, symbol-purity, doc-truth & Loop-idle test suites
 make test
+make test-gold-iris-xe      # Verify generic vs iris_xe bit-exact parity & speedups
 ```
 
 ### Run & Select GPUs
@@ -148,11 +170,23 @@ make test
 # Run the standalone minimal EngineApp program (7 required hooks, BDA draw, Loop idle)
 ./build/release/bin/minimal
 
+# Run the new v0.4.0 standalone showcase applications (Iris Xe specialized)
+./build/release-iris_xe/bin/cinema_sanctuary # Tier 3 Cinema Submerged Stairwell (VolRays + Bokeh DoF + Snell Water)
+./build/release-iris_xe/bin/game             # Golden-Hour Sunlit Temple Courtyard (Tier 3 Cinema)
+./build/release-iris_xe/bin/fluid_flip      # 100% GPU 3D PBF Wave Tank (24,576 particles, Gold Wave16)
+./build/release-iris_xe/bin/gi_studio       # Interactive Cinema GI, SSR & Material Laboratory
+./build/release-iris_xe/bin/lapse           # Mars 418: The Quiet Earth (2D card game)
+./build/release-iris_xe/bin/sim_server      # Headless pure-io_uring remote compute + admin control server
+
 # Default demo boot: Pure Empty Engine (World 0 — blank viewport, sealed policy)
 ./build/release/bin/engine
 
-# Launch the PBR + Soft-Body + Virtualized .hpack Humanoid Showcase (~30 MiB RSS, 60–73 FPS on Iris Xe)
-./build/release/bin/engine --world=examples/demo/world/showcase.world
+# Launch the v0.4.0 Showcase .world scenes (or the .hpack Humanoid showcase)
+./build/release-iris_xe/bin/engine --world=sanctuary   # Tier 3 Cinema, 90-node GPU AVBD, GI + SSR
+./build/release-iris_xe/bin/engine --world=furnace     # PBR Metallic/Roughness & SSR Calibration Furnace
+./build/release-iris_xe/bin/engine --world=lights      # 48-Light Tiled 128-bit Compute Cathedral
+./build/release-iris_xe/bin/engine --world=kinetic     # GPU AVBD Rigid + Soft-Body Kinetic Lab
+./build/release-iris_xe/bin/engine --world=showcase    # PBR + Soft-Body + Virtualized .hpack Humanoid
 
 # Load a Blender (.blend) or glTF 2.0 (.glb / .gltf) PBR scene directly (Model Studio or overlaid on any world)
 ./build/release/bin/engine --model=examples/demo/models/pbr_showcase.blend
@@ -165,7 +199,7 @@ ENGINE_VISBUF=1 ./build/release/bin/engine --model=examples/demo/models/pbr_show
 ./build/release/bin/engine --world=5               # Hybrid 3D + 2D Soft-Body & Draw Sandbox
 
 # Override quality tier, execution profile, MSAA, VisBuf, Hi-Z, GI, AVBD physics, or 2DGS survey policy
-ENGINE_QUALITY=1|2|3|fast|realistic|cinema ./build/release/bin/engine --world=examples/demo/world/showcase.world
+ENGINE_QUALITY=1|2|3|fast|realistic|cinema ./build/release/bin/engine --world=sanctuary
 ENGINE_GPU_PROFILE=auto|uma|discrete|hybrid ./build/release/bin/engine --world=8
 ENGINE_MSAA=1 ENGINE_VISBUF=1 ENGINE_HIZ=auto ENGINE_GI=auto|1|0 ./build/release/bin/engine --world=7
 ENGINE_PHYSICS=auto|gpu|cpu ./build/release/bin/engine --world=2
@@ -215,8 +249,9 @@ Press **`F1`–`F9`** inside `bin/engine` to switch straight into Worlds `1..9`,
 
 ```text
 main.c               Process entrypoint: CLI configure, signal block, ordered boot & reverse-LIFO shutdown
-Makefile             Segregated debug/release build, libengine.a, Slang->SPIR-V 1.6 #embed, dead-code gate
-VERSION              Semantic version string (0.3.0)
+Makefile             Segregated debug/release + HW_TARGET=generic|iris_xe build, libengine.a, libgold_app.a, dead-code gate
+VERSION              Semantic version string (0.4.0)
+hw/                  Hardware-aware compile tree (hw_config.h, generic/, iris_xe/ CPU + Slang Wave16/32 profiles)
 chrome/              Declarative window.chrome specification for the GPU subsurface titlebar
 doc/                 Architecture guides, benchmark reports & measured IDLE_VERIFICATION_LOG.txt
 
@@ -228,11 +263,12 @@ include/
 ├── frame/           64B FrameClock, SlotRef generation handles & frame subsystem entrypoints
 ├── gizmo/           3D Transform Gizmos (Move/Rotate/Scale), analytic picking, 3D debug-draw & transient BDA GPU pass
 ├── gltf/            Strict C23 glTF 2.0 (.gltf/.glb) parser, Lengyel tangent gen & cached headless Blender (.blend) importer
+├── gold/            Core CPU Gold Functions (gold_cpu.h) & App Gold APIs (gold_app_{font,ui,cam3d,engram}.h)
 ├── gpu/             Autonomous GPU instruction & indirect-dispatch executor (zero-readback GPU-to-GPU command stream)
 ├── graph/           Zero-allocation C23 per-pass Render Graph, Sync2 barrier planner & GPU pass profiler
 ├── input/           Lock-free seqlock GPU input page & Wayland seat/pointer/keyboard headers
 ├── lighting/        Physical Sky, Compute IBL (SH9 + GGX), Tiled 128-bit Multi-Light, 4-Cascade CSM, SSILVB & Split HRC GI
-├── physics/         AVBD 3x3 LDL^T solver, CSR coloring & single-owner GPU BDA compute API
+├── physics/         AVBD 3x3 LDL^T solver, Welsh-Powell 64-color CSR, Coulomb friction & single-owner GPU BDA compute API
 ├── post/            Linear HDR (B10G11R11F), Fused SPD Bloom, Subgroup Auto-Exposure & AgX Post API
 ├── ring/            Registered io_uring context, SQ/CQ/PBUF arenas, multishot timeout & file chains
 ├── scene/           64v/124t quantized 32B skinned PBR meshlets, .hpack out-of-core streaming, Subgroup Hi-Z & VisBuf API
@@ -242,9 +278,16 @@ include/
 ├── vulkan/          Vulkan 1.4 context, device scorer, 4-slice non-blocking BDA system & pipeline bank
 └── wayland/         Raw Wayland wire codec, 16 KiB send ring, DMA-BUF tranches & DRM syncobj timelines
 
-src/                 Platform core (system, ring, wayland, vulkan, input, chrome, frame) + optional GPU/runtime subsystems
-shaders/             54 shared/demo Slang 2026 shaders (incl. gpu_exec, brdf/, shadows/, reflections/, surface/ + 2 text shaders -> 56 SPIR-V 1.6 modules in gen/)
+src/                 Platform core (system, ring, wayland, vulkan, input, chrome, frame), gold_app/ & optional GPU/runtime subsystems
+shaders/             54 shared/demo Slang 2026 shaders (+ 2 text -> 56 SPIR-V 1.6 in gen/) + shaders/gold/ reusable Wave16/32 kernels
 examples/minimal/    Second standalone EngineApp program (7 required hooks, 2 shaders in gen_minimal/)
-examples/demo/       Full 10-world + showcase.world + Model Studio, pbr_showcase.blend, .gmpack/.epack & SDF text
-tests/               27 automated C23 test suites (concrete OSB-PD, gpu_exec, runtime3d, geom, relief, lapse, texture, gltf/.blend, ecs, gizmo, graph, wire, BDA, failure paths, truth gate, etc.)
+examples/demo/       Full 10-world + 5 showcase .world scenes (showcase, furnace, lights, kinetic, sanctuary) + Model Studio
+examples/cinema_sanctuary/ Tier 3 Cinema Submerged Tiled Stairwell (48-step VolRays, 28-tap Bokeh DoF, Snell water, 12.3k 3D flora)
+examples/game/       Cinematic Golden-Hour Sunlit Temple Courtyard 3rd-person action showcase
+examples/fluid_flip/ Standalone 100% GPU 3D PBF fluid wave-tank simulator (24,576 particles, Gold Wave16 prefix sum)
+examples/gi_studio/  Standalone interactive Cinema GI, SSR & Material Laboratory on Engine3DRuntime + Gold Functions
+examples/lapse/      Mars 418: The Quiet Earth (pure-Vulkan 2D narrative card game with Loop idle quiescence)
+examples/sim_net/    Pure Linux 7.4 io_uring remote compute server + multi-client Controller/Spectator + Admin Control Plane
+examples/{concrete,concrete_rve,granbox,aggregates,sand}/  100% GPU peridynamics & polyhedral granular physics simulators
+tests/               38 automated C23 test suites (Gold parity, fluid_flip, gi_studio, sim_net, physics, GPU, wire, truth gate, etc.)
 ```

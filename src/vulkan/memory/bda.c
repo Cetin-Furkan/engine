@@ -378,7 +378,18 @@ int bda_system_init(VulkanContext *vk) {
     if (vk == nullptr || vk->device == VK_NULL_HANDLE) {
         return -1;
     }
-    s_bda_sys = (BdaSystem){0};
+    if (s_bda_sys.is_initialized) {
+        return 0;
+    }
+    // Preserve any standalone allocations made prior to lazy pool initialization.
+    const uint64_t prev_standalone_bytes = s_bda_sys.standalone_bytes;
+    const uint32_t prev_standalone_count = s_bda_sys.standalone_count;
+    const uint32_t prev_vk_alloc_count   = s_bda_sys.vk_alloc_count;
+    s_bda_sys = (BdaSystem){
+        .standalone_bytes = prev_standalone_bytes,
+        .standalone_count = prev_standalone_count,
+        .vk_alloc_count   = prev_vk_alloc_count,
+    };
 
     const bool uma = vk->device_info.is_true_uma;
     const VkDeviceSize slab_size = vk->device_info.recommended_bda_slab_mib > 0u

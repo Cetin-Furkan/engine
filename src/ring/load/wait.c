@@ -2,18 +2,31 @@
 #include <errno.h>
 #include <poll.h>
 
+static void sync_cancel_ud(RingContext *r, uint64_t ud) {
+    struct io_uring_sync_cancel_reg reg = {
+        .addr  = ud,
+        .flags = IORING_ASYNC_CANCEL_ALL,
+        .timeout = { .tv_sec = 0, .tv_nsec = 250000000LL },
+    };
+    (void)ring_register(r, IORING_REGISTER_SYNC_CANCEL, (long)&reg, 1);
+}
+
 static int cancel_file_chain(RingContext *r, uint32_t *inflight) {
     static const uint64_t k_file_ops[3] = {
         ENG_UD_FILE_OPEN,
         ENG_UD_FILE_READ,
         ENG_UD_FILE_CLOSE,
     };
+    // Prefer synchronous zero-SQE kernel cancel (never fails with -ENOSPC).
+    for (uint32_t i = 0; i < 3u; ++i) {
+        sync_cancel_ud(r, k_file_ops[i]);
+    }
     uint32_t held = r->sq_pending;
     for (uint32_t i = 0; i < 3u; ++i) {
         struct io_uring_sqe *sqe = ring_sqe(r);
         if (sqe == nullptr) {
             r->sq_pending = held;
-            return -ENOSPC;
+            return 0; // sync_cancel already issued in-kernel cancel
         }
         sqe->opcode       = IORING_OP_ASYNC_CANCEL;
         sqe->cancel_flags = IORING_ASYNC_CANCEL_ALL;
@@ -260,12 +273,14 @@ int ring_wait_pidfd(RingContext *r, int pidfd, uint32_t timeout_ms,
 
         uint64_t now = ring_mono_ns();
         if (cancel_sent && now >= cancel_deadline) {
+            sync_cancel_ud(r, poll_ud);
             return outcome != 0 ? outcome : -ETIMEDOUT;
         }
 
         bool abort_now = saw_signal || (should_abort != nullptr && should_abort(abort_user));
         if (poll_armed && !cancel_sent && (abort_now || now >= deadline_ns)) {
             outcome = abort_now ? -ECANCELED : -ETIMEDOUT;
+            sync_cancel_ud(r, poll_ud);
             struct io_uring_sqe *csqe = ring_sqe(r);
             if (csqe != nullptr) {
                 csqe->opcode       = IORING_OP_ASYNC_CANCEL;

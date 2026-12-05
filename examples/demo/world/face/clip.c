@@ -69,7 +69,7 @@ bool clip_poly(const float *x, const float *y, uint32_t n,
             uint32_t b = v[i];
             uint32_t c = v[in];
             float cr = cross2(x[a], y[a], x[b], y[b], x[c], y[c]);
-            if (cr * orient <= 1.0e-3f) {
+            if (cr * orient < -1.0e-4f) {
                 continue;
             }
             bool ear = true;
@@ -81,7 +81,8 @@ bool clip_poly(const float *x, const float *y, uint32_t n,
                 float c1 = cross2(x[a], y[a], x[b], y[b], x[p], y[p]);
                 float c2 = cross2(x[b], y[b], x[c], y[c], x[p], y[p]);
                 float c3 = cross2(x[c], y[c], x[a], y[a], x[p], y[p]);
-                if (c1 * orient > 1.0e-4f && c2 * orient > 1.0e-4f && c3 * orient > 1.0e-4f) {
+                // Reject vertices strictly inside OR lying on the ear diagonal (L/U shapes)
+                if (c1 * orient >= -1.0e-4f && c2 * orient >= -1.0e-4f && c3 * orient >= -1.0e-4f) {
                     ear = false;
                     break;
                 }
@@ -92,9 +93,15 @@ bool clip_poly(const float *x, const float *y, uint32_t n,
             if (out + 3u > k_tri_cap * 3u) {
                 return false;
             }
-            idx[out++] = (uint16_t)a;
-            idx[out++] = (uint16_t)b;
-            idx[out++] = (uint16_t)c;
+            if (orient > 0.0f) {
+                idx[out++] = (uint16_t)a;
+                idx[out++] = (uint16_t)b;
+                idx[out++] = (uint16_t)c;
+            } else {
+                idx[out++] = (uint16_t)a;
+                idx[out++] = (uint16_t)c;
+                idx[out++] = (uint16_t)b;
+            }
             for (uint32_t k = i + 1u; k < left; ++k) {
                 v[k - 1u] = v[k];
             }

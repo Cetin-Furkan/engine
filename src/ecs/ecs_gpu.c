@@ -88,7 +88,8 @@ void ecs_gpu_stream_claim_frame(EcsGpuStream *s, VkSemaphore acquire, uint64_t s
         return;
     }
     uint64_t prev = s->slice_point[slot];
-    if (prev != 0ull && !vulkan_timeline_retired(s->vk, acquire, prev)) {
+    if (prev != 0ull && acquire != VK_NULL_HANDLE &&
+        !vulkan_timeline_retired(s->vk, acquire, prev)) {
         s->slot_busy = true;
         return;
     }

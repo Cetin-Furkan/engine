@@ -1,5 +1,6 @@
 // DMA-BUF feedback and wl_buffer import.
 #include "wayland/internal.h"
+#include "gold/gold_cpu.h"
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -49,10 +50,8 @@ static bool decode_dev_array(const unsigned char *bytes, uint32_t len,
 
 
 static void push_unique_modifier(uint64_t *list, uint32_t *count, uint32_t cap, uint64_t mod) {
-    for (uint32_t i = 0; i < *count; ++i) {
-        if (list[i] == mod) {
-            return;
-        }
+    if (gold_find_u64(list, *count, mod) != UINT32_MAX) {
+        return;
     }
     if (*count < cap) {
         list[(*count)++] = mod;
@@ -569,18 +568,15 @@ void wayland_track_buffer(WaylandContext *w, uint32_t buffer_id) {
     if (w == nullptr || buffer_id == 0u) {
         return;
     }
-    for (uint32_t i = 0u; i < ENG_WL_TRACKED_BUFS; ++i) {
-        if (w->tracked_buf_ids[i] == buffer_id) {
-            w->tracked_buf_released[i] = 1u;
-            return;
-        }
+    uint32_t idx = gold_find_u32(w->tracked_buf_ids, ENG_WL_TRACKED_BUFS, buffer_id);
+    if (idx != UINT32_MAX) {
+        w->tracked_buf_released[idx] = 1u;
+        return;
     }
-    for (uint32_t i = 0u; i < ENG_WL_TRACKED_BUFS; ++i) {
-        if (w->tracked_buf_ids[i] == 0u) {
-            w->tracked_buf_ids[i]      = buffer_id;
-            w->tracked_buf_released[i] = 1u;
-            return;
-        }
+    idx = gold_find_u32(w->tracked_buf_ids, ENG_WL_TRACKED_BUFS, 0u);
+    if (idx != UINT32_MAX) {
+        w->tracked_buf_ids[idx]      = buffer_id;
+        w->tracked_buf_released[idx] = 1u;
     }
 }
 
@@ -588,18 +584,15 @@ void wayland_mark_buffer_busy(WaylandContext *w, uint32_t buffer_id) {
     if (w == nullptr || buffer_id == 0u) {
         return;
     }
-    for (uint32_t i = 0u; i < ENG_WL_TRACKED_BUFS; ++i) {
-        if (w->tracked_buf_ids[i] == buffer_id) {
-            w->tracked_buf_released[i] = 0u;
-            return;
-        }
+    uint32_t idx = gold_find_u32(w->tracked_buf_ids, ENG_WL_TRACKED_BUFS, buffer_id);
+    if (idx != UINT32_MAX) {
+        w->tracked_buf_released[idx] = 0u;
+        return;
     }
-    for (uint32_t i = 0u; i < ENG_WL_TRACKED_BUFS; ++i) {
-        if (w->tracked_buf_ids[i] == 0u) {
-            w->tracked_buf_ids[i]      = buffer_id;
-            w->tracked_buf_released[i] = 0u;
-            return;
-        }
+    idx = gold_find_u32(w->tracked_buf_ids, ENG_WL_TRACKED_BUFS, 0u);
+    if (idx != UINT32_MAX) {
+        w->tracked_buf_ids[idx]      = buffer_id;
+        w->tracked_buf_released[idx] = 0u;
     }
 }
 
@@ -607,11 +600,10 @@ bool wayland_mark_buffer_released(WaylandContext *w, uint32_t buffer_id) {
     if (w == nullptr || buffer_id == 0u) {
         return false;
     }
-    for (uint32_t i = 0u; i < ENG_WL_TRACKED_BUFS; ++i) {
-        if (w->tracked_buf_ids[i] == buffer_id) {
-            w->tracked_buf_released[i] = 1u;
-            return true;
-        }
+    const uint32_t idx = gold_find_u32(w->tracked_buf_ids, ENG_WL_TRACKED_BUFS, buffer_id);
+    if (idx != UINT32_MAX) {
+        w->tracked_buf_released[idx] = 1u;
+        return true;
     }
     return false;
 }
@@ -620,12 +612,10 @@ void wayland_untrack_buffer(WaylandContext *w, uint32_t buffer_id) {
     if (w == nullptr || buffer_id == 0u) {
         return;
     }
-    for (uint32_t i = 0u; i < ENG_WL_TRACKED_BUFS; ++i) {
-        if (w->tracked_buf_ids[i] == buffer_id) {
-            w->tracked_buf_ids[i]      = 0u;
-            w->tracked_buf_released[i] = 0u;
-            return;
-        }
+    const uint32_t idx = gold_find_u32(w->tracked_buf_ids, ENG_WL_TRACKED_BUFS, buffer_id);
+    if (idx != UINT32_MAX) {
+        w->tracked_buf_ids[idx]      = 0u;
+        w->tracked_buf_released[idx] = 0u;
     }
 }
 
@@ -633,10 +623,9 @@ bool wayland_buffer_is_released(const WaylandContext *w, uint32_t buffer_id) {
     if (w == nullptr || buffer_id == 0u) {
         return true;
     }
-    for (uint32_t i = 0u; i < ENG_WL_TRACKED_BUFS; ++i) {
-        if (w->tracked_buf_ids[i] == buffer_id) {
-            return w->tracked_buf_released[i] != 0u;
-        }
+    const uint32_t idx = gold_find_u32(w->tracked_buf_ids, ENG_WL_TRACKED_BUFS, buffer_id);
+    if (idx != UINT32_MAX) {
+        return w->tracked_buf_released[idx] != 0u;
     }
     return true;
 }

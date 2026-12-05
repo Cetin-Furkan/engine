@@ -345,8 +345,39 @@ bool lt_ssr_ensure_pipelines(void) {
         .require_full_subgroups = true,
     };
     g_ssr.pipe_hdr_mip = vulkan_compute_pipeline_ex(vk, &mip_pex);
-    g_ssr.pipe_ssr     = vulkan_compute_pipeline(vk, k_ssr_comp_spv, sizeof k_ssr_comp_spv, g_ssr.ssr_layout);
-    if (g_ssr.pipe_hdr_mip == VK_NULL_HANDLE || g_ssr.pipe_ssr == VK_NULL_HANDLE) {
+
+    static const VkSpecializationMapEntry k_ssr_entry = {
+        .constantID = 0u,
+        .offset     = 0u,
+        .size       = sizeof(uint32_t),
+    };
+    const uint32_t ssr_pass0 = 0u;
+    const uint32_t ssr_pass1 = 1u;
+    const VkSpecializationInfo ssr_spec0 = {
+        .mapEntryCount = 1u, .pMapEntries = &k_ssr_entry,
+        .dataSize = sizeof ssr_pass0, .pData = &ssr_pass0,
+    };
+    const VkSpecializationInfo ssr_spec1 = {
+        .mapEntryCount = 1u, .pMapEntries = &k_ssr_entry,
+        .dataSize = sizeof ssr_pass1, .pData = &ssr_pass1,
+    };
+    const VulkanComputePipeEx ssr_pex0 = {
+        .spv       = k_ssr_comp_spv,
+        .spv_bytes = sizeof k_ssr_comp_spv,
+        .layout    = g_ssr.ssr_layout,
+        .spec      = &ssr_spec0,
+    };
+    const VulkanComputePipeEx ssr_pex1 = {
+        .spv       = k_ssr_comp_spv,
+        .spv_bytes = sizeof k_ssr_comp_spv,
+        .layout    = g_ssr.ssr_layout,
+        .spec      = &ssr_spec1,
+    };
+    g_ssr.pipe_ssr_trace = vulkan_compute_pipeline_ex(vk, &ssr_pex0);
+    g_ssr.pipe_ssr_reuse = vulkan_compute_pipeline_ex(vk, &ssr_pex1);
+    if (g_ssr.pipe_hdr_mip == VK_NULL_HANDLE ||
+        g_ssr.pipe_ssr_trace == VK_NULL_HANDLE ||
+        g_ssr.pipe_ssr_reuse == VK_NULL_HANDLE) {
         g_ssr.pipes_failed = true;
         return false;
     }
@@ -375,8 +406,9 @@ bool lt_ssr_ensure_prev_hdr_targets(uint32_t full_w, uint32_t full_h) {
 
     uint32_t mw = (full_w + 1u) / 2u;
     uint32_t mh = (full_h + 1u) / 2u;
-    if (mw < 1u) mw = 1u;
-    if (mh < 1u) mh = 1u;
+    // Ensure base extent satisfies floor(log2(max(mw, mh))) + 1 >= K_SSR_HDR_MIPS (5)
+    if (mw < 16u) mw = 16u;
+    if (mh < 16u) mh = 16u;
     for (uint32_t m = 0u; m < K_SSR_HDR_MIPS; ++m) {
         uint32_t tw = mw >> m;
         uint32_t th = mh >> m;
@@ -459,7 +491,8 @@ void lt_ssr_shutdown_resources(VulkanContext *vk) {
     if (vk != nullptr && vk->device != VK_NULL_HANDLE) {
         lt_ssr_reap_retired(vk, true);
         vulkan_pipe_release(vk, g_ssr.pipe_hdr_mip);
-        vulkan_pipe_release(vk, g_ssr.pipe_ssr);
+        vulkan_pipe_release(vk, g_ssr.pipe_ssr_trace);
+        vulkan_pipe_release(vk, g_ssr.pipe_ssr_reuse);
         if (g_ssr.hdr_mip_layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(vk->device, g_ssr.hdr_mip_layout, nullptr);
         if (g_ssr.ssr_layout     != VK_NULL_HANDLE) vkDestroyPipelineLayout(vk->device, g_ssr.ssr_layout, nullptr);
         if (g_ssr.hdr_mip_dsl    != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(vk->device, g_ssr.hdr_mip_dsl, nullptr);

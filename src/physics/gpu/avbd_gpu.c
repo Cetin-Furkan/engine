@@ -95,11 +95,20 @@ static uint32_t         s_last_colors        = 0u;
 typedef struct AvbdLiveChannel {
     uint32_t channel_id;
     uint32_t vert_count;
+    uint32_t slot_idx;
     uint64_t verts_bda;
     bool     valid;
 } AvbdLiveChannel;
 
 static AvbdLiveChannel  s_live_channels[k_max_frame_submits];
+
+static void clear_live_channels_for_slot(uint32_t slot_idx) {
+    for (uint32_t i = 0u; i < k_max_frame_submits; ++i) {
+        if (s_live_channels[i].valid && s_live_channels[i].slot_idx == slot_idx) {
+            s_live_channels[i].valid = false;
+        }
+    }
+}
 
 static bool             s_logged_init        = false;
 static bool             s_logged_slab        = false;
@@ -234,6 +243,14 @@ void physics_shutdown(VulkanContext *vk) {
     physics_reset();
 }
 
+static void clear_slot_safe(uint32_t idx) {
+    clear_live_channels_for_slot(idx);
+    s_slots[idx] = (AvbdRingSlot){0};
+    if (s_open_record_slot == (int)idx) {
+        s_open_record_slot = -1;
+    }
+}
+
 static void reap_abandoned_slots(void) {
     bool     have_done = false;
     uint64_t done      = 0u;
@@ -247,9 +264,9 @@ static void reap_abandoned_slots(void) {
             continue;
         }
         if (!sl->submitted && !sl->recorded) {
-            *sl = (AvbdRingSlot){0};
+            clear_slot_safe(i);
         } else if (sl->submitted && sl->signal_point != 0u && have_done && done >= sl->signal_point) {
-            *sl = (AvbdRingSlot){0};
+            clear_slot_safe(i);
         }
     }
 }
@@ -451,6 +468,7 @@ void physics_record_compute(VkCommandBuffer cmd) {
         s_live_channels[i] = (AvbdLiveChannel){
             .channel_id = slot->entries[i].channel_id,
             .vert_count = slot->entries[i].vert_count,
+            .slot_idx   = (uint32_t)target,
             .verts_bda  = slot_bda + slot->entries[i].off_verts,
             .valid      = true,
         };
@@ -521,9 +539,11 @@ void physics_claim_frame(VkSemaphore acquire, uint64_t signal_point) {
 
 void physics_abort_frame(uint64_t signal_point) {
     if (s_open_record_slot >= 0 && (uint32_t)s_open_record_slot < k_avbd_ring_slots) {
-        AvbdRingSlot *slot = &s_slots[s_open_record_slot];
+        uint32_t open_idx = (uint32_t)s_open_record_slot;
+        AvbdRingSlot *slot = &s_slots[open_idx];
+        clear_live_channels_for_slot(open_idx);
         if (slot->abandoned) {
-            *slot = (AvbdRingSlot){0};
+            clear_slot_safe(open_idx);
         } else {
             slot->recorded     = false;
             slot->submitted    = false;
@@ -536,8 +556,9 @@ void physics_abort_frame(uint64_t signal_point) {
     }
     for (uint32_t i = 0u; i < k_avbd_ring_slots; ++i) {
         if (s_slots[i].submitted && s_slots[i].signal_point == signal_point) {
+            clear_live_channels_for_slot(i);
             if (s_slots[i].abandoned) {
-                s_slots[i] = (AvbdRingSlot){0};
+                clear_slot_safe(i);
             } else {
                 s_slots[i].recorded     = false;
                 s_slots[i].submitted    = false;
@@ -559,7 +580,7 @@ bool physics_poll_solved_step(PhysicsSolvedStep *out_step) {
         uint32_t idx = (s_retire_head + scanned) % k_avbd_ring_slots;
         AvbdRingSlot *slot = &s_slots[idx];
         if (slot->abandoned && !slot->submitted && !slot->recorded) {
-            *slot = (AvbdRingSlot){0};
+            clear_slot_safe(idx);
             s_retire_head = (idx + 1u) % k_avbd_ring_slots;
             continue;
         }
@@ -571,7 +592,7 @@ bool physics_poll_solved_step(PhysicsSolvedStep *out_step) {
             return false;
         }
         if (slot->abandoned) {
-            *slot = (AvbdRingSlot){0};
+            clear_slot_safe(idx);
             s_retire_head = (idx + 1u) % k_avbd_ring_slots;
             continue;
         }
@@ -585,7 +606,7 @@ bool physics_poll_solved_step(PhysicsSolvedStep *out_step) {
                 memcpy(s_harvest_cons, slot_cpu + e.off_cons, (size_t)ccnt * sizeof(AvbdConstraint));
             }
             if (slot->read_cursor >= slot->entry_count) {
-                *slot = (AvbdRingSlot){0};
+                clear_slot_safe(idx);
                 s_retire_head = (idx + 1u) % k_avbd_ring_slots;
             }
             *out_step = (PhysicsSolvedStep){
@@ -599,7 +620,7 @@ bool physics_poll_solved_step(PhysicsSolvedStep *out_step) {
             };
             return true;
         }
-        *slot = (AvbdRingSlot){0};
+        clear_slot_safe(idx);
         s_retire_head = (idx + 1u) % k_avbd_ring_slots;
     }
     return false;

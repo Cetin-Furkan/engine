@@ -31,8 +31,8 @@ VsOut main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
         float2(0.0, 0.0), float2(1.0, 1.0), float2(0.0, 1.0),
     };
     float2 c   = k_corners[vid % 6u];
-    // Expand quad slightly by 10px for crisp AA + soft shadow halo
-    float  pad = (ins.params.z < 0.5) ? 10.0 : 2.0;
+    // Expand quad by 16px on panels so the +4px/+10px soft drop shadow is never clipped
+    float  pad = (ins.params.z < 0.5) ? 16.0 : 2.0;
     float2 p0  = ins.rect_px.xy - float2(pad, pad);
     float2 sz  = ins.rect_px.zw + float2(pad * 2.0, pad * 2.0);
     float2 px  = p0 + c * sz;

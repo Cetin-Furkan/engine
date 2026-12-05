@@ -586,8 +586,18 @@ void text_commit(void) {
 }
 
 void text_place_boot(void) {
-    memset(s_live, 0, sizeof s_live);
-    memset(s_shown, 0, sizeof s_shown);
+    // Preserve any text runs already registered before Frame 1 lazy GPU initialization.
+    bool any_live = false;
+    for (uint32_t i = 0; i < k_runs; ++i) {
+        if (s_live[i].used) {
+            any_live = true;
+            break;
+        }
+    }
+    if (!any_live) {
+        memset(s_live, 0, sizeof s_live);
+        memset(s_shown, 0, sizeof s_shown);
+    }
     s_editing = false;
     s_anchor = false;
     text_commit();

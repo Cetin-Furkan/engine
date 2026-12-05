@@ -337,13 +337,51 @@ bool scene_ensure_gpu_ready(void) {
         .depth_compare = VK_COMPARE_OP_GREATER_OR_EQUAL,
         .blend         = VK_FALSE,
     };
-    vulkan_gfx_arm(&g_scene.meshlet_gfx, &meshlet_cfg, g_scene.pass_color_fmt, nullptr);
-
     VulkanGfxPipe blend_cfg = meshlet_cfg;
     blend_cfg.cull        = VK_CULL_MODE_NONE;
     blend_cfg.depth_write = VK_FALSE;
     blend_cfg.blend       = VK_TRUE;
-    vulkan_gfx_arm(&g_scene.meshlet_blend_gfx, &blend_cfg, g_scene.pass_color_fmt, nullptr);
+
+    static const VkSpecializationMapEntry k_ml_spec_maps[4] = {
+        { .constantID = 0u, .offset = 0u,  .size = sizeof(uint32_t) },
+        { .constantID = 1u, .offset = 4u,  .size = sizeof(uint32_t) },
+        { .constantID = 2u, .offset = 8u,  .size = sizeof(uint32_t) },
+        { .constantID = 3u, .offset = 12u, .size = sizeof(uint32_t) },
+    };
+    for (uint32_t tier = 0u; tier < 3u; ++tier) {
+        for (uint32_t feat = 0u; feat < 8u; ++feat) {
+            const uint32_t spec_vals[4] = { tier, 0u, 0u, feat };
+            const VkSpecializationInfo spec = {
+                .mapEntryCount = 4u,
+                .pMapEntries   = k_ml_spec_maps,
+                .dataSize      = sizeof spec_vals,
+                .pData         = spec_vals,
+            };
+            vulkan_gfx_arm(&g_scene.meshlet_opaque_gfx[tier][feat], &meshlet_cfg, g_scene.pass_color_fmt, &spec);
+        }
+        {
+            const uint32_t spec_vals[4] = { tier, 0u, 1u, 7u };
+            const VkSpecializationInfo spec = {
+                .mapEntryCount = 4u,
+                .pMapEntries   = k_ml_spec_maps,
+                .dataSize      = sizeof spec_vals,
+                .pData         = spec_vals,
+            };
+            vulkan_gfx_arm(&g_scene.meshlet_alpha_gfx[tier], &meshlet_cfg, g_scene.pass_color_fmt, &spec);
+            vulkan_gfx_arm(&g_scene.meshlet_blend_gfx[tier], &blend_cfg, g_scene.pass_color_fmt, &spec);
+        }
+        {
+            const uint32_t spec_vals[4] = { tier, 1u, 1u, 7u };
+            const VkSpecializationInfo spec = {
+                .mapEntryCount = 4u,
+                .pMapEntries   = k_ml_spec_maps,
+                .dataSize      = sizeof spec_vals,
+                .pData         = spec_vals,
+            };
+            vulkan_gfx_arm(&g_scene.meshlet_debug_gfx[tier], &meshlet_cfg, g_scene.pass_color_fmt, &spec);
+            vulkan_gfx_arm(&g_scene.meshlet_blend_debug_gfx[tier], &blend_cfg, g_scene.pass_color_fmt, &spec);
+        }
+    }
 
     // 4. Fullscreen R32_UINT Visibility Buffer Analytical Resolve Pipeline
     if (g_scene.can_hiz_push) {
@@ -447,8 +485,15 @@ void scene_shutdown(VulkanContext *vk) {
     vulkan_gfx_disarm(dev_vk, &g_scene.zpre_gfx);
     vulkan_gfx_disarm(dev_vk, &g_scene.visbuf_gfx);
     vulkan_gfx_disarm(dev_vk, &g_scene.resolve_gfx);
-    vulkan_gfx_disarm(dev_vk, &g_scene.meshlet_gfx);
-    vulkan_gfx_disarm(dev_vk, &g_scene.meshlet_blend_gfx);
+    for (uint32_t tier = 0u; tier < 3u; ++tier) {
+        for (uint32_t feat = 0u; feat < 8u; ++feat) {
+            vulkan_gfx_disarm(dev_vk, &g_scene.meshlet_opaque_gfx[tier][feat]);
+        }
+        vulkan_gfx_disarm(dev_vk, &g_scene.meshlet_alpha_gfx[tier]);
+        vulkan_gfx_disarm(dev_vk, &g_scene.meshlet_debug_gfx[tier]);
+        vulkan_gfx_disarm(dev_vk, &g_scene.meshlet_blend_gfx[tier]);
+        vulkan_gfx_disarm(dev_vk, &g_scene.meshlet_blend_debug_gfx[tier]);
+    }
     vulkan_gfx_disarm(dev_vk, &g_scene.shadow_gfx);
 
     if (dev_vk != nullptr && dev_vk->device != VK_NULL_HANDLE) {

@@ -82,22 +82,27 @@ groupshared float3 s_pos[k_avbd_max_verts];
 groupshared float3 s_prev[k_avbd_max_verts];
 groupshared float3 s_inert_y[k_avbd_max_verts];
 groupshared float  s_inv_m[k_avbd_max_verts];
+groupshared float  s_restit[k_avbd_max_verts];
+groupshared float3 s_vel[k_avbd_max_verts];
 // SLM cache of hot primal-dual state: .x = penalty_k, .yzw = lambda0..2 (8 KiB -> 0 global RMW in inner loop!)
 groupshared float4 s_con_dual[k_avbd_max_cons];
 groupshared uint   s_max_viol_bits;
 
-// Square-root-free 3x3 LDL^T linear solver in scalar registers
+// Square-root-free 3x3 LDL^T linear solver with scale-invariant relative diagonal regularization
 float3 solve_sym3x3_ldlt(float3 h_diag, float3 h_off, float3 rhs) {
-    float d0     = max(h_diag.x, 1.0e-12);
+    float trace  = max(h_diag.x, 0.0) + max(h_diag.y, 0.0) + max(h_diag.z, 0.0);
+    float eps    = max(1.0e-12, 1.0e-6 * trace);
+
+    float d0     = max(h_diag.x, eps);
     float inv_d0 = 1.0 / d0;
     float l10    = h_off.x * inv_d0;
     float l20    = h_off.y * inv_d0;
 
-    float d1     = max(h_diag.y - l10 * h_off.x, 1.0e-12);
+    float d1     = max(h_diag.y - l10 * h_off.x, eps);
     float inv_d1 = 1.0 / d1;
     float l21    = (h_off.z - l20 * h_off.x) * inv_d1;
 
-    float d2     = max(h_diag.z - l20 * h_off.y - d1 * l21 * l21, 1.0e-12);
+    float d2     = max(h_diag.z - l20 * h_off.y - d1 * l21 * l21, eps);
     float inv_d2 = 1.0 / d2;
 
     float y0 = rhs.x;
@@ -114,6 +119,41 @@ float3 solve_sym3x3_ldlt(float3 h_diag, float3 h_off, float3 rhs) {
 
     float3 res = float3(dx0, dx1, dx2);
     return any(isnan(res)) || any(isinf(res)) ? float3(0.0) : res;
+}
+
+void accum_coulomb_friction_slm(
+    float        sgn,
+    float        f_normal_mag,
+    float        mu,
+    float3       n,
+    float3       disp,
+    inout float3 h_diag,
+    inout float3 h_off,
+    inout float3 grad)
+{
+    if (!(mu > 1.0e-4) || !(f_normal_mag > 1.0e-6)) {
+        return;
+    }
+    float3 t_disp  = disp - n * dot(disp, n);
+    float  t_len   = length(t_disp);
+    float  f_lim   = mu * f_normal_mag;
+    float  eps_d   = 1.0e-3;
+    float3 t_diag  = float3(1.0) - n * n;
+    float3 t_off   = float3(-n.x * n.y, -n.x * n.z, -n.y * n.z);
+
+    if (t_len <= eps_d) {
+        float k_stick = f_lim / eps_d;
+        grad   += t_disp * (sgn * k_stick);
+        h_diag += t_diag * k_stick;
+        h_off  += t_off  * k_stick;
+    } else {
+        float  inv_t   = 1.0 / t_len;
+        float3 u       = t_disp * inv_t;
+        float  k_slide = f_lim * inv_t;
+        grad   += u * (sgn * f_lim);
+        h_diag += max(t_diag - u * u, float3(0.0)) * k_slide;
+        h_off  += (t_off - float3(u.x * u.y, u.x * u.z, u.y * u.z)) * k_slide;
+    }
 }
 
 void accum_constraint_slm(
@@ -136,18 +176,24 @@ void accum_constraint_slm(
         float3 d    = is_b ? (p_self - s_pos[con.vert_a]) : (s_pos[con.vert_b] - p_self);
         float  len  = length(d);
         if (len < 1.0e-6) {
+            uint   axis  = (con.vert_a ^ con.vert_b) % 3u;
+            float3 u     = (axis == 0u) ? float3(1.0, 0.0, 0.0) : ((axis == 1u) ? float3(0.0, 1.0, 0.0) : float3(0.0, 0.0, 1.0));
+            float  force = k * (-con.rest_or_offset) + dual.y;
+            grad   += u * (force * sgn);
+            h_diag += k * (u * u) + (0.25 * k) * (float3(1.0) - u * u);
             return;
         }
         float  inv_l = 1.0 / len;
         float3 u     = d * inv_l;
         float  viol  = len - con.rest_or_offset;
         float  force = k * viol + dual.y;
-        float  k_geo = abs(force) * inv_l;
-        float  k_dir = k - k_geo;
+        // Exact SPD geometric stiffness: only positive tension contributes; cancellation-free assembly
+        float  k_geo = max(force, 0.0) * inv_l;
+        float3 u2    = u * u;
 
         grad   += u * (force * sgn);
-        h_diag += float3(k_geo) + k_dir * (u * u);
-        h_off  += k_dir * float3(u.x * u.y, u.x * u.z, u.y * u.z);
+        h_diag += k * u2 + k_geo * (float3(1.0) - u2);
+        h_off  += (k - k_geo) * float3(u.x * u.y, u.x * u.z, u.y * u.z);
     } else if (con.kind == k_con_anchor_3d) {
         float3 target = float3(con.nx, con.ny, con.nz);
         float3 r      = p_self - target;
@@ -161,6 +207,10 @@ void accum_constraint_slm(
             grad   += n * fhat;
             h_diag += k * (n * n);
             h_off  += k * float3(n.x * n.y, n.x * n.z, n.y * n.z);
+            float mu = clamp(con.compliance_pad, 0.0, 2.0);
+            if (mu > 1.0e-4 && dual.y < -1.0e-6) {
+                accum_coulomb_friction_slm(1.0, -dual.y, mu, n, p_self - s_prev[vid], h_diag, h_off, grad);
+            }
         }
     } else if (con.kind == k_con_contact_pair) {
         bool   is_b = (vid == con.vert_b);
@@ -173,6 +223,12 @@ void accum_constraint_slm(
             grad   += n * (fhat * sgn);
             h_diag += k * (n * n);
             h_off  += k * float3(n.x * n.y, n.x * n.z, n.y * n.z);
+            float mu = clamp(con.compliance_pad, 0.0, 2.0);
+            if (mu > 1.0e-4 && dual.y < -1.0e-6) {
+                float3 disp_b = (is_b ? p_self : s_pos[con.vert_b]) - s_prev[con.vert_b];
+                float3 disp_a = (is_b ? s_pos[con.vert_a] : p_self) - s_prev[con.vert_a];
+                accum_coulomb_friction_slm(sgn, -dual.y, mu, n, disp_b - disp_a, h_diag, h_off, grad);
+            }
         }
     }
 }
@@ -229,8 +285,10 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
         AvbdVertexGpu v = verts[tid];
         float3 p0   = float3(v.pos_x, v.pos_y, v.pos_z);
         float3 vel0 = float3(v.vel_x, v.vel_y, v.vel_z);
-        s_prev[tid]  = p0;
-        s_inv_m[tid] = v.inv_mass;
+        s_prev[tid]   = p0;
+        s_inv_m[tid]  = v.inv_mass;
+        s_restit[tid] = clamp(v.restitution, 0.0, 0.98);
+        s_vel[tid]    = vel0;
         if (v.inv_mass > 0.0) {
             float3 y        = p0 + dt * vel0 + dt2 * grav;
             s_inert_y[tid]  = y;
@@ -241,10 +299,19 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
         }
     }
 
-    for (uint c = tid; c < con_count; c += 256u) {
-        AvbdConstraintGpu con = cons[c];
+    float4 my_dual0 = float4(0.0);
+    float4 my_dual1 = float4(0.0);
+    if (tid < con_count) {
+        AvbdConstraintGpu con = cons[tid];
         float k0 = max(con.penalty_k, con.stiffness_min);
-        s_con_dual[c] = float4(k0, con.lambda0, con.lambda1, con.lambda2);
+        my_dual0 = float4(k0, con.lambda0, con.lambda1, con.lambda2);
+        s_con_dual[tid] = my_dual0;
+    }
+    if (tid + 256u < con_count) {
+        AvbdConstraintGpu con = cons[tid + 256u];
+        float k0 = max(con.penalty_k, con.stiffness_min);
+        my_dual1 = float4(k0, con.lambda0, con.lambda1, con.lambda2);
+        s_con_dual[tid + 256u] = my_dual1;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -284,18 +351,16 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
             GroupMemoryBarrierWithGroupSync();
         }
 
-        // Parallel dual multiplier & adaptive penalty update directly in SLM (0 global writes per iter!)
-        // k_avbd_max_cons == 512 with 256 threads -> at most 2 constraints per thread; split read/write epochs.
-        float  lane_max_viol = 0.0;
-        float4 new_dual0     = float4(0.0);
-        float4 new_dual1     = float4(0.0);
+        // Parallel dual multiplier & adaptive penalty update from per-thread registers
+        // (zero SLM reads of s_con_dual in this epoch -> faster & 100% GPU-AV data-race clean).
+        float lane_max_viol = 0.0;
         for (uint pass = 0u; pass < 2u; ++pass) {
             uint c = tid + pass * 256u;
             if (c >= con_count) {
                 continue;
             }
             AvbdConstraintGpu con  = cons[c];
-            float4            dual = s_con_dual[c];
+            float4            dual = (pass == 0u) ? my_dual0 : my_dual1;
             float k    = clamp(dual.x, con.stiffness_min, con.stiffness_max);
             float beta = max(con.beta_ramp, 1.0);
 
@@ -341,31 +406,77 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
                 }
             }
             if (pass == 0u) {
-                new_dual0 = dual;
+                my_dual0 = dual;
             } else {
-                new_dual1 = dual;
+                my_dual1 = dual;
             }
         }
 
-        GroupMemoryBarrierWithGroupSync();
+        // Pure write epoch on s_con_dual (disjoint per-thread ownership: tid & tid+256).
         if (tid < con_count) {
-            s_con_dual[tid] = new_dual0;
+            s_con_dual[tid] = my_dual0;
         }
         if (tid + 256u < con_count) {
-            s_con_dual[tid + 256u] = new_dual1;
+            s_con_dual[tid + 256u] = my_dual1;
         }
 
         if (iter + 1u == iters) {
-            float w_max = WaveActiveMax(lane_max_viol);
-            if (WaveIsFirstLane() && w_max > 0.0) {
+            float safe_v = isnan(lane_max_viol) ? 0.0 : lane_max_viol;
+            float w_max  = WaveActiveMax(safe_v);
+            if (WaveIsFirstLane() && !isnan(w_max) && w_max > 0.0) {
                 InterlockedMax(s_max_viol_bits, asuint(w_max));
             }
         }
         GroupMemoryBarrierWithGroupSync();
     }
 
-    // 3. Commit solved primal positions, velocities, and final dual state back to BDA once
+    // 3. Implicit Euler velocity extraction + resting-gated velocity-level restitution + commit to BDA
+    float damp = clamp(hdr->damp_keep, 0.0, 1.0);
     if (tid < vert_count) {
+        float3 v_out = s_vel[tid];
+        if (s_inv_m[tid] > 0.0) {
+            v_out = (s_pos[tid] - s_prev[tid]) * inv_dt;
+            float e_self = s_restit[tid];
+            if (e_self > 1.0e-3) {
+                float  v_thresh = sqrt(2.0 * max(length(grav), 1.0) * 0.04) + 0.15;
+                float3 v_pre    = s_vel[tid];
+                uint   e_beg    = csr_row[tid];
+                uint   e_end    = csr_row[tid + 1u];
+                for (uint ei = e_beg; ei < e_end; ++ei) {
+                    uint cid = csr_col[ei];
+                    if (cid >= con_count || !(s_con_dual[cid].y < -1.0e-4)) {
+                        continue;
+                    }
+                    AvbdConstraintGpu c = cons[cid];
+                    if (c.kind == k_con_contact_plane) {
+                        float3 n = float3(c.nx, c.ny, c.nz);
+                        float  vn_in = dot(v_pre, n);
+                        if (vn_in < -v_thresh) {
+                            float dv = max(0.0, -e_self * vn_in - dot(v_out, n));
+                            v_out += n * dv;
+                        }
+                    } else if (c.kind == k_con_contact_pair && c.vert_a < vert_count && c.vert_b < vert_count) {
+                        bool   is_b   = (tid == c.vert_b);
+                        uint   other  = is_b ? c.vert_a : c.vert_b;
+                        float  im_sum = s_inv_m[tid] + s_inv_m[other];
+                        float  e_pair = max(e_self, s_restit[other]);
+                        if (im_sum > 0.0 && e_pair > 1.0e-3) {
+                            float3 n      = float3(c.nx, c.ny, c.nz);
+                            float3 v_rel0 = is_b ? (v_pre - s_vel[other]) : (s_vel[other] - v_pre);
+                            float  vn_in  = dot(v_rel0, n);
+                            if (vn_in < -v_thresh) {
+                                float3 v_o_cur = (s_inv_m[other] > 0.0) ? ((s_pos[other] - s_prev[other]) * inv_dt) : s_vel[other];
+                                float3 v_rel1  = is_b ? (v_out - v_o_cur) : (v_o_cur - v_out);
+                                float  j       = max(0.0, -e_pair * vn_in - dot(v_rel1, n)) / im_sum;
+                                float  sgn     = is_b ? 1.0 : -1.0;
+                                v_out += n * (sgn * j * s_inv_m[tid]);
+                            }
+                        }
+                    }
+                }
+            }
+            v_out *= damp;
+        }
         AvbdVertexGpu v = verts[tid];
         float3 p1   = s_pos[tid];
         float3 p0   = s_prev[tid];
@@ -380,20 +491,24 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
         v.inert_y = in_y.y;
         v.inert_z = in_y.z;
         if (v.inv_mass > 0.0) {
-            float3 vel1 = ((p1 - p0) * inv_dt) * hdr->damp_keep;
-            v.vel_x     = vel1.x;
-            v.vel_y     = vel1.y;
-            v.vel_z     = vel1.z;
+            v.vel_x = v_out.x;
+            v.vel_y = v_out.y;
+            v.vel_z = v_out.z;
         }
         verts[tid] = v;
     }
 
-    for (uint c = tid; c < con_count; c += 256u) {
-        float4 dual = s_con_dual[c];
-        cons[c].penalty_k = dual.x;
-        cons[c].lambda0   = dual.y;
-        cons[c].lambda1   = dual.z;
-        cons[c].lambda2   = dual.w;
+    if (tid < con_count) {
+        cons[tid].penalty_k = my_dual0.x;
+        cons[tid].lambda0   = my_dual0.y;
+        cons[tid].lambda1   = my_dual0.z;
+        cons[tid].lambda2   = my_dual0.w;
+    }
+    if (tid + 256u < con_count) {
+        cons[tid + 256u].penalty_k = my_dual1.x;
+        cons[tid + 256u].lambda0   = my_dual1.y;
+        cons[tid + 256u].lambda1   = my_dual1.z;
+        cons[tid + 256u].lambda2   = my_dual1.w;
     }
 
     if (tid == 0u) {

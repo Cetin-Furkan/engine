@@ -27,7 +27,7 @@ const LapseCard g_lapse_truth_cards[] = {
     },
     {
         .id = 302u, .act = ACT_TRUTH, .speaker = CHAR_BLACKBOX,
-        .priority = 90u, .req_flags = LFLAG_CLUE_PACT, .forbid_flags = LFLAG_FLEET_ARRIVED, .min_turn = 20u,
+        .priority = 90u, .req_flags = LFLAG_CLUE_PACT, .forbid_flags = LFLAG_FLEET_ARRIVED | LFLAG_BURNED_BOX, .min_turn = 20u,
         .prompt = "Final decrypted tape from Great Sage Vander on Escape Ark #1: 'Haha, the peasants are choking in dust! Tell our grandkids we were heroes who fought evil robots! Pass the caviar!'",
         .left = {
             .label = "Broadcast it live to EVERY dome on Mars!",
@@ -45,12 +45,31 @@ const LapseCard g_lapse_truth_cards[] = {
         },
     },
     {
+        .id = 308u, .act = ACT_TRUTH, .speaker = CHAR_SI_WARDEN,
+        .priority = 90u, .req_flags = LFLAG_CLUE_PACT | LFLAG_BURNED_BOX, .forbid_flags = LFLAG_FLEET_ARRIVED, .min_turn = 20u,
+        .prompt = "You erased the Black Box for Vance, yet A.E.G.I.S.-7's deep-space radar flares crimson! 'Mars Orbital Override Fleet detected inbound. Even without your recording, Vance fears what you saw inside the vaults.'",
+        .left = {
+            .label = "Transmit vault vitals to Mars anyway!",
+            .delta = { +4, +10, +8, -12 },
+            .set_flags = LFLAG_FLEET_ARRIVED | LFLAG_VANCE_PANIC,
+            .next_card_id = 303u,
+            .toast = "Without Vander's tape, Mars splinters — half doubt, half march!",
+        },
+        .right = {
+            .label = "Stay silent and await Vance's flagship",
+            .delta = { 0, -6, -6, +10 },
+            .set_flags = LFLAG_FLEET_ARRIVED,
+            .next_card_id = 303u,
+            .toast = "Vance's cruisers darken Earth's upper atmosphere.",
+        },
+    },
+    {
         .id = 303u, .act = ACT_TRUTH, .speaker = CHAR_SENATOR,
         .priority = 94u, .req_flags = LFLAG_FLEET_ARRIVED, .forbid_flags = 0u, .min_turn = 20u,
         .prompt = "RED ALERT! High Councilor Vance's flagship drops out of orbit! 'Pull the plug on A.E.G.I.S.-7 right now, wipe the vaults, and I will name YOU the next Great Sage of Mars and Earth!'",
         .left = {
             .label = "Never! Stand with Earth & A.E.G.I.S.!",
-            .delta = { +8, +10, +10, -10 },
+            .delta = { +4, +6, +6, -6 },
             .next_card_id = 304u,
             .toast = "A.E.G.I.S.-7 raises the planetary shield! 'At last, a worthy child.'",
         },

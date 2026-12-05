@@ -270,6 +270,7 @@ static void print_worlds_usage(const char *prog) {
            "  --world=7  [Hybrid  | C23 Builder   | Tab=open  ] Procedural Kinetic Cathedral & Polyring Cascade\n"
            "  --world=8  [3D/Map  | RelPtr2D+SSD  | Tab=locked] Baklan & Beşparmak Dağı Real DEM + Satellite Map\n"
            "  --world=9  [Sandbox | Full 3D/2D/Hyb| Tab=open  ] Interactive Full Sandbox (opening.world + sheet + Plots)\n"
+           "  --world=showcase | furnace | lights | kinetic | sanctuary   Curated v0.4.0 PBR/GI/Physics showcase worlds\n"
            "  --world=<path.world>                              Load a custom .world DSL scene file on top of the engine\n"
            "  --model=<path.blend|.glb|.gltf>                   Load a Blender .blend or glTF 2.0 PBR model with full ECS hierarchy\n"
            "  --image=<path.png|jpg>                            Load a custom bird's-eye image overlay into World 8 (50%% transparent)\n",
@@ -438,6 +439,21 @@ static int demo_configure(int argc, char **argv) {
             explicit_world = true;
         } else if (strcmp(val, "wuestebach") == 0) {
             custom_path    = "examples/demo/world/wuestebach.world";
+            explicit_world = true;
+        } else if (strcmp(val, "showcase") == 0) {
+            custom_path    = "examples/demo/world/showcase.world";
+            explicit_world = true;
+        } else if (strcmp(val, "furnace") == 0 || strcmp(val, "ssr") == 0) {
+            custom_path    = "examples/demo/world/pbr_furnace_ssr.world";
+            explicit_world = true;
+        } else if (strcmp(val, "lights") == 0 || strcmp(val, "tiled_cathedral") == 0) {
+            custom_path    = "examples/demo/world/tiled_lights_cathedral.world";
+            explicit_world = true;
+        } else if (strcmp(val, "kinetic") == 0 || strcmp(val, "avbd_lab") == 0) {
+            custom_path    = "examples/demo/world/avbd_kinetic_lab.world";
+            explicit_world = true;
+        } else if (strcmp(val, "sanctuary") == 0) {
+            custom_path    = "examples/demo/world/cinematic_sanctuary.world";
             explicit_world = true;
         } else if (has_world_suffix_or_sep(val)) {
             custom_path    = val;
@@ -694,10 +710,11 @@ static uint8_t demo_route_key(uint32_t key) {
             key == KEY_B || key == KEY_ENTER || key == KEY_KPENTER) {
             return ENGINE_KEY_TAP;
         }
-    } else if (key == KEY_W || key == KEY_U || key == KEY_I ||
-               key == KEY_O || key == KEY_P || key == KEY_N || key == KEY_B ||
-               key == KEY_LEFTBRACE || key == KEY_RIGHTBRACE ||
-               key == KEY_SEMICOLON || key == KEY_APOSTROPHE) {
+    } else if (!policy_active()->sealed &&
+               (key == KEY_W || key == KEY_U || key == KEY_I ||
+                key == KEY_O || key == KEY_P || key == KEY_N || key == KEY_B ||
+                key == KEY_LEFTBRACE || key == KEY_RIGHTBRACE ||
+                key == KEY_SEMICOLON || key == KEY_APOSTROPHE)) {
         return ENGINE_KEY_TAP;
     }
     KeyRoute route = policy_route(policy_active(), (uint16_t)key, demo_shift_down());
@@ -757,7 +774,7 @@ static bool demo_key(uint32_t key, EngineKeyContext *ctx) {
     if (key == KEY_SPACE) {
         return demo_shift_down() ? world_gizmo_toggle_space() : world_gizmo_cycle_mode();
     }
-    if (!terrain_is_active()) {
+    if (!terrain_is_active() && !policy_active()->sealed) {
         if (key == KEY_W) {
             return world_gizmo_set_mode(GIZMO_MODE_TRANSLATE);
         }

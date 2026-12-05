@@ -215,8 +215,14 @@ void ecs_destroy(EcsWorld *w, EcsEntity e) {
     // Reparent all direct children to root preserving their exact world pose
     while (w->first_child[d] != ECS_NULL_ENTITY) {
         EcsEntity ch = w->first_child[d];
-        (void)ecs_set_parent(w, ch, ECS_NULL_ENTITY, true);
+        if (!ecs_set_parent(w, ch, ECS_NULL_ENTITY, true)) {
+            w->first_child[d] = ECS_NULL_ENTITY;
+            break;
+        }
         d = ecs_dense_index(w, e);
+        if (d == ECS_INVALID_DENSE) {
+            return;
+        }
     }
 
     // O(1) swap-remove in dense SoA arrays

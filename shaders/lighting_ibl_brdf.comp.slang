@@ -15,12 +15,7 @@ struct BrdfLutPush {
 static const float k_lut_pi = 3.14159265359;
 
 float radical_inverse_vdc(uint bits) {
-    bits = (bits << 16u) | (bits >> 16u);
-    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
-    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
-    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
-    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
-    return float(bits) * 2.3283064365386963e-10;
+    return float(reversebits(bits)) * 2.3283064365386963e-10;
 }
 
 float2 hammersley_2d(uint i, uint n) {
@@ -35,12 +30,13 @@ float3 importance_sample_ggx(float2 xi, float roughness) {
     return float3(cos(phi) * sin_t, sin(phi) * sin_t, cos_t);
 }
 
+// Exact Heitz height-correlated Smith GGX shadowing-masking G2 (matches direct V_SmithGGXCorrelated)
 float geom_smith_ibl(float ndv, float ndl, float roughness) {
     float a  = roughness * roughness;
-    float k  = (a * a) * 0.5;
-    float gv = ndv / max(ndv * (1.0 - k) + k, 1.0e-5);
-    float gl = ndl / max(ndl * (1.0 - k) + k, 1.0e-5);
-    return gv * gl;
+    float a2 = max(a * a, 1.0e-5);
+    float gv = ndl * sqrt(ndv * ndv * (1.0 - a2) + a2);
+    float gl = ndv * sqrt(ndl * ndl * (1.0 - a2) + a2);
+    return (2.0 * ndl * ndv) / max(gv + gl, 1.0e-5);
 }
 
 [shader("compute")]

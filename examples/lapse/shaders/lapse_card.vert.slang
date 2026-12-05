@@ -26,8 +26,8 @@ VsOut main(uint vid : SV_VertexID) {
         float2(-1.0, -1.0), float2( 1.0,  1.0), float2(-1.0,  1.0),
     };
     float2 c = k_corners[vid % 6u];
-    // Expand 26px around card for elevated soft drop shadow
-    float2 local = c * (pc.half_px + float2(26.0, 26.0));
+    // Expand quad generously (30px horizontal, 40px vertical) so the +12px/+24px soft drop shadow is never clipped
+    float2 local = c * (pc.half_px + float2(30.0, 40.0));
     float  cs = cos(pc.rot_rad);
     float  sn = sin(pc.rot_rad);
     float2 rot_p = float2(local.x * cs - local.y * sn,

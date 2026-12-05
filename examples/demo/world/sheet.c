@@ -647,9 +647,11 @@ static int write_all(const char *path, const char *body, size_t used) {
     return 0;
 }
 
-static void rebase_soft(Soft *p) {
+static void soft_save_origin(const Soft *p, float *out_ox, float *out_oy) {
     uint32_t count = p->cols * p->rows;
     if (!p->alive || count == 0u) {
+        *out_ox = p->ox;
+        *out_oy = p->oy;
         return;
     }
     float cx = 0.0f;
@@ -658,35 +660,16 @@ static void rebase_soft(Soft *p) {
         cx += p->x[k];
         cy += p->y[k];
     }
-    cx /= (float)count;
-    cy /= (float)count;
-    p->ox = cx;
-    p->oy = cy;
-    for (uint32_t r = 0; r < p->rows; ++r) {
-        for (uint32_t c = 0; c < p->cols; ++c) {
-            uint32_t k = r * p->cols + c;
-            float lx = ((float)c - (float)(p->cols - 1u) * 0.5f) * p->spacing;
-            float ly = ((float)r - (float)(p->rows - 1u) * 0.5f) * p->spacing;
-            p->rx[k] = lx;
-            p->ry[k] = ly;
-            p->x[k] = cx + lx;
-            p->y[k] = cy + ly;
-            p->vx[k] = 0.0f;
-            p->vy[k] = 0.0f;
-        }
-    }
-    p->awake = false;
+    *out_ox = cx / (float)count;
+    *out_oy = cy / (float)count;
 }
 
 int sheet_save_path(const char *path) {
     if (!s_ready || path == nullptr) {
         return 0;
     }
-    for (uint32_t i = 0; i < k_soft_cap; ++i) {
-        if (s_sheet.soft[i].alive) {
-            rebase_soft(&s_sheet.soft[i]);
-        }
-    }
+    // Preserve live soft-body deformation in memory (never destructively flatten via rebase_soft)
+    // and serialize full physics parameters (gravity, bounds, fixed, bounce, spring, damp).
     char body[8192];
     size_t used = 0;
     int step = snprintf(body, sizeof body,
@@ -695,32 +678,84 @@ int sheet_save_path(const char *path) {
         return -1;
     }
     used = (size_t)step;
+    if (s_sheet.has_gravity) {
+        step = snprintf(body + used, sizeof body - used, "gravity %.9g %.9g\n",
+                        (double)s_sheet.gx, (double)s_sheet.gy);
+        if (step < 0 || (size_t)step >= sizeof body - used) {
+            return -1;
+        }
+        used += (size_t)step;
+    }
+    if (s_sheet.has_bounds) {
+        step = snprintf(body + used, sizeof body - used, "bounds %.9g %.9g\n",
+                        (double)s_sheet.bound_x, (double)s_sheet.bound_y);
+        if (step < 0 || (size_t)step >= sizeof body - used) {
+            return -1;
+        }
+        used += (size_t)step;
+    }
     for (uint32_t i = 0; i < k_rigid_cap; ++i) {
         const Rigid *b = &s_sheet.rigid[i];
         if (!b->alive) {
             continue;
         }
-        step = snprintf(body + used, sizeof body - used, "rigid %.9g %.9g %.9g %.9g %.9g\n",
+        step = snprintf(body + used, sizeof body - used,
+                        "rigid %.9g %.9g %.9g %.9g %.9g%s",
                         (double)b->x, (double)b->y, (double)b->hx, (double)b->hy,
-                        (double)(b->yaw / k_deg));
+                        (double)(b->yaw / k_deg),
+                        b->fixed ? " fixed" : "");
         if (step < 0 || (size_t)step >= sizeof body - used) {
             fprintf(stderr, "[Sheet] The sheet does not fit.\n");
             return -1;
         }
         used += (size_t)step;
+        if (b->bounce > 0.0f) {
+            step = snprintf(body + used, sizeof body - used, " bounce %.9g", (double)b->bounce);
+            if (step < 0 || (size_t)step >= sizeof body - used) {
+                return -1;
+            }
+            used += (size_t)step;
+        }
+        if (used + 2u > sizeof body) {
+            return -1;
+        }
+        body[used++] = '\n';
+        body[used] = '\0';
     }
     for (uint32_t i = 0; i < k_soft_cap; ++i) {
         const Soft *p = &s_sheet.soft[i];
         if (!p->alive) {
             continue;
         }
-        step = snprintf(body + used, sizeof body - used, "soft %.9g %.9g %u %u %.9g\n",
-                        (double)p->ox, (double)p->oy, p->cols, p->rows, (double)p->spacing);
+        float save_ox = p->ox, save_oy = p->oy;
+        soft_save_origin(p, &save_ox, &save_oy);
+        step = snprintf(body + used, sizeof body - used, "soft %.9g %.9g %u %u %.9g",
+                        (double)save_ox, (double)save_oy, p->cols, p->rows, (double)p->spacing);
         if (step < 0 || (size_t)step >= sizeof body - used) {
             fprintf(stderr, "[Sheet] The sheet does not fit.\n");
             return -1;
         }
         used += (size_t)step;
+        if (p->spring > 0.0f) {
+            step = snprintf(body + used, sizeof body - used, " spring %.9g", (double)p->spring);
+            if (step < 0 || (size_t)step >= sizeof body - used) return -1;
+            used += (size_t)step;
+        }
+        if (p->damp > 0.0f) {
+            step = snprintf(body + used, sizeof body - used, " damp %.9g", (double)p->damp);
+            if (step < 0 || (size_t)step >= sizeof body - used) return -1;
+            used += (size_t)step;
+        }
+        if (p->bounce > 0.0f) {
+            step = snprintf(body + used, sizeof body - used, " bounce %.9g", (double)p->bounce);
+            if (step < 0 || (size_t)step >= sizeof body - used) return -1;
+            used += (size_t)step;
+        }
+        if (used + 2u > sizeof body) {
+            return -1;
+        }
+        body[used++] = '\n';
+        body[used] = '\0';
     }
     for (uint32_t i = 0; i < k_dyn_cap; ++i) {
         const Dyn *d = &s_sheet.dyn[i];
@@ -1911,10 +1946,7 @@ static bool any_hot(void) {
     Poly solids[k_poly_cap];
     uint32_t n = gather(solids);
     for (uint32_t i = 0; i < n; ++i) {
-        if (solids[i].fixed) {
-            continue;
-        }
-        if (hypotf(*solids[i].vx, *solids[i].vy) >= k_sleep) {
+        if (!solids[i].fixed && hypotf(*solids[i].vx, *solids[i].vy) >= k_sleep) {
             return true;
         }
         for (uint32_t j = i + 1u; j < n; ++j) {
@@ -2051,7 +2083,21 @@ bool sheet_integrate(float dt) {
                             }
                             float nx = 0.0f, ny = 0.0f, offset = 0.0f;
                             bool  emit = false;
-                            if (fabsf(lx) <= hx_s) {
+                            if (fabsf(lx) <= hx_s && fabsf(ly) <= hy_s) {
+                                // Deep penetration inside fixed box: eject along shallowest face
+                                if ((hx_s - fabsf(lx)) < (hy_s - fabsf(ly))) {
+                                    float sgn = (lx >= 0.0f) ? 1.0f : -1.0f;
+                                    nx     = ux * sgn;
+                                    ny     = uy * sgn;
+                                    offset = b->x * nx + b->y * ny + hx_s;
+                                } else {
+                                    float sgn = (ly >= 0.0f) ? 1.0f : -1.0f;
+                                    nx     = vx * sgn;
+                                    ny     = vy * sgn;
+                                    offset = b->x * nx + b->y * ny + hy_s;
+                                }
+                                emit = true;
+                            } else if (fabsf(lx) <= hx_s) {
                                 float sgn = (ly >= 0.0f) ? 1.0f : -1.0f;
                                 nx     = vx * sgn;
                                 ny     = vy * sgn;

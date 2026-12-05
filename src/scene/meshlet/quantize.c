@@ -1,3 +1,4 @@
+#include "gold/gold_cpu.h"
 #include "scene/scene.h"
 #include <math.h>
 
@@ -11,68 +12,24 @@ static float clampf_range(float v, float lo, float hi) {
     return v;
 }
 
-static float sign_not_zero(float v) {
-    return v >= 0.0f ? 1.0f : -1.0f;
-}
-
 void scene_oct_encode_snorm16(float nx, float ny, float nz, int16_t out_oct[2]) {
     if (out_oct == nullptr) {
         return;
     }
     float len2 = nx * nx + ny * ny + nz * nz;
-    if (len2 > 1.0e-16f) {
-        float inv_len = 1.0f / sqrtf(len2);
-        nx *= inv_len;
-        ny *= inv_len;
-        nz *= inv_len;
-    } else {
+    if (len2 <= 1.0e-16f) {
         nx = 0.0f;
         ny = 1.0f;
         nz = 0.0f;
     }
-
-    float inv_l1 = 1.0f / (fabsf(nx) + fabsf(ny) + fabsf(nz));
-    float ox = nx * inv_l1;
-    float oy = ny * inv_l1;
-    if (nz < 0.0f) {
-        float tx = (1.0f - fabsf(oy)) * sign_not_zero(ox);
-        float ty = (1.0f - fabsf(ox)) * sign_not_zero(oy);
-        ox = tx;
-        oy = ty;
-    }
-
-    ox = clampf_range(ox, -1.0f, 1.0f);
-    oy = clampf_range(oy, -1.0f, 1.0f);
-    out_oct[0] = (int16_t)lrintf(ox * 32767.0f);
-    out_oct[1] = (int16_t)lrintf(oy * 32767.0f);
+    gold_oct_encode_snorm16(nx, ny, nz, out_oct);
 }
 
 void scene_oct_decode_snorm16(const int16_t oct[2], float out_nrm[3]) {
     if (oct == nullptr || out_nrm == nullptr) {
         return;
     }
-    float ex = clampf_range((float)oct[0] / 32767.0f, -1.0f, 1.0f);
-    float ey = clampf_range((float)oct[1] / 32767.0f, -1.0f, 1.0f);
-    float vx = ex;
-    float vy = ey;
-    float vz = 1.0f - fabsf(ex) - fabsf(ey);
-    if (vz < 0.0f) {
-        float tx = (1.0f - fabsf(vy)) * sign_not_zero(vx);
-        float ty = (1.0f - fabsf(vx)) * sign_not_zero(vy);
-        vx = tx;
-        vy = ty;
-    }
-    float len2 = vx * vx + vy * vy + vz * vz;
-    if (len2 > 1.0e-16f) {
-        float inv_len = 1.0f / sqrtf(len2);
-        out_nrm[0] = vx * inv_len;
-        out_nrm[1] = vy * inv_len;
-        out_nrm[2] = vz * inv_len;
-    } else {
-        out_nrm[0] = 0.0f;
-        out_nrm[1] = 1.0f;
-        out_nrm[2] = 0.0f;
-    }
+    gold_oct_decode_snorm16(oct[0], oct[1], out_nrm);
 }
 
 void scene_quantize_pos16(const float pos[3], const float origin[3], const float scale[3],

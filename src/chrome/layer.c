@@ -290,9 +290,9 @@ void chrome_hit_test(
     if (edges) {
         uint32_t band = spec->resize_band;
         bool left   = (uint32_t)wx < band;
-        bool right  = wx >= (int32_t)surf_w - (int32_t)band;
+        bool right  = (band >= surf_w) || ((uint32_t)wx >= surf_w - band);
         bool top    = (uint32_t)wy < band;
-        bool bottom = wy >= (int32_t)surf_h - (int32_t)band;
+        bool bottom = (band >= surf_h) || ((uint32_t)wy >= surf_h - band);
         uint32_t edge = 0;
         if (top && left) {
             edge = 5;

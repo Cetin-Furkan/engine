@@ -207,9 +207,10 @@ void backend_gpu_record_filter(VkCommandBuffer cmd) {
 
     const bool can_batch = (g_backend.filter_batch_buf.map != nullptr &&
                             g_backend.filter_batch_buf.address != 0ull);
-    uint32_t batch_slot = g_backend.filter_batch_slot;
-    uint32_t job_count  = 0u;
-    bool     any_ran    = false;
+    uint32_t batch_slot     = g_backend.filter_batch_slot;
+    uint32_t batches_used   = 0u;
+    uint32_t job_count      = 0u;
+    bool     any_ran        = false;
 
     if (!can_batch) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_backend.comp_pipe);
@@ -220,6 +221,15 @@ void backend_gpu_record_filter(VkCommandBuffer cmd) {
         bool is_dirty = (g_backend.slot_dirty[slot] != 0u) ||
                         (slot < 64u && (mask & (1ull << slot)) != 0ull);
         if (!is_dirty) {
+            continue;
+        }
+        // Preserve overflow dirty slots for the next frame instead of wrapping into an in-flight batch slot.
+        if (can_batch && batches_used >= k_backend_indirect_slots) {
+            g_backend.slot_dirty[slot] = 1u;
+            g_backend.dirty_slot_count++;
+            if (slot < 64u) {
+                g_backend.dirty_slots_mask |= (1ull << slot);
+            }
             continue;
         }
         g_backend.slot_dirty[slot] = 0u;
@@ -262,6 +272,7 @@ void backend_gpu_record_filter(VkCommandBuffer cmd) {
             if (job_count >= k_backend_filter_batch_cap) {
                 flush_filter_batch(cmd, batch_slot, job_count);
                 batch_slot++;
+                batches_used++;
                 job_count = 0u;
                 any_ran   = true;
             }

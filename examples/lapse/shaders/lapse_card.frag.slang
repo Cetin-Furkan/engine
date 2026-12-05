@@ -233,7 +233,8 @@ float3 draw_portrait(float2 p, uint cid, float t, float swipe, float3 accent, fl
         // Live scrolling gentle heartbeat / lullaby wave inside screen!
         float2 wp = q - float2(0.0, -0.02);
         float wx = wp.x * 9.0 - t * 3.2;
-        float wy = sin(wx) * 0.045 + exp(-pow(frac(wx * 0.25) - 0.5, 2.0) * 90.0) * 0.095;
+        float pulse_d = frac(wx * 0.25) - 0.5;
+        float wy = sin(wx) * 0.045 + exp(-(pulse_d * pulse_d) * 90.0) * 0.095;
         float wave_d = abs(wp.y + wy) - 0.015;
         col = lerp(col, float3(0.32, 0.98, 0.78), fill_mask(max(scr, wave_d)));
         // Cute medical cross emblem on forehead

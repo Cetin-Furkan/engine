@@ -306,7 +306,7 @@ GizmoHandle gizmo_pick_handle(const GizmoState *st, const EcsWorld *w, EcsEntity
             float s = 0.0f;
             float t = 0.0f;
             float d = ray_axis_closest(ray, pivot, axes[a], &s, &t);
-            if (s >= sc * 0.14f && s <= sc * 1.15f && d <= pick_r && t < best_t) {
+            if (t >= 0.0f && s >= sc * 0.14f && s <= sc * 1.15f && d <= pick_r && t < best_t) {
                 best_t = t;
                 best   = (GizmoHandle)(GIZMO_HANDLE_X + a);
             }
@@ -329,7 +329,7 @@ GizmoHandle gizmo_pick_handle(const GizmoState *st, const EcsWorld *w, EcsEntity
                 hit[0] - ray->origin[0], hit[1] - ray->origin[1], hit[2] - ray->origin[2],
             };
             float t = v3_dot(d_ray, ray->dir);
-            if (t < best_t) {
+            if (t >= 0.0f && t < best_t) {
                 best_t = t;
                 best   = (GizmoHandle)(GIZMO_HANDLE_X + a);
             }

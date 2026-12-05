@@ -99,8 +99,9 @@ float4 main(
             float bmask = saturate(body_a - inner);
             float3 brgb = srgb3(border_rgba.rgb);
             float ba    = border_rgba.a * bmask;
-            rgb   = lerp(rgb, brgb, ba / max(alpha + ba * (1.0 - alpha), 1.0e-4));
-            alpha = max(alpha, ba);
+            float comb_a = alpha + ba * (1.0 - alpha);
+            rgb   = lerp(rgb, brgb, ba / max(comb_a, 1.0e-4));
+            alpha = comb_a;
         }
 
         // Composite drop shadow behind body

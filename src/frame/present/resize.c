@@ -314,7 +314,11 @@ int queue_chrome_repaint(WaylandContext *wl, VulkanContext *vk) {
     }
     int prepared = bar_prepare(wl, vk, true);
     if (prepared == 1) {
-        return wayland_queue_bar_commit(wl);
+        int qrc = wayland_queue_bar_commit(wl);
+        if (qrc != 0) {
+            bar_drop_unsent(wl, vk);
+        }
+        return qrc;
     }
     if (prepared == 0) {
         return -EAGAIN;

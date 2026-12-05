@@ -68,7 +68,8 @@ typedef struct LightingSsrState {
     VkPipeline            pipe_hdr_mip;
     VkDescriptorSetLayout ssr_dsl;
     VkPipelineLayout      ssr_layout;
-    VkPipeline            pipe_ssr;
+    VkPipeline            pipe_ssr_trace;
+    VkPipeline            pipe_ssr_reuse;
     bool                  pipes_ready;
     bool                  pipes_failed;
 

@@ -1,4 +1,5 @@
 #include "backend/internal.h"
+#include "gold/gold_cpu.h"
 #include "ring/ring.h"
 #include "wayland/wayland.h"
 #include <errno.h>
@@ -208,12 +209,7 @@ static int ssd_tile_cell_exec(GpuMathStreamCell *cell, void *user_ctx) {
 }
 
 static bool node_in_needed_list(uint32_t node_idx, const uint32_t *needed, uint32_t needed_count) {
-    for (uint32_t i = 0u; i < needed_count; ++i) {
-        if (needed[i] == node_idx) {
-            return true;
-        }
-    }
-    return false;
+    return gold_find_u32(needed, needed_count, node_idx) != UINT32_MAX;
 }
 
 static uint64_t pager_gpu_done_point(void) {
@@ -597,11 +593,14 @@ static void pager_mark_slot_dirty_if_dem(uint32_t slot, uint32_t tid, uint64_t *
          g_backend.v2_nodes[tid].has_dem == 0u)) {
         return;
     }
-    if (dirty_mask != nullptr) {
-        *dirty_mask |= (1ull << (slot & 63u));
+    if (slot < 64u) {
+        uint64_t bit = 1ull << slot;
+        if (dirty_mask != nullptr) {
+            *dirty_mask |= bit;
+        }
+        g_backend.dirty_slots_mask |= bit;
     }
-    g_backend.dirty_slots_mask |= (1ull << (slot & 63u));
-    if (slot < backend_slot_cap()) {
+    if (slot < backend_slot_cap() && g_backend.slot_dirty[slot] == 0u) {
         g_backend.slot_dirty[slot] = 1u;
         g_backend.dirty_slot_count++;
     }
@@ -927,10 +926,11 @@ void backend_stream_drain_inflight(void) {
                     if (sqe == nullptr) {
                         break;
                     }
-                    sqe->opcode    = IORING_OP_ASYNC_CANCEL;
-                    sqe->flags     = IORING_ASYNC_CANCEL_ALL;
-                    sqe->addr      = ENG_UD_PAGER_BASE + (uint64_t)c;
-                    sqe->user_data = ENG_UD_PAGER_CANCEL;
+                    sqe->opcode       = IORING_OP_ASYNC_CANCEL;
+                    sqe->flags        = 0u;
+                    sqe->cancel_flags = IORING_ASYNC_CANCEL_ALL;
+                    sqe->addr         = ENG_UD_PAGER_BASE + (uint64_t)c;
+                    sqe->user_data    = ENG_UD_PAGER_CANCEL;
                     cancel_inflight++;
                 }
                 cancel_sent = true;

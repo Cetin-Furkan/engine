@@ -24,8 +24,8 @@ struct SceneHizPush {
 
 [[vk::push_constant]] SceneHizPush pc;
 
-groupshared float s_tile[16][16];
-groupshared float s_tile_b[8][8];
+groupshared float s_tile[16][17];
+groupshared float s_tile_b[8][9];
 
 float load_full_depth_2x2(uint gx0, uint gy0, uint fw, uint fh) {
     int x0 = int(min(gx0 * 2u,      fw - 1u));
@@ -47,24 +47,19 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
         return;
     }
     SceneHizHeader *hdr_ptr = (SceneHizHeader *)pc.hiz_bda;
-    SceneHizHeader hdr      = hdr_ptr[0];
     float *hiz              = (float *)(pc.hiz_bda + 256ull);
-    uint mip_count          = hdr.mip_count;
+    uint mip_count          = hdr_ptr->mip_count;
     if (mip_count == 0u) {
         return;
     }
 
-    // GPU-predicated Phase-2 steady-state skip: if Phase 2 disoccluded 0 meshlets
-    // (phase2_draw_count == 0), s_vis_depth did not change after Phase 1, so skip
-    // re-reading the full-resolution depth buffer and only commit prev_cam in Mode 1.
+    // GPU-predicated Phase-2 steady-state skip
     bool need_rebuild = true;
     if (pc.commit_prev != 0u && pc.cull_slot_bda != 0ull) {
         uint p2_draws = ((uint *)pc.cull_slot_bda)[1];
         need_rebuild = (p2_draws > 0u);
     }
 
-    // 1D linear thread index guarantees subgroup lane (lane ^ 1u) == (lx ^ 1u, ly)
-    // across SIMD8, SIMD16, SIMD32, and Wave64 without 2D swizzle ambiguity.
     uint tid = gtid.x;
     uint lx  = tid & 15u;
     uint ly  = tid >> 4u;
@@ -74,12 +69,12 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
             return;
         }
         // --- Mip 0 (ceil(fw/2) x ceil(fh/2)) --- Reverse-Z min-depth pyramid ---
-        SceneHizMipInfo m0 = hdr.mips[0];
+        SceneHizMipInfo m0 = hdr_ptr->mips[0];
         uint gx0 = wg.x * 16u + lx;
         uint gy0 = wg.y * 16u + ly;
         float d0 = 1.0;
         if (gx0 < m0.width && gy0 < m0.height) {
-            d0 = load_full_depth_2x2(gx0, gy0, hdr.full_width, hdr.full_height);
+            d0 = load_full_depth_2x2(gx0, gy0, hdr_ptr->full_width, hdr_ptr->full_height);
             hiz[m0.offset_floats + gy0 * m0.width + gx0] = d0;
         }
         uint lane = WaveGetLaneIndex();
@@ -93,9 +88,9 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
         s_tile[ly][lx] = (WaveGetLaneCount() >= 8u) ? d0_pair_x : d0;
         GroupMemoryBarrierWithGroupSync();
 
-        // --- Mip 1 (8x8 per workgroup): read s_tile[16][16] -> write s_tile_b[8][8] ---
+        // --- Mip 1 (8x8 per workgroup): read s_tile[16][17] -> write s_tile_b[8][9] ---
         if (mip_count > 1u && lx < 8u && ly < 8u) {
-            SceneHizMipInfo m1 = hdr.mips[1];
+            SceneHizMipInfo m1 = hdr_ptr->mips[1];
             uint gx1 = wg.x * 8u + lx;
             uint gy1 = wg.y * 8u + ly;
             float d1 = 1.0;
@@ -116,10 +111,10 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
         }
         GroupMemoryBarrierWithGroupSync();
 
-        // --- Mip 2 (4x4 per workgroup): read s_tile_b[8][8] -> write s_tile[4][4] ---
+        // --- Mip 2 (4x4 per workgroup) ---
         if (mip_count > 2u && lx < 4u && ly < 4u) {
-            SceneHizMipInfo m1 = hdr.mips[1];
-            SceneHizMipInfo m2 = hdr.mips[2];
+            SceneHizMipInfo m1 = hdr_ptr->mips[1];
+            SceneHizMipInfo m2 = hdr_ptr->mips[2];
             uint gx2 = wg.x * 4u + lx;
             uint gy2 = wg.y * 4u + ly;
             float d2 = 1.0;
@@ -136,10 +131,10 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
         }
         GroupMemoryBarrierWithGroupSync();
 
-        // --- Mip 3 (2x2 per workgroup): read s_tile[4][4] -> write s_tile_b[2][2] ---
+        // --- Mip 3 (2x2 per workgroup) ---
         if (mip_count > 3u && lx < 2u && ly < 2u) {
-            SceneHizMipInfo m2 = hdr.mips[2];
-            SceneHizMipInfo m3 = hdr.mips[3];
+            SceneHizMipInfo m2 = hdr_ptr->mips[2];
+            SceneHizMipInfo m3 = hdr_ptr->mips[3];
             uint gx3 = wg.x * 2u + lx;
             uint gy3 = wg.y * 2u + ly;
             float d3 = 1.0;
@@ -156,10 +151,10 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
         }
         GroupMemoryBarrierWithGroupSync();
 
-        // --- Mip 4 (1x1 per workgroup): read s_tile_b[2][2] ---
+        // --- Mip 4 (1x1 per workgroup) ---
         if (mip_count > 4u && lx == 0u && ly == 0u) {
-            SceneHizMipInfo m3 = hdr.mips[3];
-            SceneHizMipInfo m4 = hdr.mips[4];
+            SceneHizMipInfo m3 = hdr_ptr->mips[3];
+            SceneHizMipInfo m4 = hdr_ptr->mips[4];
             uint gx4 = wg.x;
             uint gy4 = wg.y;
             if (gx4 < m4.width && gy4 < m4.height) {
@@ -176,8 +171,8 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
     // --- Mode 1: Single-workgroup coarse tail reduction for Mip 5 .. (mip_count - 1) ---
     if (need_rebuild) {
         for (uint mip = 5u; mip < mip_count; ++mip) {
-            SceneHizMipInfo src = hdr.mips[mip - 1u];
-            SceneHizMipInfo dst = hdr.mips[mip];
+            SceneHizMipInfo src = hdr_ptr->mips[mip - 1u];
+            SceneHizMipInfo dst = hdr_ptr->mips[mip];
             for (uint y = ly; y < dst.height; y += 16u) {
                 for (uint x = lx; x < dst.width; x += 16u) {
                     uint sx0 = min(x * 2u,      src.width - 1u);
@@ -191,7 +186,8 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
                     hiz[dst.offset_floats + y * dst.width + x] = min(min(v00, v10), min(v01, v11));
                 }
             }
-            GroupMemoryBarrierWithGroupSync();
+            // Global BDA device memory barrier (GroupMemoryBarrier only fences SLM!)
+            AllMemoryBarrierWithGroupSync();
         }
     }
 

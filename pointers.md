@@ -1,6 +1,6 @@
 # Pointer & Closure Layout Notes (`src/backend/`)
 
-This document summarizes the concrete pointer, tile-header, and host-closure layouts implemented in `include/backend/math/` and `src/backend/` for `Engine` (`v0.3.0`), together with the memory-addressing trade-offs that shaped them.
+This document summarizes the concrete pointer, tile-header, host-closure, and hardware-aware Gold Function layouts implemented in `include/backend/math/`, `src/backend/`, `hw/`, `include/gold/`, and `src/gold_app/` for `Engine` (`v0.4.0`), together with the memory-addressing trade-offs that shaped them.
 
 | Structure | Header / Source | Exact Layout | Purpose in `Engine` |
 | :--- | :--- | :--- | :--- |
@@ -53,6 +53,14 @@ Asynchronous `io_uring` terrain reads need to remember which quadtree node, SSD 
 
 Inspired by compact block-indexed object headers (such as OpenJDK Project Lilliput's 64-bit header compression), `GpuMathTileHeader` packs per-tile quadtree metadata into one `uint64_t`:
 - `20-bit` `4 KB` block offset into the resident BDA tile pool or SSD pack.
-- `16-bit` 2D Morton Z-order curve key (`relptr2d_morton2d_encode`) for spatially coherent tile traversal.
+- `16-bit` 2D Morton Z-order curve key (`relptr2d_morton2d_encode`, backed by Gold `gold_morton2d_encode32` with hardware `PDEP` under `HW_TARGET=iris_xe`) for spatially coherent tile traversal.
 - `4-bit` `LOD` level (`0..4`) and residency bits.
 - Quantized `min_m` and `max_m` elevation bounds (`0..2047 m`) so `terrain_cull.comp.slang` tests tight 3D AABBs against the camera frustum before emitting `VkDrawIndirectCommand` records.
+
+---
+
+## 4. `v0.4.0` Hardware-Aware Gold Functions & C23 Over-Aligned Heap Discipline
+
+- **Segregated Hardware Compile Tree (`hw/{generic,iris_xe}/`)**: `HW_TARGET=generic` (default portable x86-64 into `build/<mode>/`) and `HW_TARGET=iris_xe` (Tiger Lake AVX-512 / BMI2 `PDEP`/`PEXT` / F16C / `MOVDIR64B` / SSE4.2 `CRC32C` + Intel Iris Xe TGL GT2 96-EU `Wave16` subgroup sizing into `build/<mode>-iris_xe/`).
+- **Gold Core & App Libraries (`include/gold/`, `src/gold_app/`, `shaders/gold/`)**: Shared bit-exact CPU kernels (`gold_store64_atomic`, `gold_zero_nt`, `gold_find_u32/u64`, `gold_crc32c`, `gold_morton2d/3d`, `gold_f32_to_f16_rtne`, `gold_oct_encode/decode`, `gold_planar_delta`, `gold_mat3x4_mul_batch`), reusable app modules (`GoldFont`, `GoldUiContext`, `GoldOrbitCam`, `GoldEngram`), and shared Slang kernels (`gold_math.slang`, `gold_subgroup.slang`, 3-pass Wave16 `gold_prefix_sum.comp.slang`).
+- **Over-Aligned C23 Heap Rule**: Any `alignas(32)` or `alignas(64)` structure (e.g., `SceneMeshlet`, `EpackDiskNode`, `GpuMathStreamCell`) is allocated strictly via C23 `aligned_alloc(alignof(T), ...)` (rounded up to an alignment multiple) so `-march=tigerlake` aligned `vmovdqa`/`vmovdqa64` loads never fault.

@@ -8,7 +8,7 @@ static_assert(sizeof k_light_cull_comp_spv % 4u == 0u, "lighting_light_cull.comp
 
 typedef struct LightCullPush {
     uint64_t env_bda;
-    uint32_t pad0;
+    uint32_t flags;
     uint32_t pad1;
 } LightCullPush;
 
@@ -37,9 +37,13 @@ static bool ensure_light_cull_pipeline(void) {
             return false;
         }
     }
-    g_lt.pipe_light_cull = vulkan_compute_pipeline(g_lt.vk, k_light_cull_comp_spv,
-                                                   sizeof k_light_cull_comp_spv,
-                                                   g_lt.light_cull_layout);
+    const VulkanComputePipeEx pex = {
+        .spv                    = k_light_cull_comp_spv,
+        .spv_bytes              = sizeof k_light_cull_comp_spv,
+        .layout                 = g_lt.light_cull_layout,
+        .required_subgroup_size = 16u,
+    };
+    g_lt.pipe_light_cull = vulkan_compute_pipeline_ex(g_lt.vk, &pex);
     return g_lt.pipe_light_cull != VK_NULL_HANDLE;
 }
 
@@ -75,18 +79,23 @@ static void exec_light_cull(VkCommandBuffer cmd, void *user) {
     if (cmd == VK_NULL_HANDLE || ctx == nullptr || g_lt.pipe_light_cull == VK_NULL_HANDLE) {
         return;
     }
-    LightCullPush push = { .env_bda = ctx->env_bda };
+    LightCullPush push = {
+        .env_bda = ctx->env_bda,
+        .flags   = ctx->light_cull_flags,
+        .pad1    = 0u,
+    };
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_lt.pipe_light_cull);
     vulkan_cmd_push(cmd, g_lt.light_cull_layout, VK_SHADER_STAGE_COMPUTE_BIT, sizeof push, &push);
-    vkCmdDispatch(cmd, (ctx->tile_w + 7u) / 8u, (ctx->tile_h + 7u) / 8u, 1u);
+    // 1 workgroup (8x8 = 64 threads) per 16x16 screen tile (cooperative 2.5D depth + 64-way light test)
+    vkCmdDispatch(cmd, ctx->tile_w, ctx->tile_h, 1u);
     lt_cmd_compute_barrier(cmd,
                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                            VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
 }
 
-bool lt_light_cull_prepare(RgGraph *g, uint32_t width, uint32_t height, uint64_t env_bda) {
+bool lt_light_cull_ensure(uint32_t width, uint32_t height) {
     g_lt.tile_cull_ran = false;
-    if (g == nullptr || g_lt.light_count == 0u || width == 0u || height == 0u || env_bda == 0ull) {
+    if (g_lt.light_count == 0u || width == 0u || height == 0u) {
         return false;
     }
     uint32_t tw = (width  + K_LIGHTING_TILE_SIZE - 1u) / K_LIGHTING_TILE_SIZE;
@@ -94,9 +103,18 @@ bool lt_light_cull_prepare(RgGraph *g, uint32_t width, uint32_t height, uint64_t
     if (!ensure_light_cull_pipeline() || !ensure_tile_mask_buffer(tw, th)) {
         return false;
     }
-    g_lt.lg_ctx.env_bda = env_bda;
-    g_lt.lg_ctx.tile_w  = tw;
-    g_lt.lg_ctx.tile_h  = th;
+    g_lt.lg_ctx.tile_w = tw;
+    g_lt.lg_ctx.tile_h = th;
+    return true;
+}
+
+void lt_light_cull_schedule(RgGraph *g, RgResHandle gi_gbuf_res, uint64_t env_bda, uint32_t flags) {
+    if (g == nullptr || env_bda == 0ull || g_lt.pipe_light_cull == VK_NULL_HANDLE ||
+        g_lt.tile_w == 0u || g_lt.tile_h == 0u) {
+        return;
+    }
+    g_lt.lg_ctx.env_bda          = env_bda;
+    g_lt.lg_ctx.light_cull_flags = flags;
 
     RgResHandle tile_res = rg_import_buffer(g, "LightTileMask",
                                             VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE);
@@ -108,15 +126,20 @@ bool lt_light_cull_prepare(RgGraph *g, uint32_t width, uint32_t height, uint64_t
                             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
     }
-    RgAccess acc[1] = { { tile_res, RG_USE_COMPUTE_WRITE } };
+    RgAccess acc[2];
+    uint32_t acc_n = 0u;
+    if (gi_gbuf_res != RG_INVALID_RES) {
+        acc[acc_n++] = (RgAccess){ gi_gbuf_res, RG_USE_COMPUTE_READ };
+    }
+    if (tile_res != RG_INVALID_RES) {
+        acc[acc_n++] = (RgAccess){ tile_res, RG_USE_COMPUTE_WRITE };
+    }
     rg_add_pass(g, "LightCull", RG_PASS_COMPUTE,
-                tile_res != RG_INVALID_RES ? acc : nullptr,
-                tile_res != RG_INVALID_RES ? 1u : 0u,
+                acc_n > 0u ? acc : nullptr, acc_n,
                 exec_light_cull, &g_lt.lg_ctx);
     g_lt.tile_cull_ran        = true;
     g_lt.tile_mask_used       = true;
     g_lt.tile_mask_last_point = g_lt.cur_point;
-    return true;
 }
 
 void lt_light_cull_shutdown(VulkanContext *vk) {

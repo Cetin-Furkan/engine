@@ -1,0 +1,122 @@
+# ============================================================================
+# Engine v0.4.0 Showcase 2 — 48-Light Tiled PBR & 4-Cascade CSM Twilight Cathedral
+# Launch: ./build/release-iris_xe/bin/engine --world=lights
+#         (or --world=examples/demo/world/tiled_lights_cathedral.world)
+#
+# Showcases:
+#   - 48 Analytic Point & Spot Lights culled via 16x16 GPU Tile Bitmasks
+#     (lighting_light_cull.comp.slang, 128-light architecture)
+#   - Twilight sunset directional sky + 4-cascade PCSS + height fog haze
+#   - Grand twin colonnade of flagstone/masonry pillars + gilded central nave
+#   - Press Y to toggle 1x R32_UINT Visibility Buffer vs MSAA 2x | F11 = GPU Profiler
+# ============================================================================
+
+mode 3d
+tab 0
+draw 0
+ground z
+gimbal 1
+hud 1
+plot 0
+text 0
+clear 0.015 0.018 0.032
+quality 2
+gi 1
+bloom 1
+sky sunset
+sun 9 -52
+fog 0.00024 0.0020 0.0 0.55 0.36 0.30 0.44 0.46
+camera 0 -120 190 -0.22 1.18 0.52 turntable persp
+
+# Grand Cathedral Colonnade — Left & Right Stone Nave Rows
+pbr cylinder masonry -380 -540 0 scale 1.25
+pbr cylinder masonry -380 -270 0 scale 1.25
+pbr cylinder masonry -380 0 0 scale 1.25
+pbr cylinder masonry -380 270 0 scale 1.25
+pbr cylinder masonry -380 540 0 scale 1.25
+
+pbr cylinder masonry 380 -540 0 scale 1.25
+pbr cylinder masonry 380 -270 0 scale 1.25
+pbr cylinder masonry 380 0 0 scale 1.25
+pbr cylinder masonry 380 270 0 scale 1.25
+pbr cylinder masonry 380 540 0 scale 1.25
+
+# High Altar & Nave Sculptures (Reflective Metals + Clearcoat + SSS)
+pbr pedestal plinth 0 420 0
+pbr torusknot gold 0 420 96 scale 1.40 yaw 0 spin 1
+
+pbr pedestal plinth -175 180 0
+pbr shaderball carpaint -175 180 96 scale 0.98 yaw 20 spin 1
+
+pbr pedestal plinth 175 180 0
+pbr shaderball cobalt 175 180 96 scale 0.98 yaw -20 spin 1
+
+pbr pedestal plinth -175 -160 0
+pbr vase jade -175 -160 96 scale 0.96
+
+pbr pedestal plinth 175 -160 0
+pbr bust marble 175 -160 96 scale 0.98 yaw -18
+
+pbr cylinder titanium 0 -40 0 scale 0.95
+pbr sphere copper 0 -40 165 scale 0.72 spin 1
+
+# 48 Analytic Lights — Twin Warm Torch Aisles, Cool Clerestory Uplights & Sanctuary Spots
+# West Lower Aisle (8 warm amber lanterns)
+light point -310 -540 150 1.00 0.52 0.16 18.0 540.0
+light point -310 -385 150 1.00 0.58 0.20 18.0 540.0
+light point -310 -230 150 1.00 0.48 0.14 18.0 540.0
+light point -310 -75 150 1.00 0.56 0.18 18.0 540.0
+light point -310 80 150 1.00 0.50 0.16 18.0 540.0
+light point -310 235 150 1.00 0.58 0.20 18.0 540.0
+light point -310 390 150 1.00 0.52 0.16 18.0 540.0
+light point -310 545 150 1.00 0.62 0.24 20.0 580.0
+
+# East Lower Aisle (8 warm amber lanterns)
+light point 310 -540 150 1.00 0.52 0.16 18.0 540.0
+light point 310 -385 150 1.00 0.58 0.20 18.0 540.0
+light point 310 -230 150 1.00 0.48 0.14 18.0 540.0
+light point 310 -75 150 1.00 0.56 0.18 18.0 540.0
+light point 310 80 150 1.00 0.50 0.16 18.0 540.0
+light point 310 235 150 1.00 0.58 0.20 18.0 540.0
+light point 310 390 150 1.00 0.52 0.16 18.0 540.0
+light point 310 545 150 1.00 0.62 0.24 20.0 580.0
+
+# West Upper Clerestory (8 cool sapphire/violet stain-glass shafts)
+light point -440 -480 340 0.26 0.56 1.00 16.0 640.0
+light point -440 -320 340 0.58 0.34 1.00 16.0 640.0
+light point -440 -160 340 0.24 0.78 1.00 16.0 640.0
+light point -440 0 340 0.66 0.36 1.00 16.0 640.0
+light point -440 160 340 0.26 0.62 1.00 16.0 640.0
+light point -440 320 340 0.72 0.32 0.96 16.0 640.0
+light point -440 480 340 0.28 0.76 1.00 16.0 640.0
+light point -240 580 320 0.32 0.84 0.96 18.0 660.0
+
+# East Upper Clerestory (8 cool emerald/azure stain-glass shafts)
+light point 440 -480 340 0.26 0.56 1.00 16.0 640.0
+light point 440 -320 340 0.20 0.88 0.74 16.0 640.0
+light point 440 -160 340 0.28 0.64 1.00 16.0 640.0
+light point 440 0 340 0.24 0.90 0.72 16.0 640.0
+light point 440 160 340 0.32 0.58 1.00 16.0 640.0
+light point 440 320 340 0.22 0.86 0.78 16.0 640.0
+light point 440 480 340 0.28 0.66 1.00 16.0 640.0
+light point 240 580 320 0.32 0.84 0.96 18.0 660.0
+
+# Nave Floor Uplights (12 jewel-tone bounce nodes)
+light point -140 -420 65 0.98 0.36 0.24 12.0 380.0
+light point 140 -420 65 0.24 0.76 0.98 12.0 380.0
+light point -140 -260 65 0.96 0.74 0.26 12.0 380.0
+light point 140 -260 65 0.42 0.94 0.62 12.0 380.0
+light point -140 -100 65 0.92 0.32 0.78 12.0 380.0
+light point 140 -100 65 0.98 0.58 0.22 12.0 380.0
+light point -140 60 65 0.26 0.88 0.96 12.0 380.0
+light point 140 60 65 0.98 0.38 0.44 12.0 380.0
+light point -140 240 65 0.96 0.78 0.28 12.0 380.0
+light point 140 240 65 0.54 0.42 1.00 12.0 380.0
+light point -110 420 80 1.00 0.66 0.24 14.0 420.0
+light point 110 420 80 1.00 0.66 0.24 14.0 420.0
+
+# 4 Hero Overhead Cathedral Down-Spots
+light spot 0 420 460 0.0 0.0 -1.0 1.00 0.84 0.46 44.0 1300.0
+light spot 0 -40 440 0.0 0.0 -1.0 0.86 0.92 1.00 34.0 1200.0
+light spot -175 180 390 0.0 0.0 -1.0 1.00 0.42 0.34 32.0 1100.0
+light spot 175 180 390 0.0 0.0 -1.0 0.34 0.68 1.00 32.0 1100.0

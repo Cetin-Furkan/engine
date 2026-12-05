@@ -1,9 +1,10 @@
 #include "backend/terrain/survey.h"
+#include "gold/gold_cpu.h"
 #include <math.h>
 #include <string.h>
 
 // ============================================================================
-// Engine v0.2 Milestone 5: Oriented 2D Gaussian Splatting (2DGS) Geodetic Surfels
+// Engine v0.4: Oriented 2D Gaussian Splatting (2DGS) Geodetic Surfels
 // Reference: Huang et al., "2D Gaussian Splatting for Geometrically Accurate
 //            Radiance Fields" (SIGGRAPH 2024–2026) + Energy-Conserving Mip-2DGS
 // ============================================================================
@@ -14,123 +15,19 @@ static float clampf_2dgs(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-static uint16_t f32_to_f16_bits(float value) {
-    uint32_t bits = 0u;
-    memcpy(&bits, &value, sizeof bits);
-    uint32_t sign = (bits >> 16u) & 0x8000u;
-    int32_t  exp  = (int32_t)((bits >> 23u) & 0xFFu) - 127 + 15;
-    uint32_t mant = bits & 0x007FFFFFu;
-
-    if (exp <= 0) {
-        if (exp < -10) {
-            return (uint16_t)sign;
-        }
-        mant = (mant | 0x00800000u) >> (uint32_t)(1 - exp);
-        return (uint16_t)(sign | ((mant + 0x00001000u) >> 13u));
-    }
-    if (exp >= 31) {
-        return (uint16_t)(sign | 0x7BFFu);
-    }
-    uint32_t rounded = mant + 0x00001000u;
-    if ((rounded & 0x00800000u) != 0u) {
-        rounded = 0u;
-        exp += 1;
-        if (exp >= 31) {
-            return (uint16_t)(sign | 0x7BFFu);
-        }
-    }
-    return (uint16_t)(sign | ((uint32_t)exp << 10u) | (rounded >> 13u));
-}
-
-static float f16_bits_to_f32(uint16_t h) {
-    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16u;
-    uint32_t exp  = (uint32_t)((h >> 10u) & 0x1Fu);
-    uint32_t mant = (uint32_t)(h & 0x03FFu);
-    uint32_t bits = 0u;
-
-    if (exp == 0u) {
-        if (mant == 0u) {
-            bits = sign;
-        } else {
-            int32_t e = -14;
-            while ((mant & 0x0400u) == 0u) {
-                mant <<= 1u;
-                e -= 1;
-            }
-            mant &= 0x03FFu;
-            bits = sign | ((uint32_t)(e + 127) << 23u) | (mant << 13u);
-        }
-    } else if (exp == 31u) {
-        bits = sign | 0x7F800000u | (mant << 13u);
-    } else {
-        bits = sign | ((exp + (127u - 15u)) << 23u) | (mant << 13u);
-    }
-
-    float out = 0.0f;
-    memcpy(&out, &bits, sizeof out);
-    return out;
-}
-
 static uint16_t pack_oct_snorm8(const float n_in[3]) {
     float nx = (n_in != nullptr) ? n_in[0] : 0.0f;
     float ny = (n_in != nullptr) ? n_in[1] : 0.0f;
     float nz = (n_in != nullptr) ? n_in[2] : 1.0f;
-    float len = sqrtf(nx * nx + ny * ny + nz * nz);
-    if (!(len > 1.0e-8f)) {
-        nx = 0.0f;
-        ny = 0.0f;
-        nz = 1.0f;
-    } else {
-        float inv = 1.0f / len;
-        nx *= inv;
-        ny *= inv;
-        nz *= inv;
-    }
-
-    float inv_l1 = 1.0f / fmaxf(fabsf(nx) + fabsf(ny) + fabsf(nz), 1.0e-8f);
-    float ex     = nx * inv_l1;
-    float ey     = ny * inv_l1;
-    if (nz < 0.0f) {
-        float ox = (1.0f - fabsf(ey)) * (ex >= 0.0f ? 1.0f : -1.0f);
-        float oy = (1.0f - fabsf(ex)) * (ey >= 0.0f ? 1.0f : -1.0f);
-        ex = ox;
-        ey = oy;
-    }
-
-    int32_t qx = (int32_t)lrintf(clampf_2dgs(ex, -1.0f, 1.0f) * 127.0f);
-    int32_t qy = (int32_t)lrintf(clampf_2dgs(ey, -1.0f, 1.0f) * 127.0f);
-    uint8_t bx = (uint8_t)(int8_t)qx;
-    uint8_t by = (uint8_t)(int8_t)qy;
-    return (uint16_t)bx | ((uint16_t)by << 8u);
+    int8_t q[2] = {0};
+    gold_oct_encode_snorm8(nx, ny, nz, q);
+    return (uint16_t)(uint8_t)q[0] | ((uint16_t)(uint8_t)q[1] << 8u);
 }
 
 static void unpack_oct_snorm8(uint16_t packed16, float out_n[3]) {
     int8_t qx = (int8_t)(packed16 & 0xFFu);
     int8_t qy = (int8_t)((packed16 >> 8u) & 0xFFu);
-    float  ex = clampf_2dgs((float)qx * (1.0f / 127.0f), -1.0f, 1.0f);
-    float  ey = clampf_2dgs((float)qy * (1.0f / 127.0f), -1.0f, 1.0f);
-    float  vx = ex;
-    float  vy = ey;
-    float  vz = 1.0f - fabsf(ex) - fabsf(ey);
-    if (vz < 0.0f) {
-        float sx = vx >= 0.0f ? 1.0f : -1.0f;
-        float sy = vy >= 0.0f ? 1.0f : -1.0f;
-        float ox = (1.0f - fabsf(vy)) * sx;
-        float oy = (1.0f - fabsf(vx)) * sy;
-        vx = ox;
-        vy = oy;
-    }
-    float len = sqrtf(vx * vx + vy * vy + vz * vz);
-    if (len > 1.0e-8f) {
-        float inv = 1.0f / len;
-        out_n[0] = vx * inv;
-        out_n[1] = vy * inv;
-        out_n[2] = vz * inv;
-    } else {
-        out_n[0] = 0.0f;
-        out_n[1] = 0.0f;
-        out_n[2] = 1.0f;
-    }
+    gold_oct_decode_snorm8(qx, qy, out_n);
 }
 
 // Duff et al. (JCGT 2017) branchless orthonormal basis around unit normal N
@@ -194,8 +91,8 @@ void backend_surfel_2dgs_pack(TerrainSurfel2DGS *out,
 
     float su_clamped = clampf_2dgs(sigma_u_m, 0.05f, 4096.0f);
     float sv_clamped = clampf_2dgs(sigma_v_m, 0.05f, 4096.0f);
-    uint16_t su16    = f32_to_f16_bits(su_clamped);
-    uint16_t sv16    = f32_to_f16_bits(sv_clamped);
+    uint16_t su16    = gold_f32_to_f16_rtne(su_clamped);
+    uint16_t sv16    = gold_f32_to_f16_rtne(sv_clamped);
 
     *out = (TerrainSurfel2DGS){
         .center_x        = wx,
@@ -247,10 +144,10 @@ void backend_surfel_2dgs_unpack_basis(const TerrainSurfel2DGS *surfel,
         out_tan_v[2] = -sp * b1[2] + cp * b2[2];
     }
     if (out_sigma_u_m != nullptr) {
-        *out_sigma_u_m = fmaxf(f16_bits_to_f32((uint16_t)(surfel->scale_uv_f16 & 0xFFFFu)), 0.05f);
+        *out_sigma_u_m = fmaxf(gold_f16_to_f32((uint16_t)(surfel->scale_uv_f16 & 0xFFFFu)), 0.05f);
     }
     if (out_sigma_v_m != nullptr) {
-        *out_sigma_v_m = fmaxf(f16_bits_to_f32((uint16_t)((surfel->scale_uv_f16 >> 16u) & 0xFFFFu)), 0.05f);
+        *out_sigma_v_m = fmaxf(gold_f16_to_f32((uint16_t)((surfel->scale_uv_f16 >> 16u) & 0xFFFFu)), 0.05f);
     }
 }
 
@@ -312,7 +209,7 @@ bool backend_surfel_2dgs_eval_ray(const TerrainSurfel2DGS *surfel,
     float sf     = fmaxf(filter_sigma_m, 0.0f);
     float eff_su = sqrtf(su * su + sf * sf);
     float eff_sv = sqrtf(sv * sv + sf * sf);
-    float mip_k  = sqrtf((su * sv) / fmaxf(eff_su * eff_sv, 1.0e-8f));
+    float mip_k  = (su * sv) / fmaxf(eff_su * eff_sv, 1.0e-8f);
 
     float u_norm = u_m / eff_su;
     float v_norm = v_m / eff_sv;

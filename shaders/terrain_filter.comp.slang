@@ -96,9 +96,9 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
     );
     float canyon_depth = clamp((h_ring - hc) / (3.0 * step_m), -0.6, 0.8);
 
-    // Laplacian curvature (positive on exposed ridges, negative in gullies)
+    // Laplacian curvature (positive in concave gullies/crevices, negative on exposed ridges)
     float laplacian = (h01 + h21 + h10 + h12 - 4.0 * hc) / step_m;
-    float ao = saturate(0.84 - 0.14 * grad - 0.22 * canyon_depth - 0.08 * clamp(-laplacian, -1.2, 1.2));
+    float ao = saturate(0.84 - 0.14 * grad - 0.22 * canyon_depth - 0.08 * clamp(laplacian, -1.2, 1.2));
 
     s_ao[gtid.y][gtid.x] = uint(clamp(ao * 255.0 + 0.5, 32.0, 255.0));
     GroupMemoryBarrierWithGroupSync();

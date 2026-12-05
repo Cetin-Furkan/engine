@@ -581,7 +581,9 @@ void camera_set_scene_3d(bool turntable_z, bool perspective, bool terrain_follow
 }
 
 void camera_set_turntable_mode(bool enabled) {
-    camera_set_scene_3d(enabled, false, enabled);
+    // Preserve perspective projection and keep terrain_follow decoupled so
+    // 3D showcases (e.g. showcase.world) orbit naturally without snapping cam_z to 0.
+    camera_set_scene_3d(enabled, true, false);
 }
 
 bool camera_refresh_turntable_home_z(void) {

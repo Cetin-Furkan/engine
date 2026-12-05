@@ -251,7 +251,7 @@ static void disqualify(GpuCandidate *candidate, const char *reason) {
     candidate->is_disqualified = true;
     candidate->score = 0;
     snprintf(candidate->disqualification_reason, sizeof candidate->disqualification_reason,
-             "%s", reason);
+             "%.255s", reason != nullptr ? reason : "");
 }
 
 static void measure_memory(GpuCandidate *candidate) {

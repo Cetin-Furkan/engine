@@ -46,7 +46,10 @@ float4 main(
     float2 dy = ddy(uv) * 0.25;
     float  cov = 0.25 * (sample_cov(uv - dx - dy) + sample_cov(uv + dx - dy) +
                          sample_cov(uv - dx + dy) + sample_cov(uv + dx + dy));
-    // Gentle optical contrast lift for sRGB framebuffer legibility
+    // Guard pow(0, y) UB on zero-coverage pixels before optical contrast lift.
+    if (cov <= 0.001) {
+        discard;
+    }
     float  alpha = saturate(pow(cov, 0.86)) * rgba.a;
     if (alpha <= 0.004) {
         discard;

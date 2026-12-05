@@ -87,13 +87,31 @@ static int acquire_free_slot(uint64_t signal_point) {
             return (int)idx;
         }
     }
-    uint32_t idx = s_next_slot;
-    s_slots[idx] = (GpuExecRingSlot){
+    // Wait on the oldest in-flight slot instead of overwriting live GPU ring memory!
+    uint32_t oldest_idx = s_next_slot;
+    uint64_t oldest_pt  = UINT64_MAX;
+    for (uint32_t i = 0u; i < K_GPU_EXEC_RING_SLOTS; ++i) {
+        if (s_slots[i].in_flight && s_slots[i].signal_point > 0u &&
+            s_slots[i].signal_point < oldest_pt) {
+            oldest_pt  = s_slots[i].signal_point;
+            oldest_idx = i;
+        }
+    }
+    if (oldest_pt != UINT64_MAX && s_vk != nullptr && s_acquire_sem != VK_NULL_HANDLE) {
+        const VkSemaphoreWaitInfo wi = {
+            .sType          = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            .semaphoreCount = 1u,
+            .pSemaphores    = &s_acquire_sem,
+            .pValues        = &oldest_pt,
+        };
+        (void)vkWaitSemaphores(s_vk->device, &wi, 500000000ull);
+    }
+    s_slots[oldest_idx] = (GpuExecRingSlot){
         .signal_point = signal_point,
         .claimed      = true,
     };
-    s_next_slot = (idx + 1u) % K_GPU_EXEC_RING_SLOTS;
-    return (int)idx;
+    s_next_slot = (oldest_idx + 1u) % K_GPU_EXEC_RING_SLOTS;
+    return (int)oldest_idx;
 }
 
 static bool ensure_gpu_exec_resources(void) {
@@ -284,8 +302,7 @@ uint32_t gpu_exec_record(VkCommandBuffer cmd) {
     };
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_pipe);
-    vkCmdPushConstants(cmd, s_layout, VK_SHADER_STAGE_COMPUTE_BIT,
-                       0u, sizeof pc, &pc);
+    vulkan_cmd_push(cmd, s_layout, VK_SHADER_STAGE_COMPUTE_BIT, sizeof pc, &pc);
     vkCmdDispatch(cmd, count, 1u, 1u);
 
     const VkMemoryBarrier2 mem = {
@@ -294,10 +311,13 @@ uint32_t gpu_exec_record(VkCommandBuffer cmd) {
         .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
         .dstStageMask  = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                         VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                         VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT,
         .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
                          VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
-                         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                         VK_ACCESS_2_TRANSFER_READ_BIT,
     };
     const VkDependencyInfo dep = {
         .sType              = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,

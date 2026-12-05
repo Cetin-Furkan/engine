@@ -141,12 +141,26 @@ static const LapseCard *pick_next_card(LapseGame *g, uint16_t forced_id) {
         return lapse_deck_at(cand_idx[pick]);
     }
 
-    // Fallback: any repeatable Earth card (guarantees zero deadlocks!)
+    // Fallback: any repeatable card matching the active Act (Mars before launch, Earth/Truth after launch)
+    const bool launched = (g->flags & LFLAG_LAUNCHED) != 0u;
     for (uint32_t i = 0u; i < total; ++i) {
         const LapseCard *c = lapse_deck_at(i);
-        if (c != nullptr && c->repeatable && c->id != g->last_card_id) {
-            return c;
+        if (c == nullptr || !c->repeatable || c->id == g->last_card_id) {
+            continue;
         }
+        if (!launched && c->act != ACT_MARS) {
+            continue;
+        }
+        if (launched && c->act == ACT_MARS) {
+            continue;
+        }
+        if ((g->flags & c->req_flags) != c->req_flags) {
+            continue;
+        }
+        if ((g->flags & c->forbid_flags) != 0u) {
+            continue;
+        }
+        return c;
     }
     return lapse_deck_at(0u);
 }
@@ -308,6 +322,7 @@ void lapse_sim_commit_choice(LapseGame *g, bool choose_right) {
     g->dragging        = false;
     g->drag_x          = 0.0f;
     g->drag_y          = 0.0f;
+    g->drag_vx         = 0.0f;
     g->key_preview_dir = 0;
     g->card_x          = 0.0f;
     g->card_y          = -44.0f;
@@ -342,12 +357,29 @@ bool lapse_sim_step(LapseGame *g, float dt_s, bool left_btn_down) {
     if (dt_s > 0.05f) dt_s = 0.05f;
     g->clock_s += dt_s;
 
-    // Detect mouse button release after dragging a card!
+    // Clear click-drag suppression once the mouse button is released
+    if (g->drag_suppressed && !left_btn_down) {
+        g->drag_suppressed = false;
+    }
+
+    // Detect mouse button release after dragging or fast-flicking a card!
     if (g->dragging && !left_btn_down) {
+        const float rel_card_x = g->card_x;
+        const float rel_drag_x = g->drag_x;
+        const float rel_vx     = g->drag_vx;
         g->dragging = false;
-        if (g->screen == SCR_PLAYING && fabsf(g->card_x) >= k_swipe_commit_px) {
-            lapse_sim_commit_choice(g, g->card_x > 0.0f);
+        g->drag_vx  = 0.0f;
+        const float peak_x = (fabsf(rel_drag_x) > fabsf(rel_card_x)) ? rel_drag_x : rel_card_x;
+        const bool  fast_flick = (fabsf(rel_drag_x) >= 60.0f && fabsf(rel_vx) >= 480.0f &&
+                                  (rel_drag_x * rel_vx) > 0.0f);
+        if (g->screen == SCR_PLAYING && (fabsf(peak_x) >= k_swipe_commit_px || fast_flick)) {
+            lapse_sim_commit_choice(g, peak_x > 0.0f);
         }
+    }
+
+    // Decay instantaneous drag velocity during holds
+    if (g->dragging) {
+        g->drag_vx *= clampf(1.0f - dt_s * 14.0f, 0.0f, 1.0f);
     }
 
     // Card target & spring physics
@@ -452,10 +484,26 @@ bool lapse_sim_is_busy(const LapseGame *g) {
     if (g == nullptr) {
         return false;
     }
-    if (g->dragging || g->fly_active || g->particle_count > 0u || g->shake_t > 0.0f || g->card_enter_t < 1.0f) {
+    if (g->dragging || g->fly_active || g->particle_count > 0u || g->shake_t > 0.0f ||
+        g->card_enter_t < 1.0f || g->toast_timer > 0.0f) {
         return true;
     }
-    if (fabsf(g->card_vx) > 0.5f || fabsf(g->card_vy) > 0.5f) {
+    float target_x = 0.0f;
+    if (g->key_preview_dir != 0) {
+        target_x = (float)g->key_preview_dir * 72.0f;
+    } else if (g->hover_btn == -1) {
+        target_x = -46.0f;
+    } else if (g->hover_btn == 1) {
+        target_x = 46.0f;
+    }
+    float target_y = -fabsf(target_x) * 0.06f;
+    if (fabsf(g->card_vx) > 0.5f || fabsf(g->card_vy) > 0.5f ||
+        fabsf(g->card_x - target_x) > 0.5f || fabsf(g->card_y - target_y) > 0.5f) {
+        return true;
+    }
+    float target_earth = (g->act != ACT_MARS) ? 1.0f : 0.0f;
+    float target_dawn  = (g->screen == SCR_ENDING && g->ending == END_TRUE_MORNING) ? 1.0f : 0.0f;
+    if (fabsf(target_earth - g->bg_earth_t) > 0.005f || fabsf(target_dawn - g->bg_dawn_t) > 0.005f) {
         return true;
     }
     for (uint32_t i = 0u; i < PILLAR_COUNT; ++i) {

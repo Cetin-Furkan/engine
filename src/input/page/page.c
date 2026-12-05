@@ -1,5 +1,6 @@
 #include "input/internal.h"
 #include "input/page.h"
+#include "gold/gold_cpu.h"
 #include "ring/ring.h"
 #include "vulkan/bda.h"
 #include <stddef.h>
@@ -87,8 +88,8 @@ void input_page_publish(void) {
     uint32_t shape = s_ptr.cursor_inflight ? s_ptr.inflight_shape
                    : (s_ptr.have_last ? s_ptr.last_shape : s_ptr.wanted_shape);
 
-    *slot = (InputSlot){
-        .seq          = 0u,
+    alignas(64) const InputSlot staged = {
+        .seq          = seq,
         .x            = s_ptr.x,
         .y            = s_ptr.y,
         .drag_x       = s_drag_dx,
@@ -105,7 +106,8 @@ void input_page_publish(void) {
         .drag_buttons = s_drag_buttons,
         .commit       = ((s_ptr.resize_edge & 0xffffu) << 16u) | (shape & 0xffffu),
     };
-    __atomic_store_n(&slot->seq, seq, __ATOMIC_RELEASE);
+    // Single-instruction 64B atomic direct store (MOVDIR64B on Tiger Lake).
+    gold_store64_atomic(slot, &staged);
     __atomic_store_n(&ring->head_tag, (seq << 2u) | slot_idx, __ATOMIC_RELEASE);
 }
 

@@ -87,11 +87,13 @@ int frame_run(void) {
             }
             if (cqe.user_data == ENG_UD_SIGNAL) {
                 signal_poll_armed = false;
-                int got = frame_signal_number(cqe.res);
-                if (got != 0) {
-                    signo = got;
+                if (cqe.res > 0) {
+                    int got = frame_signal_number(cqe.res);
+                    if (got != 0) {
+                        signo = got;
+                    }
+                    got_signal = true;
                 }
-                got_signal = true;
             } else if (cqe.user_data == ENG_UD_FRAME_TIMER) {
                 frame_state.timer_armed       = false;
                 frame_state.timer_deadline_ns = 0ull;

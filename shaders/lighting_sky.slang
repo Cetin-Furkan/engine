@@ -39,13 +39,15 @@ float3 lighting_eval_sky_upper(float3 rd, float3 sun, float turb, bool with_sun_
     const float3 beta_o3 = float3(0.65e-3, 1.88e-3, 0.085e-3);
     const float  beta_m  = 2.6e-3 * (0.45 + 0.35 * turb);
 
-    // Curved-atmosphere optical airmass (Kasten-Young formula along view ray & sun ray)
+    // Curved-atmosphere optical airmass (Kasten-Young formula with elevation angle in degrees)
     float mu_v = clamp(rd.z, 0.008, 1.0);
     float mu_s = clamp(sun.z, -0.08, 1.0);
 
-    float m_v  = 1.0 / (mu_v + 0.15 * pow(mu_v * 57.29578 + 3.885, -1.253));
+    float el_v = asin(mu_v) * 57.29578;
+    float m_v  = 1.0 / (mu_v + 0.15 * pow(el_v + 3.885, -1.253));
     float ms_c = max(mu_s, 0.012);
-    float m_s  = 1.0 / (ms_c + 0.15 * pow(ms_c * 57.29578 + 3.885, -1.253));
+    float el_s = asin(ms_c) * 57.29578;
+    float m_s  = 1.0 / (ms_c + 0.15 * pow(el_s + 3.885, -1.253));
 
     // Optical depth along view (scale heights: H_R = 8 km, H_M = 1.2 km)
     float  od_r_v  = 8.0 * m_v;
@@ -100,16 +102,16 @@ float3 lighting_eval_physical_sky(float3 world_dir, float3 sun_dir_in, float tur
     float3 sun  = normalize(sun_dir_in);
     float  turb = clamp(turbidity, 1.0, 8.0);
 
-    // Lower hemisphere: illuminated warm-slate ground bounce reflecting sky & sun
+    // Lower hemisphere: smooth horizon-continuous illuminated ground bounce reflecting sky & sun
     if (rd.z < 0.0) {
         float  sun_up   = clamp(sun.z, 0.0, 1.0);
-        float  nadir_t  = pow(clamp(-rd.z, 0.0, 1.0), 0.58);
-        float3 horiz_rd = normalize(float3(rd.x, rd.y, 0.015));
+        float  nadir_t  = smoothstep(0.0, 0.42, -rd.z);
+        float3 horiz_rd = normalize(float3(rd.x, rd.y, 0.008));
         float3 horiz_c  = lighting_eval_sky_upper(horiz_rd, sun, turb, false);
         float3 ground_c = lerp(float3(0.055, 0.062, 0.078), float3(0.145, 0.165, 0.205), pow(sun_up, 0.45));
         float  sun_bnc  = pow(max(dot(float3(rd.x, rd.y, 0.0), float3(sun.x, sun.y, 0.0)), 0.0), 2.0) * sun_up;
         ground_c += float3(0.12, 0.10, 0.08) * sun_bnc;
-        return lerp(horiz_c * 0.72, ground_c, nadir_t);
+        return lerp(horiz_c, ground_c, nadir_t);
     }
 
     return lighting_eval_sky_upper(rd, sun, turb, with_sun_disc);

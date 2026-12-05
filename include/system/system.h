@@ -17,6 +17,10 @@ typedef struct SystemCpuInfo {
     bool     has_bmi2;
     bool     has_f16c;
     bool     has_avx512f;
+    bool     has_avx512bw;
+    bool     has_avx512vl;
+    bool     has_movdir64b;
+    bool     has_crc32c;
 } SystemCpuInfo;
 
 typedef struct SystemMemoryInfo {

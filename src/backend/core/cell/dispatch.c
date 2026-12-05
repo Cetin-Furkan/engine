@@ -1,6 +1,7 @@
 #include "backend/internal.h"
 #include "backend/math/cell64.h"
 #include "backend/terrain/pack.h"
+#include "gold/gold_cpu.h"
 
 BackendState g_backend;
 
@@ -12,7 +13,10 @@ void cell64_init(GpuMathStreamCell *cell, uint8_t initial_epoch) {
     if (cell == nullptr) {
         return;
     }
-    uint8_t ep = initial_epoch == 0u ? 1u : initial_epoch;
+    uint8_t ep = initial_epoch;
+    if (ep == 0u || ep == 0xFFu || ep == (uint8_t)k_relptr2d_seal_magic) {
+        ep = 1u;
+    }
     *cell = (GpuMathStreamCell){
         .fn              = nullptr,
         .rel_tile        = k_relptr2d_null,
@@ -55,7 +59,7 @@ int cell64_arm(GpuMathStreamCell *cell,
     cell->gpu_bda_dst     = gpu_bda_dst;
     cell->ssd_file_offset = ssd_file_offset;
     cell->tile_id         = tile_id;
-    cell->morton_key      = (uint32_t)relptr2d_morton2d_encode((uint8_t)gx, (uint8_t)gy);
+    cell->morton_key      = gold_morton2d_encode32((uint16_t)gx, (uint16_t)gy);
     cell->bytes           = k_epack_tile_bytes;
     cell->slot_index      = slot_index;
     cell->lod             = lod;
@@ -86,8 +90,12 @@ void cell64_poison_and_reincarnate(GpuMathStreamCell *cell) {
     if (cell == nullptr) {
         return;
     }
-    // Increment the 1-byte inline lifetime ID in O(1) to invalidate stale RelPtr2Ds
+    // Increment the 1-byte inline lifetime ID in O(1) to invalidate stale RelPtr2Ds.
+    // Skip 0, 0xFF, and k_relptr2d_seal_magic (0xA5) so u_tag is never zero (prevents NULL collision).
     uint8_t next_epoch = (uint8_t)(cell->inline_id + 1u);
+    if (next_epoch == (uint8_t)k_relptr2d_seal_magic) {
+        next_epoch++;
+    }
     if (next_epoch == 0u || next_epoch == 0xFFu) {
         next_epoch = 1u;
     }

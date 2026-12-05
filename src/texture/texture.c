@@ -21,6 +21,7 @@ typedef struct TextureSlot {
     uint32_t       mip_levels;
     uint64_t       vram_bytes;
     uint64_t       retire_point; // Non-zero while previously bound resource is still retiring
+    float          mean_rgba[4]; // Linear-space average RGBA for accurate GI/SSR proxy radiance
     bool           srgb;
     bool           in_use;
 } TextureSlot;
@@ -503,6 +504,43 @@ static int upload_slot_rgba8(uint32_t slot, const uint8_t *rgba, uint32_t w, uin
         memcpy(stage.map, rgba, (size_t)byte_count);
     }
 
+    // Compute fast strided mean RGBA (linearized for sRGB) so GI & SSR proxies reflect
+    // actual texture roughness/metallic/albedo instead of raw 1.0f material multipliers!
+    float mean_rgba[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    if (rgba != nullptr && w > 0u && h > 0u) {
+        const uint32_t stride_x = (w > 64u) ? (w / 64u) : 1u;
+        const uint32_t stride_y = (h > 64u) ? (h / 64u) : 1u;
+        double acc[4] = { 0.0, 0.0, 0.0, 0.0 };
+        uint64_t samples = 0ull;
+        for (uint32_t py = 0u; py < h; py += stride_y) {
+            const uint8_t *row = rgba + (size_t)py * (size_t)w * 4u;
+            for (uint32_t px = 0u; px < w; px += stride_x) {
+                const uint8_t *p = row + (size_t)px * 4u;
+                float r = (float)p[0] * (1.0f / 255.0f);
+                float g = (float)p[1] * (1.0f / 255.0f);
+                float b = (float)p[2] * (1.0f / 255.0f);
+                const float a = (float)p[3] * (1.0f / 255.0f);
+                if (srgb) {
+                    r = (r <= 0.04045f) ? (r / 12.92f) : powf((r + 0.055f) / 1.055f, 2.4f);
+                    g = (g <= 0.04045f) ? (g / 12.92f) : powf((g + 0.055f) / 1.055f, 2.4f);
+                    b = (b <= 0.04045f) ? (b / 12.92f) : powf((b + 0.055f) / 1.055f, 2.4f);
+                }
+                acc[0] += (double)r;
+                acc[1] += (double)g;
+                acc[2] += (double)b;
+                acc[3] += (double)a;
+                samples++;
+            }
+        }
+        if (samples > 0ull) {
+            const double inv_n = 1.0 / (double)samples;
+            mean_rgba[0] = (float)(acc[0] * inv_n);
+            mean_rgba[1] = (float)(acc[1] * inv_n);
+            mean_rgba[2] = (float)(acc[2] * inv_n);
+            mean_rgba[3] = (float)(acc[3] * inv_n);
+        }
+    }
+
     s_slots[slot] = (TextureSlot){
         .image        = image,
         .memory       = mem,
@@ -512,6 +550,7 @@ static int upload_slot_rgba8(uint32_t slot, const uint8_t *rgba, uint32_t w, uin
         .mip_levels   = mips,
         .vram_bytes   = vram_bytes,
         .retire_point = 0u,
+        .mean_rgba    = { mean_rgba[0], mean_rgba[1], mean_rgba[2], mean_rgba[3] },
         .srgb         = srgb,
         .in_use       = true,
     };
@@ -561,18 +600,19 @@ bool texture_ensure_ready(void) {
     probe_format_support(vk, VK_FORMAT_R8G8B8A8_UNORM, &s_unorm_blit_ok, &s_unorm_hic_ok);
 
     // 1. Create bindless descriptor set layout (Set 1: 1024 sampled images + 18 samplers)
+    // Expose to both fragment and compute stages so compute GI/SSR/post can sample bindless PBR.
     VkDescriptorSetLayoutBinding bindings[2] = {
         {
             .binding         = 0u,
             .descriptorType  = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
             .descriptorCount = K_TEX_MAX_IMAGES,
-            .stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT,
+            .stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
         },
         {
             .binding         = 1u,
             .descriptorType  = VK_DESCRIPTOR_TYPE_SAMPLER,
             .descriptorCount = K_TEX_SAMPLER_COUNT,
-            .stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT,
+            .stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
         },
     };
     VkDescriptorBindingFlags bind_flags[2] = {
@@ -760,6 +800,32 @@ void texture_claim_frame(VkSemaphore acquire, uint64_t signal_point) {
     }
 }
 
+void texture_abort_frame(uint64_t signal_point) {
+    if (signal_point == 0u) {
+        return;
+    }
+    // Never let an aborted (unsignaled) timeline point stall future vkWaitSemaphores!
+    for (uint32_t i = 0u; i < k_tex_retire_cap; ++i) {
+        if (s_retired[i].active && s_retired[i].retire_point == signal_point) {
+            s_retired[i].retire_point = 0u;
+        }
+    }
+    for (uint32_t i = 0u; i < K_TEX_MAX_IMAGES; ++i) {
+        if (!s_slots[i].in_use && s_slots[i].retire_point == signal_point) {
+            s_slots[i].retire_point = 0u;
+        }
+    }
+    for (uint32_t i = 0u; i < k_tex_pending_cap; ++i) {
+        if (s_pending[i].in_use && s_pending[i].recorded && s_pending[i].signal_point == signal_point) {
+            s_pending[i].recorded     = false;
+            s_pending[i].signal_point = 0u;
+        }
+    }
+    if (s_cur_signal_pt == signal_point) {
+        s_cur_signal_pt = 0u;
+    }
+}
+
 VkDescriptorSetLayout texture_bindless_set_layout(void) {
     return s_bindless_dsl;
 }
@@ -860,11 +926,27 @@ bool texture_get_material_proxy_radiance(uint32_t mat_id, float out_albedo[3],
         return false;
     }
     const PbrMaterialGpu *m = &((const PbrMaterialGpu *)s_mat_buf.map)[mat_id];
-    const float met_keep = 1.0f - 0.45f * fminf(fmaxf(m->metallic_factor, 0.0f), 1.0f);
+    // Combine material factors with baked linear texture means so MR-textured
+    // dielectrics don't look like 100% metal and glossy surfaces unlock Bounded-VNDF SSR!
+    float base_mul[3] = { 1.0f, 1.0f, 1.0f };
+    if (m->tex_base < K_TEX_MAX_IMAGES && s_slots[m->tex_base].in_use) {
+        base_mul[0] = s_slots[m->tex_base].mean_rgba[0];
+        base_mul[1] = s_slots[m->tex_base].mean_rgba[1];
+        base_mul[2] = s_slots[m->tex_base].mean_rgba[2];
+    }
+    float rgh_mul = 1.0f;
+    float met_mul = 1.0f;
+    if (m->tex_mr < K_TEX_MAX_IMAGES && s_slots[m->tex_mr].in_use) {
+        rgh_mul = s_slots[m->tex_mr].mean_rgba[1]; // glTF 2.0 G = roughness
+        met_mul = s_slots[m->tex_mr].mean_rgba[2]; // glTF 2.0 B = metallic
+    }
+    const float eff_met = fminf(fmaxf(m->metallic_factor * met_mul, 0.0f), 1.0f);
+    const float eff_rgh = fminf(fmaxf(m->roughness_factor * rgh_mul, 0.04f), 1.0f);
+    const float met_keep = 1.0f - 0.45f * eff_met;
     if (out_albedo != nullptr) {
-        out_albedo[0] = fmaxf(m->base_color_factor[0] * met_keep, 0.0f);
-        out_albedo[1] = fmaxf(m->base_color_factor[1] * met_keep, 0.0f);
-        out_albedo[2] = fmaxf(m->base_color_factor[2] * met_keep, 0.0f);
+        out_albedo[0] = fmaxf(m->base_color_factor[0] * base_mul[0] * met_keep, 0.0f);
+        out_albedo[1] = fmaxf(m->base_color_factor[1] * base_mul[1] * met_keep, 0.0f);
+        out_albedo[2] = fmaxf(m->base_color_factor[2] * base_mul[2] * met_keep, 0.0f);
     }
     if (out_emissive != nullptr) {
         out_emissive[0] = fmaxf(m->emissive_factor[0], 0.0f);
@@ -872,9 +954,31 @@ bool texture_get_material_proxy_radiance(uint32_t mat_id, float out_albedo[3],
         out_emissive[2] = fmaxf(m->emissive_factor[2], 0.0f);
     }
     if (out_roughness != nullptr) {
-        *out_roughness = fminf(fmaxf(m->roughness_factor, 0.04f), 1.0f);
+        *out_roughness = eff_rgh;
     }
     return true;
+}
+
+uint32_t texture_material_feature_bits(uint32_t mat_id) {
+    if (!s_gpu_ready || s_mat_buf.map == nullptr || mat_id == 0u || mat_id >= s_mat_cursor) {
+        return 0u;
+    }
+    const PbrMaterialGpu *m = &((const PbrMaterialGpu *)s_mat_buf.map)[mat_id];
+    uint32_t bits = 0u;
+    const uint32_t coat_u8  = m->coat_aniso_packed & 0xFFu;
+    const int8_t   aniso_i8 = (int8_t)((m->coat_aniso_packed >> 16u) & 0xFFu);
+    const uint32_t sss_u8   = (m->sss_packed >> 24u) & 0xFFu;
+    if (coat_u8 > 0u || aniso_i8 != 0 || sss_u8 > 0u ||
+        (m->flags & (PBR_MAT_FLAG_HAS_CLEARCOAT | PBR_MAT_FLAG_HAS_ANISOTROPY | PBR_MAT_FLAG_HAS_SSS)) != 0u) {
+        bits |= 1u;
+    }
+    if ((m->flags & PBR_MAT_FLAG_HAS_POM) != 0u) {
+        bits |= 2u;
+    }
+    if ((m->flags & PBR_MAT_FLAG_UNLIT) != 0u) {
+        bits |= 4u;
+    }
+    return bits;
 }
 
 void texture_reset_scene_assets(void) {

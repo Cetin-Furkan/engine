@@ -30,21 +30,43 @@ static inline float rel_hash2f(int32_t x, int32_t y, uint32_t seed) {
     return (float)(rel_hash2i(x, y, seed) & 0xFFFFFFu) * (1.0f / 16777216.0f);
 }
 
+static inline int32_t rel_wrap(int32_t i, int32_t p) {
+    if ((p & (p - 1)) == 0) {
+        return i & (p - 1);
+    }
+    if ((uint32_t)i < (uint32_t)p) {
+        return i;
+    }
+    int32_t r = i % p;
+    return r < 0 ? (r + p) : r;
+}
+
+static inline int32_t rel_wrap_near(int32_t i, int32_t p) {
+    if (i < 0) return i + p;
+    if (i >= p) return i - p;
+    return i;
+}
+
+static inline int32_t rel_floori(float x) {
+    int32_t i = (int32_t)x;
+    return i - (x < (float)i);
+}
+
 static inline float rel_periodic_vnoise(float u, float v, int32_t px, int32_t py, uint32_t seed) {
     float fx = u * (float)px;
     float fy = v * (float)py;
-    int32_t ix = (int32_t)floorf(fx);
-    int32_t iy = (int32_t)floorf(fy);
+    int32_t ix = rel_floori(fx);
+    int32_t iy = rel_floori(fy);
     float tx = fx - (float)ix;
     float ty = fy - (float)iy;
     // Quintic C2 Hermite fade eliminates derivative ridges in Scharr normal maps!
     tx = tx * tx * tx * (tx * (tx * 6.0f - 15.0f) + 10.0f);
     ty = ty * ty * ty * (ty * (ty * 6.0f - 15.0f) + 10.0f);
 
-    int32_t x0 = ((ix % px) + px) % px;
-    int32_t y0 = ((iy % py) + py) % py;
-    int32_t x1 = (x0 + 1) % px;
-    int32_t y1 = (y0 + 1) % py;
+    int32_t x0 = rel_wrap(ix, px);
+    int32_t y0 = rel_wrap(iy, py);
+    int32_t x1 = (x0 + 1 == px) ? 0 : (x0 + 1);
+    int32_t y1 = (y0 + 1 == py) ? 0 : (y0 + 1);
 
     float v00 = rel_hash2f(x0, y0, seed);
     float v10 = rel_hash2f(x1, y0, seed);
@@ -65,41 +87,50 @@ static inline float rel_periodic_fbm(float u, float v, int32_t px, int32_t py,
     for (uint32_t o = 0u; o < octaves; ++o) {
         sum  += amp * rel_periodic_vnoise(u, v, cx, cy, seed + o * 53u);
         norm += amp;
-        cx *= 2;
-        cy *= 2;
+        cx <<= 1;
+        cy <<= 1;
         amp *= 0.5f;
     }
     return norm > 1.0e-6f ? (sum / norm) : 0.0f;
 }
 
 // Periodic seamless Worley cellular distance (returns f1 = nearest, f2 = second nearest).
+// Uses squared distances inside the 3x3 cell loop (2 sqrtf instead of 9 -> bit-exact!) and
+// zero signed idiv instructions via hoisted near-wrap indices.
 static inline void rel_periodic_worley(float u, float v, int32_t cells, uint32_t seed,
                                        float *out_f1, float *out_f2) {
     float fx = u * (float)cells;
     float fy = v * (float)cells;
-    int32_t ix = (int32_t)floorf(fx);
-    int32_t iy = (int32_t)floorf(fy);
-    float f1 = 10.0f;
-    float f2 = 10.0f;
+    int32_t ix = rel_floori(fx);
+    int32_t iy = rel_floori(fy);
+    int32_t bx = rel_wrap(ix, cells);
+    int32_t by = rel_wrap(iy, cells);
+
+    float f1_sq = 100.0f;
+    float f2_sq = 100.0f;
     for (int32_t oy = -1; oy <= 1; ++oy) {
+        int32_t cy = iy + oy;
+        int32_t wy = rel_wrap_near(by + oy, cells);
         for (int32_t ox = -1; ox <= 1; ++ox) {
             int32_t cx = ix + ox;
-            int32_t cy = iy + oy;
-            int32_t wx = ((cx % cells) + cells) % cells;
-            int32_t wy = ((cy % cells) + cells) % cells;
+            int32_t wx = rel_wrap_near(bx + ox, cells);
             float jx = 0.15f + 0.70f * rel_hash2f(wx, wy, seed + 17u);
             float jy = 0.15f + 0.70f * rel_hash2f(wx, wy, seed + 89u);
             float dx = ((float)cx + jx) - fx;
             float dy = ((float)cy + jy) - fy;
-            float d  = sqrtf(dx * dx + dy * dy);
-            if (d < f1) {
-                f2 = f1;
-                f1 = d;
-            } else if (d < f2) {
-                f2 = d;
+            float d2 = dx * dx + dy * dy;
+            if (d2 < f1_sq) {
+                f2_sq = f1_sq;
+                f1_sq = d2;
+            } else if (d2 < f2_sq) {
+                f2_sq = d2;
             }
         }
     }
-    *out_f1 = f1;
-    *out_f2 = f2;
+    *out_f1 = sqrtf(f1_sq);
+    *out_f2 = sqrtf(f2_sq);
 }
+
+typedef void (*RelRowRangeFn)(uint32_t y0, uint32_t y1, void *ctx);
+
+void rel_parallel_rows(uint32_t rows, RelRowRangeFn fn, void *ctx);

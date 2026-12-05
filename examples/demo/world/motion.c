@@ -134,12 +134,73 @@ static bool obb_hit(const MotionBody *a, const MotionBody *b, float half, float 
     return true;
 }
 
+static bool obb_vs_sphere_hit(const MotionBody *box, const MotionBody *sph, float half,
+                              float *pen, float n[3], bool flip_normal) {
+    float r = sph->radius > 0.0f ? sph->radius : half;
+    float ax[3], ay[3], az[3];
+    fillet_axes(box->yaw, ax, ay, az);
+    float dx = sph->x - box->x;
+    float dy = sph->y - box->y;
+    float dz = sph->z - box->z;
+    float lx = dx * ax[0] + dy * ax[1] + dz * ax[2];
+    float ly = dx * ay[0] + dy * ay[1] + dz * ay[2];
+    float lz = dx * az[0] + dy * az[1] + dz * az[2];
+    float cx = fmaxf(-half, fminf(half, lx));
+    float cy = fmaxf(-half, fminf(half, ly));
+    float cz = fmaxf(-half, fminf(half, lz));
+    float dlx = lx - cx;
+    float dly = ly - cy;
+    float dlz = lz - cz;
+    float dist2 = dlx * dlx + dly * dly + dlz * dlz;
+    float limit = r - k_slop;
+    if (!(limit > 0.0f) || !(dist2 < limit * limit)) {
+        return false;
+    }
+    float nx_l = 0.0f, ny_l = 0.0f, nz_l = 0.0f;
+    float depth = 0.0f;
+    if (dist2 > 1.0e-8f) {
+        float dist = sqrtf(dist2);
+        float inv  = 1.0f / dist;
+        nx_l  = dlx * inv;
+        ny_l  = dly * inv;
+        nz_l  = dlz * inv;
+        depth = r - dist;
+    } else {
+        // Sphere center lies inside the OBB: push along shallowest local face
+        float px = half - fabsf(lx);
+        float py = half - fabsf(ly);
+        float pz = half - fabsf(lz);
+        if (px <= py && px <= pz) {
+            nx_l  = lx >= 0.0f ? 1.0f : -1.0f;
+            depth = px + r;
+        } else if (py <= pz) {
+            ny_l  = ly >= 0.0f ? 1.0f : -1.0f;
+            depth = py + r;
+        } else {
+            nz_l  = lz >= 0.0f ? 1.0f : -1.0f;
+            depth = pz + r;
+        }
+    }
+    float sgn = flip_normal ? -1.0f : 1.0f;
+    n[0] = sgn * (nx_l * ax[0] + ny_l * ay[0] + nz_l * az[0]);
+    n[1] = sgn * (nx_l * ax[1] + ny_l * ay[1] + nz_l * az[1]);
+    n[2] = sgn * (nx_l * ax[2] + ny_l * ay[2] + nz_l * az[2]);
+    *pen = depth;
+    return true;
+}
+
 static bool body_hit(const MotionBody *a, const MotionBody *b, float half, float *pen, float n[3]) {
     if (!a->spherical && !b->spherical) {
         return obb_hit(a, b, half, pen, n);
     }
-    float ra = a->spherical ? (a->radius > 0.0f ? a->radius : half) : half;
-    float rb = b->spherical ? (b->radius > 0.0f ? b->radius : half) : half;
+    if (!a->spherical && b->spherical) {
+        return obb_vs_sphere_hit(a, b, half, pen, n, false);
+    }
+    if (a->spherical && !b->spherical) {
+        return obb_vs_sphere_hit(b, a, half, pen, n, true);
+    }
+    float ra = a->radius > 0.0f ? a->radius : half;
+    float rb = b->radius > 0.0f ? b->radius : half;
     float dx = b->x - a->x;
     float dy = b->y - a->y;
     float dz = b->z - a->z;
@@ -204,8 +265,32 @@ static void sleep_one(MotionBody *bodies, uint32_t count, uint32_t index, float 
         return;
     }
     float speed = sqrtf(b->vx * b->vx + b->vy * b->vy + b->vz * b->vz);
+    if (speed > k_sleep_speed) {
+        return;
+    }
     float rest = ground + body_rest_lift(b, half);
-    if (speed > k_sleep_speed || fabsf(b->z - rest) > k_slop) {
+    bool on_ground = (fabsf(b->z - rest) <= k_slop);
+    bool supported = on_ground;
+    if (!supported && fabsf(b->vz) < k_sleep_speed * 0.5f) {
+        // Check if stably resting atop another sleeping or near-still body below
+        float my_lift = body_rest_lift(b, half);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (i == index || bodies[i].z >= b->z) {
+                continue;
+            }
+            float sp_i = sqrtf(bodies[i].vx * bodies[i].vx + bodies[i].vy * bodies[i].vy + bodies[i].vz * bodies[i].vz);
+            if (sp_i > k_sleep_speed) {
+                continue;
+            }
+            float horiz = hypotf(b->x - bodies[i].x, b->y - bodies[i].y);
+            float reach = my_lift + body_rest_lift(&bodies[i], half);
+            if (horiz < reach && (b->z - bodies[i].z) <= reach + k_slop * 3.0f) {
+                supported = true;
+                break;
+            }
+        }
+    }
+    if (!supported) {
         return;
     }
     for (uint32_t i = 0; i < count; ++i) {
@@ -216,7 +301,9 @@ static void sleep_one(MotionBody *bodies, uint32_t count, uint32_t index, float 
     b->vx = 0.0f;
     b->vy = 0.0f;
     b->vz = 0.0f;
-    b->z = rest;
+    if (on_ground) {
+        b->z = rest;
+    }
     b->awake = false;
 }
 
@@ -395,7 +482,7 @@ bool motion_prepare_avbd_step(MotionBody     *bodies,
                 .kind             = AVBD_CON_CONTACT_PAIR,
                 .vert_a           = i,
                 .vert_b           = j,
-                .hash_key         = 0x20000u | (i << 8u) | j,
+                .hash_key         = 0x20000000u | ((i & 0x3FFFu) << 14u) | (j & 0x3FFFu),
                 .normal_or_target = { ux, uy, uz },
                 .rest_or_offset   = d_sep,
                 .stiffness_min    = 1.0e7f,
@@ -491,6 +578,8 @@ void motion_apply_solved_avbd(MotionBody           *bodies,
                     bodies[i].y -= hy * shift;
                     bodies[j].x += hx * shift;
                     bodies[j].y += hy * shift;
+                    bodies[i].awake = true;
+                    bodies[j].awake = true;
                     trade(&bodies[i], &bodies[j], hx, hy, 0.0f);
                 } else {
                     float shift = pen * 0.5f;
@@ -500,6 +589,8 @@ void motion_apply_solved_avbd(MotionBody           *bodies,
                     bodies[j].x += n[0] * shift;
                     bodies[j].y += n[1] * shift;
                     bodies[j].z  = fmaxf(bodies[j].z + n[2] * shift, rest_z[j]);
+                    bodies[i].awake = true;
+                    bodies[j].awake = true;
                     trade(&bodies[i], &bodies[j], n[0], n[1], n[2]);
                 }
             }

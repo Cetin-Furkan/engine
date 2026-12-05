@@ -163,7 +163,8 @@ static void compute_mesh_proxy_meta(SceneMeshRecord *rec, const SceneMeshletBuil
 
 static int upload_mesh_build_at(uint32_t mesh_id, uint32_t ml_base, uint32_t vx_base,
                                 uint32_t tr_base, const SceneMeshletBuild *b) {
-    SceneMeshlet *patched = malloc((size_t)b->meshlet_count * sizeof(*patched));
+    SceneMeshlet *patched = aligned_alloc(alignof(SceneMeshlet),
+                                          (size_t)b->meshlet_count * sizeof(*patched));
     if (patched == nullptr) {
         return -1;
     }

@@ -251,8 +251,8 @@ static void draw_ui_batch(VulkanContext *vk, VkCommandBuffer cmd,
     memcpy(sl.cpu, insts, (size_t)count * sizeof(UiInst));
     if (!vulkan_gfx_bind(vk, cmd, &s_ui_pipe)) return;
     UiPush up = { .insts_bda = sl.gpu, .fb_w = width, .fb_h = height, .time_s = time_s };
-    vkCmdPushConstants(cmd, s_ui_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                       0u, sizeof up, &up);
+    vulkan_cmd_push(cmd, s_ui_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                    sizeof up, &up);
     vkCmdDraw(cmd, 6u, count, 0u, 0u);
 }
 
@@ -272,8 +272,8 @@ static void draw_text_batch(VulkanContext *vk, VkCommandBuffer cmd,
         .atlas_dim  = s_font.atlas_dim,
         .spread_px  = s_font.spread_px,
     };
-    vkCmdPushConstants(cmd, s_text_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                       0u, sizeof tp, &tp);
+    vulkan_cmd_push(cmd, s_text_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                    sizeof tp, &tp);
     vkCmdDraw(cmd, 6u, count, 0u, 0u);
 }
 
@@ -299,8 +299,8 @@ static void draw_single_card(VulkanContext *vk, VkCommandBuffer cmd,
         .accent    = { ci->accent[0],  ci->accent[1],  ci->accent[2],  1.0f },
         .bg_tint   = { ci->bg_tint[0], ci->bg_tint[1], ci->bg_tint[2], 1.0f },
     };
-    vkCmdPushConstants(cmd, s_card_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                       0u, sizeof cp, &cp);
+    vulkan_cmd_push(cmd, s_card_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                    sizeof cp, &cp);
     vkCmdDraw(cmd, 6u, 1u, 0u, 0u);
 }
 
@@ -774,8 +774,8 @@ void lapse_renderer_draw(VulkanContext *vk, VkCommandBuffer cmd,
             .fb_w    = width,
             .fb_h    = height,
         };
-        vkCmdPushConstants(cmd, s_bg_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                           0u, sizeof bp, &bp);
+        vulkan_cmd_push(cmd, s_bg_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                        sizeof bp, &bp);
         vkCmdDraw(cmd, 3u, 1u, 0u, 0u);
     }
 

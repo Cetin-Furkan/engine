@@ -269,8 +269,8 @@ int gltf_blend_export_to_glb(const char *blend_path, char *out_glb_path, size_t 
             nullptr,
         };
         execvp(blender_bin, argv);
-        fprintf(stderr, "[Blender] Failed to execute '%s' (%s). Install Blender or export .glb/.gltf.\n",
-                blender_bin, strerror(errno));
+        static const char k_exec_err[] = "[Blender] Failed to execute blender; install Blender or export .glb/.gltf.\n";
+        (void)write(STDERR_FILENO, k_exec_err, sizeof(k_exec_err) - 1u);
         _exit(127);
     }
 

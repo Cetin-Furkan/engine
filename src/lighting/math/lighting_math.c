@@ -1,3 +1,4 @@
+#include "gold/gold_cpu.h"
 #include "lighting/lighting.h"
 #include <math.h>
 #include <stdbit.h>
@@ -17,196 +18,49 @@ static float clampf(float v, float lo, float hi) {
 }
 
 uint16_t lighting_f32_to_f16(float v) {
-    uint32_t bits = 0u;
-    memcpy(&bits, &v, sizeof bits);
-    uint32_t sign = (bits >> 16u) & 0x8000u;
-    int32_t  exp  = (int32_t)((bits >> 23u) & 0xFFu) - 127 + 15;
-    uint32_t mant = bits & 0x007FFFFFu;
-
-    if (exp <= 0) {
-        if (exp < -10) {
-            return (uint16_t)sign;
-        }
-        mant = (mant | 0x00800000u) >> (uint32_t)(1 - exp);
-        if ((mant & 0x00001000u) != 0u) {
-            mant += 0x00002000u;
-        }
-        return (uint16_t)(sign | (mant >> 13u));
-    }
-    if (exp >= 31) {
-        if (((bits >> 23u) & 0xFFu) == 0xFFu && mant != 0u) {
-            return (uint16_t)(sign | 0x7E00u); // Quiet NaN
-        }
-        return (uint16_t)(sign | 0x7C00u);     // Clamp overflow to Inf
-    }
-    if ((mant & 0x00001000u) != 0u) {
-        mant += 0x00002000u;
-        if ((mant & 0x00800000u) != 0u) {
-            mant = 0u;
-            exp += 1;
-            if (exp >= 31) {
-                return (uint16_t)(sign | 0x7C00u);
-            }
-        }
-    }
-    return (uint16_t)(sign | ((uint32_t)exp << 10u) | (mant >> 13u));
+    return gold_f32_to_f16_rtne(v);
 }
 
 float lighting_f16_to_f32(uint16_t h) {
-    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16u;
-    uint32_t exp  = (h >> 10u) & 0x1Fu;
-    uint32_t mant = h & 0x03FFu;
-    uint32_t out  = 0u;
-
-    if (exp == 0u) {
-        if (mant == 0u) {
-            out = sign;
-        } else {
-            exp = 1u;
-            while ((mant & 0x0400u) == 0u) {
-                mant <<= 1u;
-                exp -= 1u;
-            }
-            mant &= 0x03FFu;
-            out = sign | ((exp + (127u - 15u)) << 23u) | (mant << 13u);
-        }
-    } else if (exp == 31u) {
-        out = sign | 0x7F800000u | (mant << 13u);
-    } else {
-        out = sign | ((exp + (127u - 15u)) << 23u) | (mant << 13u);
-    }
-
-    float res = 0.0f;
-    memcpy(&res, &out, sizeof res);
-    return res;
+    return gold_f16_to_f32(h);
 }
 
-// Khronos / Vulkan standard shared-exponent RGB9E5 [0 .. 65408]:
-// 9-bit unsigned mantissas (R[8:0], G[17:9], B[26:18]) + 5-bit biased exponent E[31:27], bias=15.
 uint32_t lighting_pack_rgb9e5(float r, float g, float b) {
-    const float k_max_rgb9e5 = 65408.0f;
-    float rc = isfinite(r) ? clampf(r, 0.0f, k_max_rgb9e5) : 0.0f;
-    float gc = isfinite(g) ? clampf(g, 0.0f, k_max_rgb9e5) : 0.0f;
-    float bc = isfinite(b) ? clampf(b, 0.0f, k_max_rgb9e5) : 0.0f;
-
-    float max_c = fmaxf(rc, fmaxf(gc, bc));
-    if (max_c < 1.52587890625e-5f) { // < 2^-16
-        return 0u;
-    }
-
-    int exp_unbiased = 0;
-    (void)frexpf(max_c, &exp_unbiased); // max_c = m * 2^exp_unbiased, m in [0.5, 1)
-    int exp_shared = exp_unbiased + 15;
-    if (exp_shared < 0) {
-        exp_shared = 0;
-    }
-    if (exp_shared > 31) {
-        exp_shared = 31;
-    }
-
-    float denom = ldexpf(1.0f, exp_shared - 15 - 9);
-    uint32_t max_m = (uint32_t)lrintf(max_c / denom);
-    if (max_m >= 512u && exp_shared < 31) {
-        exp_shared += 1;
-        denom *= 2.0f;
-    }
-
-    uint32_t rm = (uint32_t)clampf(roundf(rc / denom), 0.0f, 511.0f);
-    uint32_t gm = (uint32_t)clampf(roundf(gc / denom), 0.0f, 511.0f);
-    uint32_t bm = (uint32_t)clampf(roundf(bc / denom), 0.0f, 511.0f);
-    return rm | (gm << 9u) | (bm << 18u) | ((uint32_t)exp_shared << 27u);
+    return gold_pack_rgb9e5(r, g, b);
 }
 
 void lighting_unpack_rgb9e5(uint32_t packed, float out_rgb[3]) {
-    uint32_t rm  =  packed         & 0x1FFu;
-    uint32_t gm  = (packed >>  9u) & 0x1FFu;
-    uint32_t bm  = (packed >> 18u) & 0x1FFu;
-    int32_t  exp = (int32_t)((packed >> 27u) & 0x1Fu) - 15 - 9;
-    float scale  = ldexpf(1.0f, exp);
-    out_rgb[0]   = (float)rm * scale;
-    out_rgb[1]   = (float)gm * scale;
-    out_rgb[2]   = (float)bm * scale;
-}
-
-static void oct_encode_unit(float nx, float ny, float nz, float *out_ex, float *out_ey) {
-    float len = sqrtf(nx * nx + ny * ny + nz * nz);
-    if (len < 1.0e-8f) {
-        *out_ex = 0.0f;
-        *out_ey = 0.0f;
-        return;
+    if (out_rgb != nullptr) {
+        gold_unpack_rgb9e5(packed, out_rgb);
     }
-    nx /= len;
-    ny /= len;
-    nz /= len;
-    float inv_l1 = 1.0f / (fabsf(nx) + fabsf(ny) + fabsf(nz));
-    float ex = nx * inv_l1;
-    float ey = ny * inv_l1;
-    if (nz < 0.0f) {
-        float sx = ex >= 0.0f ? 1.0f : -1.0f;
-        float sy = ey >= 0.0f ? 1.0f : -1.0f;
-        float tx = (1.0f - fabsf(ey)) * sx;
-        float ty = (1.0f - fabsf(ex)) * sy;
-        ex = tx;
-        ey = ty;
-    }
-    *out_ex = clampf(ex, -1.0f, 1.0f);
-    *out_ey = clampf(ey, -1.0f, 1.0f);
-}
-
-static void oct_decode_unit(float ex, float ey, float out_nrm[3]) {
-    ex = clampf(ex, -1.0f, 1.0f);
-    ey = clampf(ey, -1.0f, 1.0f);
-    float vx = ex;
-    float vy = ey;
-    float vz = 1.0f - fabsf(ex) - fabsf(ey);
-    if (vz < 0.0f) {
-        float sx = vx >= 0.0f ? 1.0f : -1.0f;
-        float sy = vy >= 0.0f ? 1.0f : -1.0f;
-        float tx = (1.0f - fabsf(vy)) * sx;
-        float ty = (1.0f - fabsf(vx)) * sy;
-        vx = tx;
-        vy = ty;
-    }
-    float len = sqrtf(vx * vx + vy * vy + vz * vz);
-    if (len < 1.0e-8f) {
-        out_nrm[0] = 0.0f;
-        out_nrm[1] = 0.0f;
-        out_nrm[2] = 1.0f;
-        return;
-    }
-    out_nrm[0] = vx / len;
-    out_nrm[1] = vy / len;
-    out_nrm[2] = vz / len;
 }
 
 uint32_t lighting_pack_oct_snorm16(float nx, float ny, float nz) {
-    float ex = 0.0f;
-    float ey = 0.0f;
-    oct_encode_unit(nx, ny, nz, &ex, &ey);
-    int16_t qx = (int16_t)lrintf(ex * 32767.0f);
-    int16_t qy = (int16_t)lrintf(ey * 32767.0f);
-    return ((uint32_t)(uint16_t)qx) | (((uint32_t)(uint16_t)qy) << 16u);
+    int16_t q[2] = {0};
+    gold_oct_encode_snorm16(nx, ny, nz, q);
+    return ((uint32_t)(uint16_t)q[0]) | (((uint32_t)(uint16_t)q[1]) << 16u);
 }
 
 void lighting_unpack_oct_snorm16(uint32_t packed, float out_nrm[3]) {
-    int16_t qx = (int16_t)(packed & 0xFFFFu);
-    int16_t qy = (int16_t)((packed >> 16u) & 0xFFFFu);
-    oct_decode_unit((float)qx / 32767.0f, (float)qy / 32767.0f, out_nrm);
+    if (out_nrm != nullptr) {
+        int16_t qx = (int16_t)(packed & 0xFFFFu);
+        int16_t qy = (int16_t)((packed >> 16u) & 0xFFFFu);
+        gold_oct_decode_snorm16(qx, qy, out_nrm);
+    }
 }
 
 uint16_t lighting_pack_oct_snorm8(float nx, float ny, float nz) {
-    float ex = 0.0f;
-    float ey = 0.0f;
-    oct_encode_unit(nx, ny, nz, &ex, &ey);
-    int8_t qx = (int8_t)lrintf(ex * 127.0f);
-    int8_t qy = (int8_t)lrintf(ey * 127.0f);
-    return ((uint16_t)(uint8_t)qx) | (((uint16_t)(uint8_t)qy) << 8u);
+    int8_t q[2] = {0};
+    gold_oct_encode_snorm8(nx, ny, nz, q);
+    return ((uint16_t)(uint8_t)q[0]) | (((uint16_t)(uint8_t)q[1]) << 8u);
 }
 
 void lighting_unpack_oct_snorm8(uint16_t packed, float out_nrm[3]) {
-    int8_t qx = (int8_t)(packed & 0xFFu);
-    int8_t qy = (int8_t)((packed >> 8u) & 0xFFu);
-    oct_decode_unit((float)qx / 127.0f, (float)qy / 127.0f, out_nrm);
+    if (out_nrm != nullptr) {
+        int8_t qx = (int8_t)(packed & 0xFFu);
+        int8_t qy = (int8_t)((packed >> 8u) & 0xFFu);
+        gold_oct_decode_snorm8(qx, qy, out_nrm);
+    }
 }
 
 uint32_t lighting_ssilvb_sector_mask(float alpha_min, float alpha_max) {
@@ -1090,9 +944,10 @@ void lighting_sun_color_from_elev(float elev_rad, float out_color[3]) {
     if (out_color == nullptr) {
         return;
     }
-    // Physical atmospheric transmittance approximation (Rayleigh + Mie optical airmass)
-    float sin_e = clampf(sinf(clampf(elev_rad, 0.01f, k_half_pi)), 0.01f, 1.0f);
-    float airmass = 1.0f / (sin_e + 0.15f * powf(sin_e * 57.29578f + 3.885f, -1.253f));
+    // Physical atmospheric transmittance approximation (Kasten-Young optical airmass in degrees)
+    float sin_e   = clampf(sinf(clampf(elev_rad, 0.01f, k_half_pi)), 0.01f, 1.0f);
+    float el_deg  = asinf(sin_e) * 57.29578f;
+    float airmass = 1.0f / (sin_e + 0.15f * powf(el_deg + 3.885f, -1.253f));
     float tr_r = expf(-0.095f * airmass);
     float tr_g = expf(-0.185f * airmass);
     float tr_b = expf(-0.345f * airmass);

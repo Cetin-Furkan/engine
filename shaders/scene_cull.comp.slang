@@ -40,26 +40,27 @@ bool test_hiz_occluded(float3 world_center, float world_radius, float depth_bias
     if (pc.enable_hiz == 0u || pc.hiz_bda == 0ull) {
         return false;
     }
-    SceneHizHeader hdr = ((SceneHizHeader *)pc.hiz_bda)[0];
-    if (hdr.mip_count == 0u || hdr.full_width == 0u || hdr.full_height == 0u) {
+    SceneHizHeader *hdr = (SceneHizHeader *)pc.hiz_bda;
+    uint mcnt = hdr->mip_count;
+    uint fw   = hdr->full_width;
+    uint fh   = hdr->full_height;
+    if (mcnt == 0u || fw == 0u || fh == 0u) {
         return false;
     }
-    if (use_prev_cam && hdr.valid == 0u) {
+    if (use_prev_cam && hdr->valid == 0u) {
         return false;
     }
 
-    float4 q    = use_prev_cam ? float4(hdr.prev_qx, hdr.prev_qy, hdr.prev_qz, hdr.prev_qw)
+    float4 q    = use_prev_cam ? float4(hdr->prev_qx, hdr->prev_qy, hdr->prev_qz, hdr->prev_qw)
                                : float4(pc.qx, pc.qy, pc.qz, pc.qw);
-    float3 cam  = use_prev_cam ? float3(hdr.prev_cam_x, hdr.prev_cam_y, hdr.prev_cam_z)
+    float3 cam  = use_prev_cam ? float3(hdr->prev_cam_x, hdr->prev_cam_y, hdr->prev_cam_z)
                                : float3(pc.cam_x, pc.cam_y, pc.cam_z);
-    float zoom  = use_prev_cam ? hdr.prev_zoom : pc.zoom;
-    float persp = use_prev_cam ? asfloat(hdr.pad0) : pc.persp;
-    uint  fw    = hdr.full_width;
-    uint  fh    = hdr.full_height;
+    float zoom  = use_prev_cam ? hdr->prev_zoom : pc.zoom;
+    float persp = use_prev_cam ? asfloat(hdr->pad0) : pc.persp;
 
     float3 vc = view_of(world_center, q, cam);
     float  z_sphere_max;
-    float  cx_px, cy_px, r_px;
+    float  x_px_min, x_px_max, y_px_min, y_px_max;
 
     if (persp > 1.0e-7) {
         float w_near_sph = 1.0 - (vc.z + world_radius) * persp;
@@ -67,42 +68,66 @@ bool test_hiz_occluded(float3 world_center, float world_radius, float depth_bias
             return false;
         }
         float w_c = max(1.0 - vc.z * persp, k_persp_w_near);
+        float rw  = world_radius * persp;
+        float rw2 = rw * rw;
+        float w2  = w_c * w_c;
+        if (w_c <= rw + 1.0e-4) {
+            return false;
+        }
         z_sphere_max = (k_persp_w_near / w_near_sph) + depth_bias + 1.5e-4;
-        cx_px = 0.5 * float(fw) + (vc.x / w_c) * zoom;
-        cy_px = 0.5 * float(fh) - (vc.y / w_c) * zoom;
-        r_px  = (world_radius / w_near_sph) * zoom + 2.0;
+
+        // Exact Mara & McGuire (JCGT 2013) tangent-cone projected sphere screen AABB
+        float denom = max(w2 - rw2, 1.0e-6);
+        float xw = vc.x * persp;
+        float tx = sqrt(max(xw * xw + w2 - rw2, 0.0));
+        float qx_c = (vc.x * w_c) / denom;
+        float qx_e = (world_radius * tx) / denom;
+
+        float yw = vc.y * persp;
+        float ty = sqrt(max(yw * yw + w2 - rw2, 0.0));
+        float qy_c = (vc.y * w_c) / denom;
+        float qy_e = (world_radius * ty) / denom;
+
+        x_px_min = 0.5 * float(fw) + (qx_c - qx_e) * zoom - 1.5;
+        x_px_max = 0.5 * float(fw) + (qx_c + qx_e) * zoom + 1.5;
+        y_px_min = 0.5 * float(fh) - (qy_c + qy_e) * zoom - 1.5;
+        y_px_max = 0.5 * float(fh) - (qy_c - qy_e) * zoom + 1.5;
     } else {
         z_sphere_max = 0.5 + (vc.z + world_radius) / 8192.0 + depth_bias + 1.5e-4;
-        cx_px = 0.5 * float(fw) + vc.x * zoom;
-        cy_px = 0.5 * float(fh) - vc.y * zoom;
-        r_px  = world_radius * zoom + 1.0;
+        float cx_px = 0.5 * float(fw) + vc.x * zoom;
+        float cy_px = 0.5 * float(fh) - vc.y * zoom;
+        float r_px  = world_radius * zoom + 1.0;
+        x_px_min = cx_px - r_px;
+        x_px_max = cx_px + r_px;
+        y_px_min = cy_px - r_px;
+        y_px_max = cy_px + r_px;
     }
     if (z_sphere_max >= 1.0) {
         return false;
     }
 
     if (use_prev_cam) {
-        if (cx_px - r_px < 0.0 || cx_px + r_px >= float(fw) ||
-            cy_px - r_px < 0.0 || cy_px + r_px >= float(fh)) {
+        if (x_px_min < 0.0 || x_px_max >= float(fw) ||
+            y_px_min < 0.0 || y_px_max >= float(fh)) {
             return false;
         }
     }
 
-    if (cx_px + r_px < 0.0 || cx_px - r_px >= float(fw) ||
-        cy_px + r_px < 0.0 || cy_px - r_px >= float(fh)) {
+    if (x_px_max < 0.0 || x_px_min >= float(fw) ||
+        y_px_max < 0.0 || y_px_min >= float(fh)) {
         return false;
     }
 
-    uint x0 = uint(clamp(floor(cx_px - r_px), 0.0, float(fw - 1u)));
-    uint x1 = uint(clamp(ceil(cx_px + r_px),  0.0, float(fw - 1u)));
-    uint y0 = uint(clamp(floor(cy_px - r_px), 0.0, float(fh - 1u)));
-    uint y1 = uint(clamp(ceil(cy_px + r_px),  0.0, float(fh - 1u)));
+    uint x0 = uint(clamp(floor(x_px_min), 0.0, float(fw - 1u)));
+    uint x1 = uint(clamp(ceil(x_px_max),  0.0, float(fw - 1u)));
+    uint y0 = uint(clamp(floor(y_px_min), 0.0, float(fh - 1u)));
+    uint y1 = uint(clamp(ceil(y_px_max),  0.0, float(fh - 1u)));
 
     uint span  = max(1u, max(x1 - x0, y1 - y0));
-    uint mip   = min(uint(firstbithigh(span)), hdr.mip_count - 1u);
+    uint mip   = min(uint(firstbithigh(span)), mcnt - 1u);
     uint shift = mip + 1u;
 
-    SceneHizMipInfo mi = hdr.mips[mip];
+    SceneHizMipInfo mi = hdr->mips[mip];
     uint mx0 = min(x0 >> shift, mi.width - 1u);
     uint mx1 = min(x1 >> shift, mi.width - 1u);
     uint my0 = min(y0 >> shift, mi.height - 1u);
@@ -119,15 +144,16 @@ bool test_hiz_occluded(float3 world_center, float world_radius, float depth_bias
     return z_sphere_max < hiz_min;
 }
 
-void compute_meshlet_world_sphere(SceneMeshlet ml, SceneInstance inst,
+void compute_meshlet_world_sphere(SceneMeshlet *ml, SceneInstance *inst,
                                   out float3 out_center, out float out_radius) {
-    float  sz  = clamp(1.0 + inst.squash, 0.45, 1.85);
+    float  sz  = clamp(1.0 + inst->squash, 0.45, 1.85);
     float  sxy = rsqrt(sz);
     float  pad = 0.0;
-    float3 lc  = ml.center;
-    uint def_slot  = inst.deform_slot & 0xFFu;
-    uint skin_slot = (inst.deform_slot >> 8u) & 0xFFu;
-    if ((inst.flags & k_scene_flag_skinned) != 0u && pc.cull_slot_bda != 0ull) {
+    float3 lc  = ml->center;
+    uint   dslot     = inst->deform_slot;
+    uint   def_slot  = dslot & 0xFFu;
+    uint   skin_slot = (dslot >> 8u) & 0xFFu;
+    if ((inst->flags & k_scene_flag_skinned) != 0u && pc.cull_slot_bda != 0ull) {
         SceneSkinPalette *pal = (SceneSkinPalette *)(pc.cull_slot_bda + k_slot_off_skin);
         uint sidx = (skin_slot == 0u) ? 0u : (skin_slot - 1u);
         uint scnt = min(pal->slot_count, 8u);
@@ -135,11 +161,11 @@ void compute_meshlet_world_sphere(SceneMeshlet ml, SceneInstance inst,
             SceneSkinRange sr = pal->slots[sidx];
             uint bcnt = min(sr.bone_count, 128u);
             if (bcnt > 0u) {
-                uint          boff = min(sr.bone_offset, 255u);
-                uint          b    = min(boff + min(ml.flags & 0x7Fu, bcnt - 1u), 255u);
-                SceneSkinBone bm   = pal->bones[b];
-                float4        c4   = float4(lc, 1.0);
-                lc   = float3(dot(bm.r0, c4), dot(bm.r1, c4), dot(bm.r2, c4));
+                uint           boff = min(sr.bone_offset, 255u);
+                uint           b    = min(boff + min(ml->flags & 0x7Fu, bcnt - 1u), 255u);
+                SceneSkinBone *bm   = &pal->bones[b];
+                float4         c4   = float4(lc, 1.0);
+                lc   = float3(dot(bm->r0, c4), dot(bm->r1, c4), dot(bm->r2, c4));
                 pad += sr.max_joint_pad;
             }
         }
@@ -148,32 +174,33 @@ void compute_meshlet_world_sphere(SceneMeshlet ml, SceneInstance inst,
         SceneDeformSlot *ds = &((SceneDeformSlot *)(pc.cull_slot_bda + k_slot_off_deform))[def_slot - 1u];
         pad += ds->max_disp;
     }
-    out_center = scene_transform_point_squash(lc, inst);
-    out_radius = max(sxy, sz) * inst.bound_scale * (ml.radius + pad);
+    out_center = scene_transform_point_squash_ptr(lc, inst);
+    out_radius = max(sxy, sz) * inst->bound_scale * (ml->radius + pad);
 }
 
-bool test_cone_backfacing_dir(SceneMeshlet ml, SceneInstance inst, float3 view_dir_world,
+bool test_cone_backfacing_dir(SceneMeshlet *ml, SceneInstance *inst, float3 view_dir_world,
                               float world_radius, float eye_dist, bool is_persp) {
-    if ((inst.flags & k_scene_flag_two_sided) != 0u ||
-        (inst.flags & k_scene_flag_skinned) != 0u ||
-        ml.cone_cutoff_s16 <= -32767) {
+    uint iflags = inst->flags;
+    if ((iflags & k_scene_flag_two_sided) != 0u ||
+        (iflags & k_scene_flag_skinned) != 0u ||
+        ml->cone_cutoff_s16 <= -32767) {
         return false;
     }
-    uint def_slot = inst.deform_slot & 0xFFu;
+    uint def_slot = inst->deform_slot & 0xFFu;
     if (def_slot != 0u && def_slot <= 16u && pc.cull_slot_bda != 0ull) {
         SceneDeformSlot *ds = &((SceneDeformSlot *)(pc.cull_slot_bda + k_slot_off_deform))[def_slot - 1u];
         if (ds->max_disp > 0.35) {
             return false;
         }
     }
-    float cutoff = float(ml.cone_cutoff_s16) * (1.0 / 32767.0);
-    float3 axis  = scene_oct_decode(ml.cone_axis_oct_x, ml.cone_axis_oct_y);
+    float cutoff = float(ml->cone_cutoff_s16) * (1.0 / 32767.0);
+    float3 axis  = scene_oct_decode(ml->cone_axis_oct_x, ml->cone_axis_oct_y);
 
-    float sz  = clamp(1.0 + inst.squash, 0.45, 1.85);
+    float sz  = clamp(1.0 + inst->squash, 0.45, 1.85);
     float sxy = rsqrt(sz);
-    float3 a0 = inst.world_r0.xyz * sxy;
-    float3 a1 = inst.world_r1.xyz * sxy;
-    float3 a2 = inst.world_r2.xyz * sz;
+    float3 a0 = inst->world_r0.xyz * sxy;
+    float3 a1 = inst->world_r1.xyz * sxy;
+    float3 a2 = inst->world_r2.xyz * sz;
 
     float3 col0 = float3(a0.x, a1.x, a2.x);
     float3 col1 = float3(a0.y, a1.y, a2.y);
@@ -187,7 +214,7 @@ bool test_cone_backfacing_dir(SceneMeshlet ml, SceneInstance inst, float3 view_d
         return false;
     }
 
-    float angular_pad = is_persp ? ((world_radius / eye_dist) * (smax / smin)) : 0.0;
+    float angular_pad = is_persp ? ((world_radius * rcp(eye_dist)) * (smax * rcp(smin))) : 0.0;
 
     float3 c0 = cross(a1, a2);
     float3 c1 = cross(a2, a0);
@@ -202,20 +229,20 @@ bool test_cone_backfacing_dir(SceneMeshlet ml, SceneInstance inst, float3 view_d
     return dot(axis, w_model) < (cutoff - angular_pad);
 }
 
-bool test_cone_backfacing(SceneMeshlet ml, SceneInstance inst, float4 q_cam,
+bool test_cone_backfacing(SceneMeshlet *ml, SceneInstance *inst, float4 q_cam,
                           float3 world_center, float world_radius) {
     float3 cam_dir_world;
     float  eye_dist = 1.0;
     bool   is_persp = pc.persp > 1.0e-7;
     if (is_persp) {
         float3 cam_pos = float3(pc.cam_x, pc.cam_y, pc.cam_z);
-        float3 eye_w   = cam_pos + scene_inv_view_rotate(q_cam, float3(0.0, 0.0, 1.0 / pc.persp));
+        float3 eye_w   = cam_pos + scene_inv_view_rotate(q_cam, float3(0.0, 0.0, rcp(pc.persp)));
         float3 to_eye  = eye_w - world_center;
         eye_dist       = length(to_eye);
         if (eye_dist <= world_radius * 1.1) {
             return false;
         }
-        cam_dir_world = to_eye / eye_dist;
+        cam_dir_world = to_eye * rcp(eye_dist);
     } else {
         cam_dir_world = scene_inv_view_rotate(q_cam, float3(0.0, 0.0, 1.0));
     }
@@ -314,28 +341,29 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
 
     if (idx < total_items) {
         pair = (pc.phase == 1u) ? rejected_pairs[idx] : work_pairs[idx];
-        uint inst_id    = pair >> 16u;
-        uint meshlet_id = pair & 0xFFFFu;
-        SceneInstance inst = insts[inst_id];
-        SceneMeshlet  ml   = mls[meshlet_id];
-        vcount = uint(ml.tri_count) * 3u;
+        uint inst_id        = pair >> 16u;
+        uint meshlet_id     = pair & 0xFFFFu;
+        SceneInstance *inst = &insts[inst_id];
+        SceneMeshlet  *ml   = &mls[meshlet_id];
+        vcount = uint(ml->tri_count) * 3u;
 
         float3 w_center;
         float  w_radius;
         compute_meshlet_world_sphere(ml, inst, w_center, w_radius);
 
         if (pc.phase == 0u) {
+            float dbias = inst->depth_bias;
             if (test_cone_backfacing(ml, inst, q_cam, w_center, w_radius)) {
                 c_cone = true;
-            } else if (!test_sphere_in_frustum(w_center, w_radius, inst.depth_bias)) {
+            } else if (!test_sphere_in_frustum(w_center, w_radius, dbias)) {
                 c_frust = true;
-            } else if (test_hiz_occluded(w_center, w_radius, inst.depth_bias, true)) {
+            } else if (test_hiz_occluded(w_center, w_radius, dbias, true)) {
                 emit_rej = true;
             } else {
                 emit_draw = true;
             }
         } else if (pc.phase == 1u) {
-            if (test_hiz_occluded(w_center, w_radius, inst.depth_bias, false)) {
+            if (test_hiz_occluded(w_center, w_radius, inst->depth_bias, false)) {
                 c_hiz = true;
             } else {
                 emit_draw = true;
@@ -345,8 +373,7 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 wg : SV_GroupID) {
             float4 *vp = (float4 *)(pc.cull_slot_bda + k_slot_off_shadow_vps + uint64_t(cascade) * 64ull);
             float3 sun_dir = ((float4 *)(pc.cull_slot_bda + k_slot_off_shadow_sun))[0].xyz;
             bool visible = test_sphere_in_ortho_vp(w_center, w_radius, vp[0], vp[1], vp[2]);
-            if (visible && pc.enable_hiz != 0u && (inst.flags & k_scene_flag_flip_winding) == 0u) {
-                // enable_hiz == 1 in Phase 2 means hardware backface culling is active on shadow pass
+            if (visible && pc.enable_hiz != 0u && (inst->flags & k_scene_flag_flip_winding) == 0u) {
                 if (test_cone_backfacing_dir(ml, inst, sun_dir, w_radius, 1.0, false)) {
                     visible = false;
                 }

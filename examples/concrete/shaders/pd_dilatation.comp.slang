@@ -42,6 +42,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
             }
         }
         // Reset per-substep accumulators BEFORE Pass 1 & Pass 2 (separated by Sync2 barrier!)
+        sen->step_counter       = cur_step + 1u;
+        sen->sim_time_s         = sen->sim_time_s + pc.dt_s;
         sen->top_force_n_i      = 0;
         sen->bot_force_n_i      = 0;
         sen->broken_bonds_u     = 0u;
@@ -61,21 +63,25 @@ void main(uint3 tid : SV_DispatchThreadID) {
     ConcreteFieldGpu    *fields = (ConcreteFieldGpu *)pc.fields_bda;
     ConcreteBondGpu     *bonds  = (ConcreteBondGpu *)pc.bonds_bda;
     ConcreteMatGpu      *mats   = (ConcreteMatGpu *)pc.mats_bda;
+    float4              *disp   = (float4 *)pc.disp_bda;
 
     ConcreteParticleGpu pi = parts[i];
-    uint base_b = i * k_max_neighbors;
-    uint bcnt   = min(pi.bond_count, k_max_neighbors);
+    float3 ui     = disp[i].xyz;
+    uint   base_b = i * k_max_neighbors;
+    uint   bcnt   = min(pi.bond_count, k_max_neighbors);
 
     float theta_num = 0.0;
     for (uint k = 0u; k < bcnt; ++k) {
         ConcreteBondGpu b = bonds[base_b + k];
-        float3 pj = parts[b.nbr_idx].pos;
-        float3 yv = pj - pi.pos;
-        float  yl = length(yv);
-        float  e  = yl - b.rest_len;
+        ConcreteParticleGpu pjp = parts[b.nbr_idx];
+        float3 d0 = pjp.rest_pos - pi.rest_pos;
+        float3 du = disp[b.nbr_idx].xyz - ui;
+        float  xi = length(d0);
+        float  yl = length(d0 + du);
+        float  e  = (2.0 * dot(d0, du) + dot(du, du)) / max(yl + xi, 1.0e-12);
         // Broken bonds only contribute to volumetric compression (unilateral crushed-rubble contact)
         float eff_e = (b.damage >= 0.99) ? min(e, 0.0) : (e * (1.0 - b.damage) + min(e, 0.0) * b.damage);
-        theta_num += b.weight_vol * b.rest_len * eff_e;
+        theta_num += b.weight_vol * xi * eff_e;
     }
 
     float theta = (3.0 / max(pi.weighted_m, 1.0e-18)) * theta_num;
